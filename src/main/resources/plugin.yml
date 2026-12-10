@@ -1,0 +1,185 @@
+name: NoLag
+version: ${project.version}
+main: me.nolag.NoLag
+api-version: "1.21"
+author: VoidOaz
+description: "Performance and stability optimization suite for Paper and Folia with platform-aware feature gating."
+
+load: POSTWORLD
+folia-supported: true
+softdepend: [Multiverse-Core]
+
+commands:
+  nolag:
+    description: "Main command for NoLag-Ultimate management and diagnostics."
+    usage: "/nolag <reload|cleanup|ramfix|tps|world|dashboard|stats|performance|items|plugins|netty|nlac|dupe|flood|status|version>"
+    aliases: [nl, antilag]
+    permission: nolag.use
+
+permissions:
+  nolag.use:
+    description: "Allows access to the NoLag command entry point."
+    default: op
+
+  nolag.admin:
+    description: "Allows access to all NoLag administrative features."
+    default: op
+    children:
+      nolag.reload: true
+      nolag.cleanup: true
+      nolag.tps: true
+      nolag.world: true
+      nolag.dashboard: true
+      nolag.performance: true
+      nolag.items: true
+      nolag.plugins: true
+      nolag.unstack: true
+      nolag.anticheat.admin: true
+      nolag.anticheat.notify: true
+      nolag.alerts: true
+      nolag.netty: true
+      nolag.netty.admin: true
+      nolag.netty.bypass: true
+      nolag.antidupe: true
+      nolag.antidupe.admin: true
+      nolag.commandfilter.bypass: true
+      nolag.commandfilter.notify: true
+      nolag.elytra.bypass: true
+      nolag.unsafe.bypass: true
+      nolag.armorstand.bypass: true
+      nolag.tnt.bypass: true
+      nolag.netherchunk.bypass: true
+      nolag.flood: true
+      nolag.flood.admin: true
+      nolag.flood.bypass: true
+      nolag.redstone: true
+      nolag.tnt: true
+      nolag.armorstand: true
+      nolag.version: true
+
+  nolag.performance:
+    description: "Allows viewing Performance Impact Analyzer data."
+    default: op
+
+  nolag.items:
+    description: "Allows viewing the dropped-item lifetime system status."
+    default: op
+
+  nolag.plugins:
+    description: "Allows inspecting plugin performance impact and receiving lag warnings."
+    default: op
+
+  nolag.redstone:
+    description: "Allows inspecting the redstone lag detector and lifting freezes or exemptions."
+    default: op
+
+  nolag.tnt:
+    description: "Allows viewing TNT protection status."
+    default: op
+
+  nolag.armorstand:
+    description: "Allows viewing the Armor Stand limiter status."
+    default: op
+
+  nolag.reload:
+    description: "Allows reloading NoLag configuration."
+    default: op
+
+  nolag.cleanup:
+    description: "Allows queuing expired dropped-item cleanup."
+    default: op
+
+  nolag.tps:
+    description: "Allows viewing live TPS and MSPT."
+    default: op
+
+  nolag.world:
+    description: "Allows viewing the world optimization monitor status."
+    default: op
+
+  nolag.dashboard:
+    description: "Allows opening the NoLag performance dashboard GUI."
+    default: op
+
+  nolag.unstack:
+    description: "Allows unstacking mobs by shift+right-click."
+    default: op
+
+  nolag.commandfilter.bypass:
+    description: "Bypasses NoLag command-filter restrictions."
+    default: op
+
+  nolag.commandfilter.notify:
+    description: "Receives notifications when players attempt blocked commands."
+    default: op
+
+  nolag.elytra.bypass:
+    description: "Bypasses low-TPS Elytra restrictions."
+    default: op
+
+  nolag.unsafe.bypass:
+    description: "Bypasses unsafe action restrictions enforced by NoLag."
+    default: op
+
+  nolag.armorstand.bypass:
+    description: "Bypasses the Armor Stand placement limit."
+    default: op
+
+  nolag.tnt.bypass:
+    description: "Bypasses NoLag TNT protection checks."
+    default: op
+
+  nolag.netherchunk.bypass:
+    description: "Bypasses Nether chunk traversal protection."
+    default: op
+
+  nolag.flood.bypass:
+    description: "Bypasses fluid flood protection."
+    default: op
+
+  nolag.netty:
+    description: "Allows viewing Netty network protection stats and status."
+    default: op
+
+  nolag.netty.admin:
+    description: "Allows managing Netty protection settings and resets."
+    default: op
+
+  nolag.netty.bypass:
+    description: "Bypasses Netty packet and network rate limits."
+    default: op
+
+  nolag.anticheat.admin:
+    description: "Allows viewing NLAC anticheat check diagnostics."
+    default: op
+
+  nolag.anticheat.notify:
+    description: "Receives NLAC AutoTotem suspicion alerts. OPs always receive alerts."
+    default: op
+
+  nolag.alerts:
+    description: "Receives NoLag anticheat violation alerts."
+    default: op
+
+  nolag.anticheat.bypass:
+    description: "Exempts a player from all NoLag anticheat checks; not granted by default."
+    default: false
+
+  nolag.antidupe:
+    description: "Allows viewing dupe-protection statistics and status."
+    default: op
+
+  nolag.antidupe.admin:
+    description: "Allows resetting dupe-protection statistics."
+    default: op
+
+  nolag.antidupe.bypass:
+    description: "Optional bypass when features.dupe-protection.allow-bypass is enabled; not granted by default."
+    default: false
+
+  nolag.version:
+    description: "Allows viewing NoLag-Ultimate and server platform version details."
+    default: op
+
+channels:
+  - "BungeeCord"

@@ -1,0 +1,524 @@
+# ==============================================================================
+# NoLag-Ultimate Configuration
+# Defaults and valid ranges match the server runtime clamping rules.
+# ==============================================================================
+
+settings:
+  # Enables verbose diagnostic logging for supported modules.
+  debug: false
+  # Global low-TPS warning and throttling threshold (range: 1.0 - 20.0).
+  tps-threshold: 16.0
+  # Tick overrun warning threshold in ms above the 50 ms tick budget (0 disables, >= 50.0 when enabled).
+  lag-spike-overrun-ms: 150.0
+  # Maximum tracked redstone power updates per block before the count is considered excessive (range: 20 - 10000).
+  max-redstone-updates: 100
+  # Maximum Armor Stands allowed per chunk (range: 1 - 5000).
+  armor-stand-limit-per-chunk: 15
+  # Entries kept in the per-player command cooldown table (range: 64 - 65536).
+  # When full, expired entries go first and then the least recently used entry.
+  command-cooldown-cache-size: 512
+
+bstats:
+  enabled: true
+
+chunk-optimizer:
+  # Dynamically adjusts view/simulation distance under TPS/MSPT pressure.
+  enabled: true
+  # Preloads existing chunks ahead of fast player movement (Paper only, disabled on Folia).
+  enable-prefetch: false
+  # Minimum TPS required before a prefetch request is sent (range: 0 - 20).
+  prefetch-min-tps: 17.0
+  # Per-player cooldown between prefetch requests in milliseconds (range: 50 - 10000).
+  prefetch-cooldown-milliseconds: 300
+  # Ticks between pressure control cycles (range: 20 - 1200).
+  control-interval-ticks: 100
+  # Healthy cycles required before reclaiming an externally overridden axis (0 disables).
+  reclaim-after-cycles: 12
+  # Control cycles to wait after a reduction before the distance may grow again (range: 0 - 100).
+  increase-cooldown-cycles: 3
+  # Healthy cycles required before the distance is raised again (range: 1 - 8).
+  healthy-checks-to-recover: 2
+  # Maximum view-distance reduction at full pressure (range: 0 - 8).
+  max-view-reduction: 6
+  # Maximum simulation-distance reduction at full pressure (range: 0 - 8).
+  max-simulation-reduction: 8
+  # TPS/MSPT limits that drive the pressure level.
+  thresholds:
+    mspt-critical: 65.0
+    mspt-high: 40.0
+    mspt-recover: 25.0
+    mspt-stable: 32.0
+    tps-critical: 12.0
+    tps-high: 18.0
+    tps-recover: 19.5
+    tps-stable: 19.0
+
+features:
+  world-optimization:
+    enabled: true
+    multiverse-protection:
+      enabled: true
+    # Pauses heavy NoLag background sweeps while world save/load/unload operations run.
+    pause-background-work: true
+    # Suppresses transient low-TPS warnings during guarded world operations.
+    suppress-transient-tps-actions: true
+    # Grace window after world operations complete in seconds (range: 5 - 180).
+    # Keep this short: a long window switches adaptive features off whenever worlds
+    # load or unload often. LOAD is separately capped at 5s and SAVE uses the
+    # save-grace-milliseconds window below.
+    recovery-grace-seconds: 15
+    # Timeout for active world operation guards in seconds (range: 5 - 60).
+    operation-timeout-seconds: 15
+    # Brief grace window after world save events in milliseconds (range: 100 - 10000).
+    save-grace-milliseconds: 750
+
+  netty-protection:
+    enabled: true
+    # Sustained incoming packet limit per second before throttling (range: 50 - 100000).
+    max-packet-rate-per-second: 500
+    # Short-term burst packet allowance per second (range: max-packet-rate-per-second - 200000).
+    packet-rate-burst: 700
+    # Disconnects connections exceeding extreme-flood-threshold.
+    disconnect-on-extreme-flood: true
+    # Packet rate threshold that triggers immediate disconnect (range: packet-rate-burst+100 - 500000).
+    extreme-flood-threshold: 1200
+    # Mitigates tab-complete packet spam (range: 5 - 10000 / sec).
+    protect-tab-complete-flood: true
+    max-tab-complete-per-second: 20
+    # Mitigates custom payload (plugin channel) flood attacks (range: 5 - 10000 / sec).
+    protect-custom-payload-flood: true
+    max-custom-payload-per-second: 30
+    # Mitigates rapid inventory window-click packet floods (range: 10 - 10000 / sec).
+    protect-window-click-flood: true
+    max-window-click-per-second: 60
+    # Rejects NaN/infinite or out-of-bounds movement coordinates at Netty level.
+    filter-invalid-movement: true
+    # Inspects payloads using heuristics to drop malformed crash packets.
+    filter-crash-packets: true
+    # Login/handshake rate limit per IP per second (range: 5 - 10000).
+    connection-throttle-per-ip-per-second: 25
+    # Short-term connection burst limit per IP (range: connection-throttle-per-ip-per-second - 10000).
+    connection-burst-limit: 40
+    # Limits simultaneous open connections from a single IP address (range: 1 - 256).
+    protect-concurrent-connection-flood: false
+    max-concurrent-connections-per-ip: 10
+    # Enables pre-login handshake packet rate guarding on listener channels.
+    early-stage-protection-enabled: true
+    # Early-stage packet limit per second before login completes (range: 10 - 10000).
+    early-stage-max-packets-per-second: 40
+    # Maximum concurrent IP rate-limit buckets held in memory (range: 1000 - 250000).
+    max-tracked-ips: 50000
+    # Exempts loopback addresses (127.0.0.1, ::1, localhost).
+    whitelist-local-ips: true
+    # Exempts private RFC1918 / site-local subnets when running behind trusted local proxies.
+    whitelist-site-local-ips: false
+    # Logs blocked Netty flood/exploit events to console.
+    log-blocked-packets: false
+    # Additional exempt IPv4/IPv6 literal addresses (hostnames are not resolved).
+    whitelisted-ips: []
+
+  ram-fixer:
+    enabled: true
+    # JVM heap/buffer sampling interval in seconds (range: 5 - 120).
+    monitor-interval-seconds: 10
+    # NoLag internal cache cleanup interval in seconds (range: 10 - 600).
+    cache-cleanup-interval-seconds: 30
+    # Heap usage percentage thresholds (medium < high < critical).
+    # medium: 40.0 - 90.0 | high: 50.0 - 96.0 | critical: 60.0 - 99.0
+    medium-threshold-percent: 70.0
+    high-threshold-percent: 82.0
+    critical-threshold-percent: 90.0
+    # Minimum cooldown between automatic idle-chunk sweeps in seconds (range: 30 - 3600).
+    auto-sweep-cooldown-seconds: 120
+    # Idle time before a non-player/non-spawn chunk is eligible for unload (range: 30 - 7200 sec).
+    minimum-chunk-idle-seconds: 180
+    # Maximum chunk candidates inspected per sweep (range: 16 - 2048).
+    max-chunk-checks-per-sweep: 256
+    # Maximum tracked chunk timestamps retained in memory (range: 1024 - 100000).
+    max-tracked-chunks: 20000
+    # Chunk radius around world spawn protected from automatic idle unload (range: 0 - 64).
+    protect-spawn-radius-chunks: 8
+
+  plugin-lag-watcher:
+    enabled: true
+    notify-ops: true
+    notify-console: true
+    require-timings: false
+    # Estimated listener MSPT alert threshold (range: 2.0 - 100.0).
+    mspt-alert-threshold: 8.0
+    # Minimum seconds between repeated alerts for the same plugin (range: 10 - 86400).
+    alert-cooldown-seconds: 60
+    # Listener sampling interval in ticks (range: 20 - 1200).
+    sampling-interval-ticks: 60
+    # Command suggested in lag alerts for detailed inspection.
+    inspect-command: "/nolag plugins"
+
+  item-expiry:
+    enabled: true
+    # Dropped-item despawn timer. Vanilla despawns items after 300 seconds, so 300 would
+    # leave game behaviour unchanged; the default shortens it to 240. A notice is logged
+    # whenever the configured value differs from the vanilla timer.
+    lifetime-seconds: 240
+    protect-named-items: true
+
+  performance-analyzer:
+    enabled: true
+
+  entity-culling:
+    enabled: false
+    # Outer radius in blocks of the culled ring (range: 8.0 - 128.0).
+    # Mobs between safety-distance and this radius are hidden when out of FOV. Entities beyond
+    # this radius are never hidden, so a larger value culls more far-away mobs.
+    max-distance: 48.0
+    # Inner radius around players where mobs remain always visible (range: 2.0 - max-distance).
+    safety-distance: 8.0
+    # Minimum view dot-product threshold for FOV visibility (range: -1.0 - 1.0).
+    fov-dot-threshold: 0.15
+    # Culling evaluation cadence in ticks (range: 2 - 100).
+    tick-interval: 5
+
+  mob-stacker:
+    # Folia runtime disables this module until chunk discovery uses a region-owned index.
+    enabled: false
+    # Maximum stack count per merged mob entity (range: 2 - 1000).
+    max-stack-size: 50
+    # Minimum matching mobs in radius before forming a new stack (range: 2 - 1000).
+    min-mobs-to-stack: 8
+    # Search radius in blocks when looking for merge targets (range: 1.0 - 32.0).
+    radius: 5.0
+    # Periodic background sweep interval in minutes (range: 1 - 60).
+    check-interval: 3
+    # Time budget per tick slice in milliseconds (range: 0.25 - 4.0).
+    slice-budget-ms: 1.0
+
+  nether-chunk-protection:
+    enabled: true
+    # Cancels non-command/plugin teleports whose destination is the nether roof.
+    block-teleport-to-roof: false
+    # Sends the roof message when a player joins while already above roof-min-y.
+    warn-on-roof-join: false
+    bypass-creative: true
+    ignore-spectator: true
+    trust-command-teleports: true
+    trust-plugin-teleports: true
+    log-violations: false
+    # Clamps the per-player send view distance of roof players to roof-default-view-distance (no strikes needed).
+    proactive-view-distance: true
+    dampen-velocity: true
+    # Also samples players riding boats, minecarts and mounts through VehicleMoveEvent.
+    analyze-vehicles: true
+    # Y level at which the nether roof begins (range: 100.0 - 250.0).
+    roof-min-y: 127.0
+    max-speed-bps: 70.0                     # range: 15.0 - 500.0
+    max-distance-rate-bps: 85.0             # range: max-speed-bps - 1000.0
+    max-chunk-rate-per-second: 8.0          # range: 1.0 - 200.0
+    # Multiplies the vehicle/elytra speed limits; values below 1.0 make vehicles stricter (range: 0.50 - 1.50).
+    vehicle-speed-limit-multiplier: 0.90
+    max-instant-chunk-jump: 4               # range: 1 - 256
+    max-traversed-chunks-window: 25         # range: 2 - 2000
+    max-unique-chunks-window: 20            # range: 2 - 2000
+    full-threshold-tps: 19.0                # range: 1.0 - 20.0
+    minimum-threshold-tps: 15.0             # range: 1.0 - full-threshold-tps
+    # Speed limits are multiplied by this factor below minimum-threshold-tps (range: 0.25 - 1.0).
+    minimum-pressure-factor: 0.55
+    min-horizontal-distance: 0.005          # range: 0.001 - 1.5
+    # Send view distance applied on the roof without strikes, then at the soft and hard strike stages.
+    roof-default-view-distance: 4           # range: 2 - 16
+    soft-send-view-distance: 3              # range: 2 - 32
+    hard-send-view-distance: 2              # range: 2 - 32
+    soft-strike-limit: 2                    # range: 1 - 1000
+    hard-strike-limit: 5                    # range: 2 - 2000, always above soft-strike-limit
+    max-strikes: 20                         # range: 2 - 10000
+    strike-decay: 1                         # range: 1 - 1000
+    sample-interval-ms: 75                  # range: 25 - 500
+    window-ms: 4000                         # range: 1000 - 15000
+    strike-decay-ms: 10000                  # range: 1000 - 60000
+    violation-debounce-ms: 300              # range: 100 - 5000
+    recovery-delay-ms: 3000                 # range: 1000 - 30000
+    teleport-grace-ms: 1500                 # range: 250 - 10000
+    # Strikes survive leaving the roof and are only dropped after this long away from it (range: 30000 - 3600000).
+    state-retention-ms: 300000
+    messages:
+      warning: "&eNether roof traversal speed is throttled to preserve server performance."
+      roof: "&cNether roof traversal limit triggered."
+
+  fluid-flood-protection:
+    enabled: true
+    protect-flow: true
+    protect-ice: true
+    protect-dispenser-flood: true
+    protect-flying-machine-flood: true
+    log-violations: false
+    player-messages: true
+    bypass-permission: "nolag.flood.bypass"
+    # Flow-cell capacity & machine tracking bounds.
+    max-flow-cells-per-world: 128          # range: 16 - 512
+    max-dispenser-tracks: 4096             # range: 64 - 16384
+    max-emergency-zone-chunks: 1024        # range: 64 - 8192
+    max-watch-zone-chunks: 2048            # range: 64 - 16384
+    machine-inspection-radius: 2           # range: 1 - 4
+    machine-track-radius: 10               # range: 4 - 16
+    max-machine-tracks: 48                 # range: 8 - 128
+    machine-min-pulses: 3                  # range: 2 - 8
+    machine-break-confidence: 14           # range: 10 - 20
+    emergency-chunk-radius: 1              # range: 0 - 2
+    flow-burst-threshold: 48               # range: 16 - 256
+    critical-flow-burst-threshold: 96      # range: flow-burst-threshold - 512
+    minimum-source-signals: 8              # range: 2 - 64
+    player-source-burst-threshold: 12      # range: 4 - 64
+    critical-source-burst-threshold: 20    # range: player-source-burst-threshold - 96
+    compact-source-threshold: 8            # range: 3 - 32
+    source-compact-radius-blocks: 4        # range: 2 - 8
+    minimum-dispenser-redstone-signals: 2  # range: 1 - 8
+    dispenser-max-pulses: 10               # range: 6 - 32
+    flow-burst-confidence-bonus: 32        # range: 8 - 128
+    player-source-confidence-bonus: 12     # range: 4 - 64
+    # Window & TTL durations in milliseconds.
+    flow-analysis-interval-ms: 200         # range: 50 - 1000
+    flow-window-ms: 1000                   # range: 250 - 5000
+    flow-cell-ttl-ms: 6000                 # range: 1000 - 30000
+    machine-pulse-window-ms: 1800          # range: 500 - 5000
+    piston-inspection-cooldown-ms: 1500    # range: 100 - 5000
+    machine-inspection-cooldown-ms: 250    # range: 50 - 1000
+    machine-track-ttl-ms: 4000             # range: 1000 - 15000
+    machine-neutralize-cooldown-ms: 5000   # range: 1000 - 30000
+    emergency-throttle-ms: 3500            # range: 500 - 15000
+    emergency-max-duration-ms: 14000       # range: emergency-throttle-ms - 60000
+    watch-window-ms: 6000                  # range: 1000 - 30000
+    source-window-ms: 2500                 # range: 500 - 10000
+    dispenser-window-ms: 1200              # range: 250 - 5000
+    dispenser-ttl-ms: 10000                # range: 2000 - 60000
+    player-state-expire-ms: 90000          # range: 10000 - 600000
+
+  # Observation-only: counts (and, with settings.debug, logs) redstone power increases.
+  # Nothing is suppressed unless advanced-optimization.redstone-hard-throttle-enabled is on.
+  anti-lag-machine: false
+  # Freezes only confirmed clock machines, and only while the server is under TPS pressure.
+  # Use /nolag redstone status|unfreeze|exempt to inspect or lift a detection.
+  redstone-lag-detector:
+    enabled: false
+    chunk-warn-score: 60
+    # Weighted chunk heat needed before an area (multi-block) clock can be hard-confirmed.
+    # 250 was reached by two ordinary observer clocks in one chunk; 2000 needs a real farm.
+    chunk-block-score: 2000
+    # Distinct hot blocks that must be active in the chunk for area-assisted evidence.
+    area-hot-blocks: 12
+    # Suppression only runs at or below this TPS (0 disables the gate).
+    tps-gate: 18.0
+    chunk-half-life-ms: 20000
+    clock-window-ms: 1000
+    clock-trigger-count: 6
+    freeze-ms: 5000
+    # Absolute freeze ceiling; repeated confirmations never exceed it (range: 1000 - 60000).
+    max-freeze-ms: 15000
+    min-events: 5
+  armor-stand-limiter: true
+  tnt-protection: true
+  anti-tnt-chain: true
+  item-stacker:
+    # Internal dropped-item merging. Cross-region item access is unsafe, so Folia disables it.
+    enabled: true
+  # Rescues players who fall out of the world. Requires features.world-optimization.enabled.
+  void-teleport: true
+
+  dupe-protection:
+    enabled: true
+    log-blocked-attempts: true
+    notify-admins: false
+    allow-bypass: false
+    # Blocks piston/break/explosion race conditions against open chests, barrels, and containers.
+    protect-piston-container-dupe: true
+    # Blocks mount inventory desync dupes. Disabled at runtime on Folia until cross-region validation is safe.
+    protect-mount-inventory-dupe: true
+    # Prevents chunk-save overload rollbacks via oversized books, nested shulkers, and container caps.
+    protect-chunk-overload-dupe: true
+    max-book-pages: 50
+    max-book-page-bytes: 512
+    max-book-total-bytes: 8192
+    max-item-data-bytes: 32768
+    max-container-data-bytes: 131072
+    max-chunk-data-bytes: 2097152
+    max-containers-per-chunk: 256
+    max-shulkers-per-chunk: 64
+    # Containers scanned per chunk when a chunk's stored data estimate is rebuilt one tick after load (range: 16 - 2048).
+    # Chunks holding more containers than this are only partially estimated and a warning is logged once.
+    chunk-seed-max-containers: 32
+    # When true, pistons cannot push or pull chests, hoppers, furnaces and other containers; shulker boxes stay movable.
+    # Set to false to allow vanilla container piston movement on redstone-heavy servers.
+    block-container-piston-movement: true
+    # Blocks falling/gravity blocks (sand, gravel, anvil, etc.) from duplicating through portals.
+    protect-portal-gravity-dupe: true
+    # Blocks death, disconnect, and packet race item/container duplication.
+    protect-death-disconnect-dupe: true
+    # Blocks water + shears string and tripwire-hook duplication exploits.
+    protect-string-tripwire-dupe: true
+
+optimization:
+  activation-range:
+    enabled: false
+    # Distance in blocks beyond which inactive mobs have AI temporarily disabled (range: 8.0 - 256.0).
+    range: 48.0
+    # Entity scan budget per tick slice (range: 50 - 5000).
+    entities-per-run: 500
+    # MSPT above which entity activation throttling escalates aggressively (range: 1.0 - 200.0).
+    emergency-mspt: 55.0
+
+advanced-optimization:
+  # TPS below which rapid redstone updates are throttled when anti-lag-machine is active (range: 1.0 - 20.0).
+  physics-freeze-tps: 15.0
+
+  # Forces redstone power increases back to their old value while TPS is below physics-freeze-tps.
+  # WARNING: this can permanently stall pistons, repeaters, comparators and observer circuits.
+  redstone-hard-throttle-enabled: false
+
+  command-filter:
+    enabled: true
+    notify-admins: true
+    message: "&cThis command is restricted due to server stability risks."
+    admin-notify-message: "&e[NoLag] &c{player} &etried to use a restricted command: &c/{command}"
+    blocked-commands:
+      - fill
+      - setblock
+      - clone
+      - worldedit
+      - calc
+      - eval
+      - solve
+
+  elytra-protection:
+    enabled: true
+    # TPS below which elytra gliding is temporarily blocked for non-bypass players (range: 1.0 - 20.0).
+    tps-threshold: 15.0
+    message: "&cElytra is temporarily restricted due to low server performance. (TPS: {tps})"
+
+tnt-protection:
+  # Maximum primed TNT & explosive minecarts per chunk (range: 1 - 1000).
+  max-primed-tnt-per-chunk: 25
+  # Block-list size above which the item drop yield is lowered (range: 1 - 10000).
+  # This only reduces item drops; blocks are still destroyed. It does not protect terrain.
+  drop-suppression-threshold: 50
+  # Yield applied above drop-suppression-threshold (range: 0.0 - 1.0).
+  drop-suppression-yield: 0.0
+  disable-explosion-fire: true
+
+messages:
+  prefix: "&8[&6NoLag&8] &r"
+  reload-success: "&aConfiguration successfully reloaded!"
+  no-permission: "&cYou do not have permission to use this command!"
+  armor-limit-reached: "&cThis chunk has reached the Armor Stand limit (%limit%)!"
+  low-tps-warning: "&4&lWARNING! &cLow TPS detected (&e%tps%&c)."
+  mob-separated: "&8[&6NoLag&8] &7One mob has been separated. Remaining: &e%amount%"
+
+  flood:
+    violation: "&eExcessive fluid activity was blocked."
+    severe-violation: "&cSuspicious fluid activity was blocked."
+    machine-neutralized: "&cA suspicious fluid machine was neutralized."
+
+anticheat:
+  enabled: true
+  # Bumped automatically by the plugin so destructive value migrations run only once.
+  config-version: 2
+
+  # Alert delivery. Console output is one line per confirmed violation, but on busy
+  # servers it is still noisy; disable it here to keep only in-game notifications.
+  alerts:
+    console: true
+    ops: true
+
+  # Shared stability gate. While the server is stalling, or TPS/MSPT deviate from this
+  # server's own baseline, NLAC checks stop scoring violations instead of flagging a
+  # player whose packets were merely delayed. Thresholds are relative on purpose: a
+  # server that is permanently slow adapts its baseline and keeps checking, so lag can
+  # never mute the anticheat for good.
+  stability:
+    enabled: true
+    # TPS must drop at least this far below the server's rolling baseline to count as a spike.
+    tps-drop: 3.0
+    # ...or MSPT must rise by this factor above its baseline (and above min-mspt).
+    mspt-ratio: 1.6
+    # Floor for the MSPT test, so normal 4ms/7ms jitter is never treated as a spike.
+    min-mspt: 40.0
+    # A gap between two sampler runs longer than this means the main thread stalled.
+    stall-ms: 2500
+    # How long suppression stays active after the last degraded sample.
+    hold-ms: 3000
+    # Hard cap on one continuous lag episode. When it is reached the baselines are
+    # re-anchored to the current health and the checks resume, so lag can never mute
+    # the anticheat indefinitely.
+    max-suppress-ms: 15000
+
+  auto-totem:
+    enabled: true
+    # Kicks are opt-in: the heuristics below are not precise enough to disconnect players
+    # automatically on a lagging or heavily proxied server.
+    kick:
+      enabled: false
+    packet:
+      minimum-click-packets: 2
+      minimum-rate-per-second: 24.0
+      window-ms: 750
+    detection:
+      maximum-refill-delay-ms: 1000
+      instant-refill-delay-ms: 350
+      required-confirmations: 3
+      confirmation-window-ms: 30000
+      # When the packet handler could not be installed only a fast refill can be seen,
+      # which skilled players produce legitimately; keep the alert but skip the kick.
+      require-packet-evidence-for-kick: true
+    messages:
+      kick: "&c[NLAC] AutoTotem detected."
+      alert: "&8[&cNLAC&8] &e{player} &7| &c{type} suspicion detected &7| &e{confirmations}/{required}"
+
+  boat-fly:
+    enabled: true
+    # Violation level at which an alert is sent (1-100).
+    alert-vl: 5
+    # Kicks are opt-in; alerts are always emitted at alert-vl.
+    kick:
+      enabled: false
+      # Violation level at which the player is kicked (2-100).
+      vl: 10
+    messages:
+      kick: "&c[NLAC] BoatFly detected."
+      alert: "&8[&cNLAC&8] &e{player} &7failed BoatFly check &8(&c{type}&8) &7| &eVL: {vl}"
+
+  speed:
+    enabled: true
+    # Violation level at which an alert is sent (1-100).
+    alert-vl: 5
+    # Kicks are opt-in; alerts are always emitted at alert-vl.
+    kick:
+      enabled: false
+      # Violation level at which the player is kicked (2-100).
+      vl: 12
+    messages:
+      kick: "&c[NLAC] Speed detected."
+      alert: "&8[&cNLAC&8] &e{player} &7failed Speed check &8(&c{type}&8) &7| &eVL: {vl}"
+
+  reach:
+    enabled: true
+    # Only used when no rewind history could be reconstructed; the rewind is the latency model
+    # otherwise, so enabling both compensated the same delay twice.
+    ping-compensation: true
+    # Vanilla is 3.0. The rewind already accounts for the target's past position, so this no
+    # longer needs a second block of slack on top of it.
+    base-reach: 3.05
+    distance-tolerance: 0.08
+    # Extra distance beyond reach that is still scored but never cancels the hit (range: 0.5 - 5.0).
+    # A hit is cancelled only past reach + tolerance + this margin, so a laggy legitimate hit survives.
+    gross-reach-margin: 1.5
+    # Maximum movement rewind applied to the target's hitbox.
+    rewind-ms: 600
+    # Grace after the attacker is knocked back. It only covers the attacker's own trajectory,
+    # so it is short: a long window made reach unmeasurable during every PvP trade.
+    knockback-grace-ms: 120
+    # Cancels hits that land more than one block beyond reach. Off for strict Folia setups.
+    cancel-gross-reach: true
+    alert-vl: 5
+    # Kicks are opt-in; alerts are always emitted at alert-vl.
+    kick:
+      enabled: false
+      vl: 12
+    messages:
+      alert: "&8[&cNLAC&8] &e{player} &7failed Reach &8(&c{check}&8) &7| &eVL: {vl} &8| &7Distance: &c{distance} &8>&7 limit &f{limit} &8| &7XYZ: &f{x}, {y}, {z} &8| &7Ping: &f{ping}ms"
+      kick: "&c[NLAC] Unfair reach detected."
