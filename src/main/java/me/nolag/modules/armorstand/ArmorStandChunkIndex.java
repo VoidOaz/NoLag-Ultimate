@@ -11,18 +11,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
-/**
- * Per-chunk Armor Stand counter.
- *
- * <p>All state is guarded by one lock. Before this rewrite the counter used synchronized methods,
- * a second init lock and two {@link java.util.concurrent.atomic.AtomicBoolean} flags, so a
- * concurrent {@code syncChunk} could mark a replaced (orphan) counter as initialized and report a
- * count of zero. That silently disabled the per-chunk limit. With a single lock the read, the
- * snapshot, the re-registration and the active-counter check are one atomic step.</p>
- */
 public final class ArmorStandChunkIndex {
 
-    /** Keeps insertion order so {@link #trimToSize} can evict the oldest chunk counters. */
     private final Map<ChunkKey, ChunkCounter> chunks = new LinkedHashMap<>();
     private final Map<UUID, ChunkKey> entityChunks = new LinkedHashMap<>();
     private final Object lock = new Object();
@@ -41,7 +31,6 @@ public final class ArmorStandChunkIndex {
         if (key == null) {
             return 0;
         }
-        // The snapshot is collected outside the lock: it reads live world state.
         Collection<UUID> initial = initialEntities == null ? null : initialEntities.get();
         synchronized (lock) {
             ChunkCounter existing = chunks.get(key);
@@ -49,16 +38,14 @@ public final class ArmorStandChunkIndex {
                 return existing.entities.size();
             }
             ChunkCounter counter = counter(key);
-            if (!counter.initialized) {
-                if (initial != null) {
-                    for (UUID entityId : initial) {
-                        if (entityId != null) {
-                            registerLocked(entityId, key);
-                        }
+            if (initial != null) {
+                for (UUID entityId : initial) {
+                    if (entityId != null) {
+                        registerLocked(entityId, key);
                     }
                 }
-                counter.initialized = true;
             }
+            counter.initialized = true;
             return counter.entities.size();
         }
     }
@@ -73,10 +60,6 @@ public final class ArmorStandChunkIndex {
         }
     }
 
-    /**
-     * Replaces the tracked set of one chunk with the live entity ids and returns the verified
-     * active size. The result never comes from a counter that has been replaced concurrently.
-     */
     public int syncChunk(ChunkKey key, Collection<UUID> liveEntityIds) {
         if (key == null) {
             return 0;
@@ -99,8 +82,7 @@ public final class ArmorStandChunkIndex {
                 }
             }
             counter.initialized = true;
-            ChunkCounter active = chunks.get(key);
-            return active == null ? 0 : active.entities.size();
+            return counter.entities.size();
         }
     }
 
@@ -151,16 +133,15 @@ public final class ArmorStandChunkIndex {
         }
         synchronized (lock) {
             int removed = 0;
-            Iterator<ChunkKey> iterator = chunks.keySet().iterator();
+            Iterator<Map.Entry<ChunkKey, ChunkCounter>> iterator = chunks.entrySet().iterator();
             while (iterator.hasNext()) {
-                ChunkKey key = iterator.next();
+                Map.Entry<ChunkKey, ChunkCounter> entry = iterator.next();
+                ChunkKey key = entry.getKey();
                 if (worldId.equals(key.worldId())) {
-                    ChunkCounter counter = chunks.get(key);
-                    if (counter != null) {
-                        removed += counter.entities.size();
-                        for (UUID entityId : counter.entities) {
-                            entityChunks.remove(entityId, key);
-                        }
+                    ChunkCounter counter = entry.getValue();
+                    removed += counter.entities.size();
+                    for (UUID entityId : counter.entities) {
+                        entityChunks.remove(entityId, key);
                     }
                     iterator.remove();
                 }
@@ -194,11 +175,6 @@ public final class ArmorStandChunkIndex {
         }
     }
 
-    /**
-     * Drops counters that hold no entities and then caps the map size by evicting the oldest
-     * entries. Empty counters used to survive forever because the cleanup condition required the
-     * counter to be uninitialized, which never happens after the first seed.
-     */
     public int trimToSize(int maxChunks) {
         int removed = 0;
         synchronized (lock) {
@@ -247,18 +223,9 @@ public final class ArmorStandChunkIndex {
     }
 
     private ChunkCounter counter(ChunkKey key) {
-        ChunkCounter counter = chunks.get(key);
-        if (counter == null) {
-            counter = new ChunkCounter();
-            chunks.put(key, counter);
-        }
-        return counter;
+        return chunks.computeIfAbsent(key, ignored -> new ChunkCounter());
     }
 
-    /**
-     * Chunk coordinate key. The hash is computed once: the record used to recalculate it on every
-     * map operation, and these keys are looked up on every Armor Stand event.
-     */
     public static final class ChunkKey {
         private final UUID worldId;
         private final int x;

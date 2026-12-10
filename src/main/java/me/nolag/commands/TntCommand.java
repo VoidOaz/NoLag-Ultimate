@@ -5,10 +5,6 @@ import me.nolag.modules.tnt.TNTProtectionModule;
 
 import java.util.List;
 
-/**
- * Reports what the TNT module is doing. Before this command the module had no counters at all, so
- * an unbounded entity map or a rejected spawn was invisible.
- */
 public final class TntCommand implements SubCommand {
 
     private final NoLag plugin;
@@ -51,7 +47,7 @@ public final class TntCommand implements SubCommand {
         }
         ctx.prefixed("&6TNT protection: "
                 + (module.isEnabled() ? "&aactive" : "&cdisabled")
-                + " &7| per-chunk cap: " + (module.isCapEnabled() ? "&a" + "on" : "&coff")
+                + " &7| per-chunk cap: " + (module.isCapEnabled() ? "&aon" : "&coff")
                 + " &7| chain guard: " + (module.isChainGuardEnabled() ? "&aon" : "&coff"));
         ctx.prefixed("&7Tracked entities: &e" + module.getTrackedEntityCount()
                 + " &7| chunks: &e" + module.getTrackedChunkCount()

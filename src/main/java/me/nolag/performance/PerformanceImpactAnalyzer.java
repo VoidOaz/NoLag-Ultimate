@@ -16,17 +16,6 @@ import java.util.concurrent.atomic.LongAdder;
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
 
-/**
- * Measures the cost of registered NoLag code paths.
- *
- * <p>Sampling is deterministic: the flush task runs every {@link #FLUSH_PERIOD_TICKS} ticks, so
- * the window always covers exactly that many ticks. The reported per-tick cost therefore stays
- * correct while the server is lagging, instead of shrinking with a smoothed TPS estimate.</p>
- *
- * <p>The measurement is approximate: the bookkeeping that {@link #record} performs is outside
- * the measured block, so on a very hot path the analyzer under-reports its own cost. Sample such
- * a call site (every N calls) instead of timing every single call.</p>
- */
 public final class PerformanceImpactAnalyzer {
 
     public static final String CHUNK = "Chunk";
@@ -166,10 +155,6 @@ public final class PerformanceImpactAnalyzer {
         return enabled && sampleTask != null && !sampleTask.isCancelled();
     }
 
-    /**
-     * Clears lifetime counters and the current window. Used by {@code /nolag performance reset}
-     * so "what did NoLag do since the last reset" can be answered.
-     */
     public void resetTotals() {
         lastFlushNano.set(System.nanoTime());
         for (CategoryStats stats : categoryStats.values()) {
@@ -196,8 +181,6 @@ public final class PerformanceImpactAnalyzer {
     }
 
     private CategoryStats resolveStats(String key) {
-        // Lock-free hit path above; the lock only guards the first call of a new category, so the
-        // MAX_CATEGORIES check and the insert cannot race with each other.
         synchronized (categoryStats) {
             CategoryStats existing = categoryStats.get(key);
             if (existing != null) {
@@ -231,28 +214,17 @@ public final class PerformanceImpactAnalyzer {
 
         for (String key : keys) {
             CategoryStats stats = categoryStats.get(key);
-
-            if (stats != null) {
-                SystemSample sample = stats.snapshot();
-                if (!enabled) {
-                    sample = new SystemSample(sample.category(), sample.calls(),
-                            sample.averageMs(), sample.totalMs(), 0.0D, 0.0D);
-                }
-                result.put(key, sample);
-            } else {
-                result.put(key, new SystemSample(key, 0L, 0.0D, 0.0D, 0.0D, 0.0D));
+            SystemSample sample = stats.snapshot();
+            if (!enabled) {
+                sample = new SystemSample(sample.category(), sample.calls(),
+                        sample.averageMs(), sample.totalMs(), 0.0D, 0.0D);
             }
+            result.put(key, sample);
         }
 
         return Collections.unmodifiableMap(result);
     }
 
-    /**
-     * Rolls every category window into the smoothed per-tick estimate.
-     *
-     * <p>The task period is fixed, so the tick count is known and no TPS estimate is used. On
-     * Folia the counted ticks are the ones of the global region scheduler.</p>
-     */
     public void flushWindow() {
         long now = System.nanoTime();
         long last = lastFlushNano.getAndSet(now);
@@ -291,7 +263,6 @@ public final class PerformanceImpactAnalyzer {
         if (KNOWN_CATEGORIES.contains(categoryKey)) {
             return categoryKey;
         }
-        // Fold case first, so record("MyMod") and record("mymod") share one category.
         String key = categoryKey.trim().toLowerCase(Locale.ROOT);
         String canonical = ALIASES.get(key);
         return canonical != null ? canonical : key;
@@ -347,10 +318,6 @@ public final class PerformanceImpactAnalyzer {
             windowNanos.add(elapsedNanos);
         }
 
-        /**
-         * Called only from the single flush timer thread, so the read-modify-write of
-         * {@code smoothedMspt} needs no atomic. The field is volatile for readers only.
-         */
         void rollWindow(double ticks, double tickDurationMs) {
             long nanos = windowNanos.sumThenReset();
 

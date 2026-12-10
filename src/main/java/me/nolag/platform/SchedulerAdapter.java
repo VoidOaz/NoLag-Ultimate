@@ -270,18 +270,14 @@ public final class SchedulerAdapter {
     public TaskHandle runGlobal(Runnable runnable) {
         if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
 
-        final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
-        } else {
-            if (!foliaEnabled || globalRun == null) return TaskHandle.EMPTY;
-
-            Object scheduled = invokeGlobalRun(new Callback(runnable));
-            if (scheduled == null) return TaskHandle.EMPTY;
-            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
         }
+        if (!foliaEnabled || globalRun == null) return TaskHandle.EMPTY;
 
-        return handle;
+        Object scheduled = invokeGlobalRun(new Callback(runnable));
+        return scheduled == null ? TaskHandle.EMPTY
+                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
     }
 
     public TaskHandle runGlobalLater(Runnable runnable, long delayTicks) {
@@ -341,18 +337,14 @@ public final class SchedulerAdapter {
             return TaskHandle.EMPTY;
         }
 
-        final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
-        } else {
-            if (!foliaEnabled || regionRun == null) return TaskHandle.EMPTY;
-
-            Object scheduled = invokeRegionRun(location, new Callback(runnable));
-            if (scheduled == null) return TaskHandle.EMPTY;
-            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
         }
+        if (!foliaEnabled || regionRun == null) return TaskHandle.EMPTY;
 
-        return handle;
+        Object scheduled = invokeRegionRun(location, new Callback(runnable));
+        return scheduled == null ? TaskHandle.EMPTY
+                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
     }
 
     public TaskHandle runRegionLater(Location location, Runnable runnable, long delayTicks) {
@@ -419,7 +411,6 @@ public final class SchedulerAdapter {
     public TaskHandle runEntity(Entity entity, Runnable runnable, Runnable retiredCallback) {
         if (runnable == null || entity == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
 
-        final TaskHandle handle;
         if (!foliaDetected) {
             Runnable guarded = () -> {
                 if (entity.isValid()) {
@@ -428,19 +419,16 @@ public final class SchedulerAdapter {
                     retiredCallback.run();
                 }
             };
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, guarded));
-        } else {
-            if (!foliaEnabled || entityGetScheduler == null || entityRun == null) return TaskHandle.EMPTY;
-
-            Object scheduler = invokeEntityGetScheduler(entity);
-            if (scheduler == null) return TaskHandle.EMPTY;
-
-            Object scheduled = invokeEntityRun(scheduler, new Callback(runnable), retiredCallback);
-            if (scheduled == null) return TaskHandle.EMPTY;
-            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, guarded));
         }
+        if (!foliaEnabled || entityGetScheduler == null || entityRun == null) return TaskHandle.EMPTY;
 
-        return handle;
+        Object scheduler = invokeEntityGetScheduler(entity);
+        if (scheduler == null) return TaskHandle.EMPTY;
+
+        Object scheduled = invokeEntityRun(scheduler, new Callback(runnable), retiredCallback);
+        return scheduled == null ? TaskHandle.EMPTY
+                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
     }
 
     public TaskHandle runEntityLater(Entity entity, Runnable runnable, long delayTicks) {
@@ -569,18 +557,14 @@ public final class SchedulerAdapter {
     public TaskHandle runAsync(Runnable runnable) {
         if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
 
-        final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, runnable));
-        } else {
-            if (!foliaEnabled || asyncRunNow == null) return TaskHandle.EMPTY;
-
-            Object scheduled = invokeAsyncRunNow(new Callback(runnable));
-            if (scheduled == null) return TaskHandle.EMPTY;
-            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+            return runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, runnable));
         }
+        if (!foliaEnabled || asyncRunNow == null) return TaskHandle.EMPTY;
 
-        return handle;
+        Object scheduled = invokeAsyncRunNow(new Callback(runnable));
+        return scheduled == null ? TaskHandle.EMPTY
+                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
     }
 
     public TaskHandle runAsyncLater(Runnable runnable, long delayTicks) {
@@ -816,14 +800,14 @@ public final class SchedulerAdapter {
     private record BukkitTaskHandle(BukkitTask task) implements TaskHandle {
         @Override
         public void cancel() {
-            if (task != null && !task.isCancelled()) {
+            if (!task.isCancelled()) {
                 task.cancel();
             }
         }
 
         @Override
         public boolean isCancelled() {
-            return task == null || task.isCancelled();
+            return task.isCancelled();
         }
     }
 
@@ -858,7 +842,6 @@ public final class SchedulerAdapter {
         public void cancel() {
             if (cancelled) return;
             cancelled = true;
-            if (scheduledTask == null || cancelHandle == null) return;
             try {
                 cancelHandle.invokeExact(scheduledTask);
             } catch (Throwable failure) {
@@ -874,8 +857,7 @@ public final class SchedulerAdapter {
 
         @Override
         public boolean isCancelled() {
-            if (cancelled || scheduledTask == null) return true;
-            if (isCancelledHandle == null) return false;
+            if (cancelled) return true;
             try {
                 return (boolean) isCancelledHandle.invokeExact(scheduledTask);
             } catch (Throwable failure) {

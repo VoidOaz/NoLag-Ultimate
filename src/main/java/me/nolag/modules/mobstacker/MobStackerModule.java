@@ -38,7 +38,6 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.CreatureSpawnEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
-import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -55,8 +54,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class MobStackerModule implements Listener {
@@ -85,9 +82,9 @@ public final class MobStackerModule implements Listener {
     private volatile int checkIntervalMinutes = 3;
     private volatile long sliceBudgetNanos = 1_000_000L;
 
-    private int worldCursorIndex = 0;
-    private int chunkCursorIndex = 0;
-    private int entityCursorOffset = 0;
+    private int worldCursorIndex;
+    private int chunkCursorIndex;
+    private int entityCursorOffset;
     private UUID cachedWorldId;
     private Chunk[] cachedWorldChunks;
 
@@ -209,18 +206,10 @@ public final class MobStackerModule implements Listener {
         boolean hasMoreWork = false;
         while (worldCursorIndex < worlds.size()) {
             World world = worlds.get(worldCursorIndex);
-            if (world == null) {
-                worldCursorIndex++;
-                chunkCursorIndex = 0;
-                entityCursorOffset = 0;
-                clearChunkSnapshot();
-                continue;
-            }
-
             Chunk[] chunks = getLoadedChunksCached(world);
             while (chunkCursorIndex < chunks.length) {
                 Chunk chunk = chunks[chunkCursorIndex];
-                if (chunk != null && chunk.isLoaded()) {
+                if (chunk.isLoaded()) {
                     boolean finishedChunk = processChunkEntities(chunk, started);
                     if (!finishedChunk) {
                         hasMoreWork = true;
@@ -259,7 +248,7 @@ public final class MobStackerModule implements Listener {
 
     private boolean processChunkEntities(Chunk chunk, long sliceStartNanos) {
         Entity[] rawEntities = chunk.getEntities();
-        if (rawEntities == null || rawEntities.length < minMobsToStack) {
+        if (rawEntities.length < minMobsToStack) {
             return true;
         }
 
@@ -306,10 +295,10 @@ public final class MobStackerModule implements Listener {
             }
 
             Location origin = primary.getLocation(reusableOrigin);
-            if (origin == null || origin.getWorld() == null) {
+            if (origin.getWorld() == null) {
                 continue;
             }
-            List<LivingEntity> compatible = new ArrayList<>();
+            List<MergeTarget> compatible = new ArrayList<>();
             int clusterTotal = currentAmount;
             boolean budgetExceeded = false;
             int peerChecks = 0;
@@ -328,11 +317,11 @@ public final class MobStackerModule implements Listener {
                     continue;
                 }
                 Location otherLoc = other.getLocation(reusableOther);
-                if (otherLoc != null && otherLoc.getWorld() == origin.getWorld()
+                if (otherLoc.getWorld() == origin.getWorld()
                         && otherLoc.distanceSquared(origin) <= radiusSq) {
                     int otherAmount = getStackAmount(other);
                     if (clusterTotal + otherAmount <= maxStackSize) {
-                        compatible.add(other);
+                        compatible.add(new MergeTarget(other, otherAmount));
                         clusterTotal += otherAmount;
                         if (clusterTotal >= maxStackSize) {
                             break;
@@ -343,11 +332,9 @@ public final class MobStackerModule implements Listener {
 
             if (clusterTotal >= minMobsToStack && !compatible.isEmpty()) {
                 captureOriginalNameIfAbsent(primary);
-                for (LivingEntity other : compatible) {
-                    int otherAmount = getStackAmount(other);
-                    if (currentAmount + otherAmount > maxStackSize) {
-                        continue;
-                    }
+                for (MergeTarget target : compatible) {
+                    LivingEntity other = target.entity();
+                    int otherAmount = target.amount();
                     currentAmount = MobStackAmount.normalize(currentAmount + otherAmount);
                     other.remove();
                     typePeers.remove(other);
@@ -378,7 +365,7 @@ public final class MobStackerModule implements Listener {
         ItemStack used = hand == EquipmentSlot.OFF_HAND
                 ? player.getInventory().getItemInOffHand()
                 : player.getInventory().getItemInMainHand();
-        if (used == null || used.getType() != Material.NAME_TAG) {
+        if (used.getType() != Material.NAME_TAG) {
             return;
         }
         ItemMeta meta = used.getItemMeta();
@@ -387,9 +374,6 @@ public final class MobStackerModule implements Listener {
         }
 
         Component tagName = meta.displayName();
-        if (tagName == null) {
-            return;
-        }
 
         int stackAmount = getStackAmount(entity);
         if (stackAmount > 1) {
@@ -441,7 +425,7 @@ public final class MobStackerModule implements Listener {
     }
 
     private void spawnSplitReplacement(LivingEntity source, Location loc, int remaining, MobSnapshot snapshot) {
-        if (loc == null || loc.getWorld() == null || remaining < 1) {
+        if (loc.getWorld() == null || remaining < 1) {
             return;
         }
         World world = loc.getWorld();
@@ -452,9 +436,7 @@ public final class MobStackerModule implements Listener {
         }
         Entity spawned = world.spawn(loc, entityClass, CreatureSpawnEvent.SpawnReason.CUSTOM, created -> { });
         if (!(spawned instanceof LivingEntity replacement)) {
-            if (spawned != null) {
-                spawned.remove();
-            }
+            spawned.remove();
             return;
         }
 
@@ -483,10 +465,7 @@ public final class MobStackerModule implements Listener {
         PersistentDataContainer pdc = entity.getPersistentDataContainer();
         pdc.remove(stackAmountKey);
         pdc.set(stackExemptKey, PersistentDataType.BYTE, (byte) 1);
-        String serialized = MobSnapshot.serializeName(customName);
-        if (serialized != null) {
-            pdc.set(originalNameKey, PersistentDataType.STRING, serialized);
-        }
+        pdc.set(originalNameKey, PersistentDataType.STRING, MobSnapshot.serializeName(customName));
         pdc.set(originalNameVisibleKey, PersistentDataType.BYTE, (byte) 1);
         entity.customName(customName);
         entity.setCustomNameVisible(true);
@@ -511,10 +490,7 @@ public final class MobStackerModule implements Listener {
         }
         Component existing = entity.customName();
         if (existing != null) {
-            String serialized = MobSnapshot.serializeName(existing);
-            if (serialized != null) {
-                pdc.set(originalNameKey, PersistentDataType.STRING, serialized);
-            }
+            pdc.set(originalNameKey, PersistentDataType.STRING, MobSnapshot.serializeName(existing));
         } else {
             pdc.remove(originalNameKey);
         }
@@ -539,7 +515,7 @@ public final class MobStackerModule implements Listener {
     }
 
     private boolean isStackCandidate(LivingEntity entity) {
-        if (entity == null || !entity.isValid() || entity.isDead()) {
+        if (!entity.isValid() || entity.isDead()) {
             return false;
         }
         if (entity instanceof Player || entity instanceof ArmorStand || entity instanceof Boss
@@ -570,17 +546,14 @@ public final class MobStackerModule implements Listener {
             return false;
         }
         boolean alreadyStacked = pdc.has(stackAmountKey, PersistentDataType.INTEGER);
-        if (!alreadyStacked && entity.customName() != null) {
-            return false;
-        }
-        return true;
+        return alreadyStacked || entity.customName() == null;
     }
 
     static boolean hasForeignPersistentData(PersistentDataContainer pdc,
                                             NamespacedKey stackAmountKey,
                                             NamespacedKey originalNameKey,
                                             NamespacedKey originalNameVisibleKey) {
-        if (pdc == null || pdc.isEmpty()) {
+        if (pdc.isEmpty()) {
             return false;
         }
         for (NamespacedKey key : pdc.getKeys()) {
@@ -633,22 +606,13 @@ public final class MobStackerModule implements Listener {
         }
         for (EquipmentSlot slot : PROTECTED_EQUIPMENT_SLOTS) {
             ItemStack item = equipment.getItem(slot);
-            if (item != null && !item.getType().isAir()) {
-                return true;
-            }
-            if (equipment.getDropChance(slot) >= 0.99F) {
+            if (!item.getType().isAir() || equipment.getDropChance(slot) >= 0.99F) {
                 return true;
             }
         }
         ItemStack mainHand = equipment.getItemInMainHand();
-        if (mainHand != null && !mainHand.getType().isAir()) {
-            if (equipment.getDropChance(EquipmentSlot.HAND) >= 0.99F || mainHand.hasItemMeta()) {
-                return true;
-            }
-        }
-        ItemStack offHand = equipment.getItemInOffHand();
-        if (offHand != null && !offHand.getType().isAir()) {
-            return true;
+        if (!mainHand.getType().isAir()) {
+            return equipment.getDropChance(EquipmentSlot.HAND) >= 0.99F || mainHand.hasItemMeta();
         }
         return false;
     }
@@ -727,5 +691,6 @@ public final class MobStackerModule implements Listener {
         return Math.max(min, Math.min(max, value));
     }
 
-    
+    private record MergeTarget(LivingEntity entity, int amount) {
+    }
 }

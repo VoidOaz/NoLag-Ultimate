@@ -12,10 +12,6 @@ import org.bukkit.entity.Player;
 import java.util.List;
 import java.util.Locale;
 
-/**
- * Admin control for the redstone detector. Before this command existed, a false positive could
- * only be lifted by a restart or by disabling the module.
- */
 public final class RedstoneCommand implements SubCommand {
 
     private static final int TARGET_RANGE = 8;
@@ -56,7 +52,7 @@ public final class RedstoneCommand implements SubCommand {
         if (args.length == 2) {
             return List.of("status", "unfreeze", "exempt", "unexempt");
         }
-        if (args.length == 3) {
+        if (args.length == 3 && !"status".equalsIgnoreCase(args[1])) {
             List<String> names = new java.util.ArrayList<>();
             for (World world : Bukkit.getWorlds()) {
                 names.add(world.getName());
@@ -121,7 +117,6 @@ public final class RedstoneCommand implements SubCommand {
     }
 
     private void setExempt(CommandContext ctx, RedstoneLagDetectorModule module, String[] args, boolean exempt) {
-        // "redstone exempt world <name>" or "redstone exempt" while looking at a block.
         if (args.length == 3) {
             String worldName = args[2];
             World world = Bukkit.getWorld(worldName);

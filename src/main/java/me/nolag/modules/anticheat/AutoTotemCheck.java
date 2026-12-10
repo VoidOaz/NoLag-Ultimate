@@ -3,9 +3,9 @@ package me.nolag.modules.anticheat;
 import io.papermc.paper.event.player.PlayerInventorySlotChangeEvent;
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
-import org.bukkit.Bukkit;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -33,7 +33,6 @@ import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -45,17 +44,42 @@ import java.util.logging.Logger;
 
 public final class AutoTotemCheck implements Listener {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
+    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long INHUMAN_HOTBAR_SWAP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     private static final long INHUMAN_SWAP_REACTION_NANOS = TimeUnit.MILLISECONDS.toNanos(120);
     private static final long BUKKIT_FALLBACK_REFILL_NANOS = TimeUnit.MILLISECONDS.toNanos(180);
     private static final long MINIMUM_EVIDENCE_SPAN_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
+    private static final long POST_SWAP_SWITCH_BACK_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(80L);
+    private static final Integer OFFHAND_SLOT_KEY = 45;
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
     private static final String SWAP_ACTION_NAME = "SWAP_ITEM_WITH_OFFHAND";
     private static final MethodType OBJECT_TO_INT = MethodType.methodType(int.class, Object.class);
     private static final MethodType OBJECT_TO_OBJECT = MethodType.methodType(Object.class, Object.class);
     private static final Logger CLASS_LOGGER = Logger.getLogger(AutoTotemCheck.class.getName());
-    private static final Set<Class<?>> UNSUPPORTED_LOGGED = ConcurrentHashMap.newKeySet();
-    private static final Map<Class<?>, Map<String, Enum<?>>> ENUM_CONSTANTS = new ConcurrentHashMap<>();
+
+    private static final ClassValue<AtomicBoolean> UNSUPPORTED_LOGGED = new ClassValue<>() {
+        @Override
+        protected AtomicBoolean computeValue(Class<?> type) {
+            return new AtomicBoolean();
+        }
+    };
+
+    private static final ClassValue<Map<String, Enum<?>>> ENUM_CONSTANTS = new ClassValue<>() {
+        @Override
+        protected Map<String, Enum<?>> computeValue(Class<?> type) {
+            Object[] rawConstants = type.getEnumConstants();
+            if (rawConstants == null) {
+                return Map.of();
+            }
+            Map<String, Enum<?>> constants = new HashMap<>(rawConstants.length * 2);
+            for (Object constant : rawConstants) {
+                if (constant instanceof Enum<?> enumConstant) {
+                    constants.put(enumConstant.name(), enumConstant);
+                }
+            }
+            return Map.copyOf(constants);
+        }
+    };
 
     private static final ClassValue<ClickAccessors> CLICK_ACCESSORS = new ClassValue<>() {
         @Override
@@ -191,9 +215,13 @@ public final class AutoTotemCheck implements Listener {
     }
 
     public long getPacketProtectedCount() {
-        return sessions.values().stream()
-                .filter(session -> session.active && nettyBridge.isInstalled(session.id))
-                .count();
+        long count = 0L;
+        for (Session session : sessions.values()) {
+            if (session.active && nettyBridge.isInstalled(session.id)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public long getDetectionCount() {
@@ -238,9 +266,10 @@ public final class AutoTotemCheck implements Listener {
         EquipmentSlot hand = event.getHand();
         if (hand != EquipmentSlot.OFF_HAND && hand != EquipmentSlot.HAND) return;
         Session session = sessions.get(player.getUniqueId());
-        if (!eligible(session, player)) return;
+        long now = System.nanoTime();
+        if (!eligible(session, player, now)) return;
         session.lastTotemUsePacketSequence = session.packetSequence.get();
-        session.lastTotemUseNanos.set(System.nanoTime());
+        session.lastTotemUseNanos.set(now);
         session.resetPacketBurst();
     }
 
@@ -249,27 +278,31 @@ public final class AutoTotemCheck implements Listener {
         if (event.getSlot() != 40) return;
         Player player = event.getPlayer();
         Session session = sessions.get(player.getUniqueId());
-        if (!eligible(session, player)) return;
+        if (session == null || session.lastTotemUseNanos.get() == Long.MIN_VALUE) return;
+        long now = System.nanoTime();
+        if (!eligible(session, player, now)) return;
         ItemStack previous = event.getOldItemStack();
         ItemStack current = event.getNewItemStack();
-        if (current == null || current.getType() != Material.TOTEM_OF_UNDYING
-                || previous != null && previous.getType() == Material.TOTEM_OF_UNDYING) return;
-        evaluateRefill(session, player, System.nanoTime());
+        if (current.getType() != Material.TOTEM_OF_UNDYING
+                || previous.getType() == Material.TOTEM_OF_UNDYING) return;
+        evaluateRefill(session, player, now);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onSwapHands(PlayerSwapHandItemsEvent event) {
         Player player = event.getPlayer();
         Session session = sessions.get(player.getUniqueId());
-        if (session == null) return;
+        if (session == null || session.lastTotemUseNanos.get() == Long.MIN_VALUE) return;
 
         ItemStack previousOffHand = player.getInventory().getItemInOffHand();
         ItemStack newOffHand = event.getOffHandItem();
         boolean becameTotem = newOffHand != null && newOffHand.getType() == Material.TOTEM_OF_UNDYING
-                && (previousOffHand == null || previousOffHand.getType() != Material.TOTEM_OF_UNDYING);
+                && previousOffHand.getType() != Material.TOTEM_OF_UNDYING;
+        if (!becameTotem) return;
 
-        if (becameTotem && eligible(session, player)) {
-            evaluateRefill(session, player, System.nanoTime());
+        long now = System.nanoTime();
+        if (eligible(session, player, now)) {
+            evaluateRefill(session, player, now);
         }
     }
 
@@ -310,15 +343,24 @@ public final class AutoTotemCheck implements Listener {
         }
     }
 
-    private boolean eligible(Session session, Player player) {
+    private boolean eligible(Session session, Player player, long now) {
         return isEnabled() && session != null && session.active && session.player == player
                 && player.isOnline() && player.getGameMode() != GameMode.CREATIVE
                 && player.getGameMode() != GameMode.SPECTATOR
-                && !player.hasPermission(BYPASS_PERMISSION) && !session.enforcementScheduled.get();
+                && !isBypassed(player, session, now) && !session.enforcementScheduled.get();
+    }
+
+    private static boolean isBypassed(Player player, Session session, long now) {
+        long checkedAt = session.bypassCheckedAtNanos;
+        if (checkedAt == Long.MIN_VALUE || now - checkedAt > BYPASS_CACHE_NANOS) {
+            session.bypass = player.hasPermission(BYPASS_PERMISSION);
+            session.bypassCheckedAtNanos = now;
+        }
+        return session.bypass;
     }
 
     public void track(Player player) {
-        if (!isEnabled() || player == null || !player.isOnline()) return;
+        if (!isEnabled() || !player.isOnline()) return;
         UUID uuid = player.getUniqueId();
         Session existing = sessions.get(uuid);
         if (existing != null && existing.active && existing.player == player) return;
@@ -330,12 +372,16 @@ public final class AutoTotemCheck implements Listener {
 
     private void retire(Session session) {
         session.active = false;
+        session.lastTotemUseNanos.set(Long.MIN_VALUE);
+        session.resetPacketBurst();
         nettyBridge.unregisterAutoTotem(session.id, session);
     }
 
     void handleChannelClosed(UUID playerId, Session session) {
         if (sessions.remove(playerId, session)) {
             session.active = false;
+            session.lastTotemUseNanos.set(Long.MIN_VALUE);
+            session.resetPacketBurst();
         }
     }
 
@@ -473,7 +519,7 @@ public final class AutoTotemCheck implements Listener {
                 session.firstConfirmationNanos = Long.MIN_VALUE;
                 session.confirmations = 0;
                 session.lastNotifiedConfirmations = 0;
-            } else if (currentConfirmations > 0 && currentConfirmations != session.lastNotifiedConfirmations) {
+            } else if (currentConfirmations != session.lastNotifiedConfirmations) {
                 session.lastNotifiedConfirmations = currentConfirmations;
                 shouldNotify = true;
             }
@@ -549,7 +595,8 @@ public final class AutoTotemCheck implements Listener {
         if (slot == 45) return true;
         if (changedSlots == null) return false;
         Object value = changedSlots.invokeExact(packet);
-        if (!(value instanceof Map<?, ?> changed)) return false;
+        if (!(value instanceof Map<?, ?> changed) || changed.isEmpty()) return false;
+        if (changed.containsKey(OFFHAND_SLOT_KEY)) return true;
         for (Object key : changed.keySet()) {
             if (key instanceof Number number && number.intValue() == 45) return true;
         }
@@ -600,7 +647,7 @@ public final class AutoTotemCheck implements Listener {
     }
 
     private static void warnUnsupportedReflection(String description, Class<?> type) {
-        if (UNSUPPORTED_LOGGED.add(type)) {
+        if (UNSUPPORTED_LOGGED.get(type).compareAndSet(false, true)) {
             CLASS_LOGGER.log(Level.WARNING, "[NLAC] AutoTotem " + description
                     + " reflection unavailable for " + type.getName());
         }
@@ -608,18 +655,9 @@ public final class AutoTotemCheck implements Listener {
 
     private static boolean isEnumConstant(Object value, String constantName) {
         if (!(value instanceof Enum<?> enumValue)) return false;
-        Map<String, Enum<?>> constantsByName = ENUM_CONSTANTS.computeIfAbsent(enumValue.getDeclaringClass(),
-                declaringClass -> {
-                    Map<String, Enum<?>> constants = new HashMap<>();
-                    for (Object constant : declaringClass.getEnumConstants()) {
-                        if (constant instanceof Enum<?> enumConstant) {
-                            constants.put(enumConstant.name(), enumConstant);
-                        }
-                    }
-                    return constants;
-                });
+        Map<String, Enum<?>> constantsByName = ENUM_CONSTANTS.get(enumValue.getDeclaringClass());
         Enum<?> expected = constantsByName.get(constantName);
-        return expected != null && expected == enumValue;
+        return expected == enumValue;
     }
 
     private static Field findField(Class<?> type, String[] names, Class<?> expectedPrimitive) {
@@ -686,6 +724,8 @@ public final class AutoTotemCheck implements Listener {
         private final AtomicBoolean packetFailureLogged = new AtomicBoolean();
         private final Object packetLock = new Object();
         private volatile boolean active = true;
+        private volatile boolean bypass;
+        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
         private final AtomicLong lastTotemUseNanos = new AtomicLong(Long.MIN_VALUE);
         private final AtomicLong packetSequence = new AtomicLong();
         private volatile long lastTotemUsePacketSequence;
@@ -698,7 +738,6 @@ public final class AutoTotemCheck implements Listener {
         private long lastHotbarSwitchNanos = Long.MIN_VALUE;
         private long preSwapHotbarSwitchNanos = Long.MIN_VALUE;
         private int preSwapHotbarSwitchSlot = -1;
-        private boolean hasPacketBurst;
         private long packetBurstStarted = Long.MIN_VALUE;
         private int packetBurstCount;
         private int offhandPacketCount;
@@ -709,7 +748,7 @@ public final class AutoTotemCheck implements Listener {
         private long lastOffhandPacketNanos = Long.MIN_VALUE;
         private long firstConfirmationNanos = Long.MIN_VALUE;
         private int confirmations;
-        private int lastNotifiedConfirmations = 0;
+        private int lastNotifiedConfirmations;
 
         private Session(Player player) {
             this.player = player;
@@ -723,9 +762,8 @@ public final class AutoTotemCheck implements Listener {
 
         private void ensureBurstWindow(long now, Settings settings) {
             long window = settings.packetWindowNanos();
-            if (!hasPacketBurst || now - packetBurstStarted < 0L || now - packetBurstStarted > window) {
-                hasPacketBurst = true;
-                packetBurstStarted = now;
+            if (packetBurstStarted == Long.MIN_VALUE || now - packetBurstStarted < 0L || now - packetBurstStarted > window) {
+                packetBurstStarted = now == Long.MIN_VALUE ? Long.MIN_VALUE + 1L : now;
                 packetBurstCount = 0;
                 offhandPacketCount = 0;
                 swapPacketCount = 0;
@@ -771,10 +809,10 @@ public final class AutoTotemCheck implements Listener {
                     preSwapHotbarSwitchSlot = slot;
                 } else if (lastSwapPacketNanos != Long.MIN_VALUE
                         && sequence > lastSwapPacketSequence
-                        && now - lastSwapPacketNanos <= TimeUnit.MILLISECONDS.toNanos(80L)) {
-                    if (slot == preSwapHotbarSwitchSlot) {
-                        postSwapSwitchBack = true;
-                    }
+                        && now - lastSwapPacketNanos >= 0L
+                        && now - lastSwapPacketNanos <= POST_SWAP_SWITCH_BACK_WINDOW_NANOS
+                        && slot == preSwapHotbarSwitchSlot) {
+                    postSwapSwitchBack = true;
                 }
             }
         }
@@ -792,7 +830,7 @@ public final class AutoTotemCheck implements Listener {
                                                  long latencyAllowanceNanos) {
             synchronized (packetLock) {
                 return evaluatePacketEvidence(
-                        hasPacketBurst,
+                        packetBurstStarted != Long.MIN_VALUE,
                         packetBurstStarted,
                         packetBurstCount,
                         offhandPacketCount,
@@ -819,7 +857,6 @@ public final class AutoTotemCheck implements Listener {
 
         private void resetPacketBurst() {
             synchronized (packetLock) {
-                hasPacketBurst = false;
                 packetBurstStarted = Long.MIN_VALUE;
                 packetBurstCount = 0;
                 offhandPacketCount = 0;
@@ -839,6 +876,12 @@ public final class AutoTotemCheck implements Listener {
                 preSwapHotbarSwitchSlot = -1;
             }
         }
+    }
+
+    private static long maxTimestamp(long a, long b) {
+        if (a == Long.MIN_VALUE) return b;
+        if (b == Long.MIN_VALUE) return a;
+        return NlacUtils.maxNanos(a, b);
     }
 
     static boolean evaluatePacketEvidence(
@@ -864,12 +907,13 @@ public final class AutoTotemCheck implements Listener {
             boolean postSwapSwitchBack,
             long latencyAllowanceNanos
     ) {
-        if (!hasPacketBurst || packetBurstStarted == Long.MIN_VALUE || useAt == Long.MIN_VALUE || refillAt < useAt) {
+        if (!hasPacketBurst || packetBurstStarted == Long.MIN_VALUE || useAt == Long.MIN_VALUE
+                || refillAt - useAt < 0L) {
             return false;
         }
-        long endNanos = Math.max(lastInventoryPacketNanos,
-                Math.max(lastOffhandPacketNanos, Math.max(lastSwapPacketNanos, preSwapHotbarSwitchNanos)));
-        if (endNanos == Long.MIN_VALUE || endNanos < useAt || endNanos > refillAt) {
+        long endNanos = maxTimestamp(lastInventoryPacketNanos,
+                maxTimestamp(lastOffhandPacketNanos, maxTimestamp(lastSwapPacketNanos, preSwapHotbarSwitchNanos)));
+        if (endNanos == Long.MIN_VALUE || endNanos - useAt < 0L || endNanos - refillAt > 0L) {
             return false;
         }
 
@@ -877,23 +921,25 @@ public final class AutoTotemCheck implements Listener {
                 && packetBurstCount >= minimumInventoryPackets
                 && lastInventoryPacketNanos != Long.MIN_VALUE
                 && lastOffhandPacketNanos != Long.MIN_VALUE
-                && lastInventoryPacketNanos >= useAt
-                && lastOffhandPacketNanos >= useAt
+                && lastInventoryPacketNanos - useAt >= 0L
+                && lastOffhandPacketNanos - useAt >= 0L
                 && lastInventoryPacketSequence > useSequence
                 && lastOffhandPacketSequence > useSequence;
 
         boolean singleTickCoalesced = preSwapHotbarSwitchNanos != Long.MIN_VALUE
+                && lastSwapPacketNanos != Long.MIN_VALUE
                 && (lastSwapPacketNanos - preSwapHotbarSwitchNanos) <= INHUMAN_HOTBAR_SWAP_NANOS;
         long reactionSinceUseNanos = lastSwapPacketNanos - useAt;
-        boolean inhumanReactionWindow = reactionSinceUseNanos >= 0L
+        boolean inhumanReactionWindow = lastSwapPacketNanos != Long.MIN_VALUE
+                && reactionSinceUseNanos >= 0L
                 && reactionSinceUseNanos - latencyAllowanceNanos <= INHUMAN_SWAP_REACTION_NANOS;
         boolean swapEvidence = swapPacketCount >= 1
                 && hotbarSwitchCount >= 1
                 && lastSwapPacketNanos != Long.MIN_VALUE
                 && preSwapHotbarSwitchNanos != Long.MIN_VALUE
-                && preSwapHotbarSwitchNanos >= useAt
-                && lastSwapPacketNanos >= preSwapHotbarSwitchNanos
-                && lastSwapPacketNanos <= refillAt
+                && preSwapHotbarSwitchNanos - useAt >= 0L
+                && lastSwapPacketNanos - preSwapHotbarSwitchNanos >= 0L
+                && lastSwapPacketNanos - refillAt <= 0L
                 && preSwapHotbarSwitchSequence > useSequence
                 && lastSwapPacketSequence > preSwapHotbarSwitchSequence
                 && singleTickCoalesced

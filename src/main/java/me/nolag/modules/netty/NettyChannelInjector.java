@@ -34,16 +34,12 @@ public final class NettyChannelInjector {
         }
 
         ChannelPipeline pipeline = channel.pipeline();
-        if (pipeline == null) {
-            return GlobalEventExecutor.INSTANCE.newSucceededFuture(Boolean.FALSE);
-        }
-
         EventExecutor executor = channel.eventLoop();
         Promise<Boolean> promise = executor.newPromise();
         Runnable task = () -> {
             boolean success;
             try {
-                success = channel.isOpen() && performInjection(pipeline, handler);
+                success = channel.isOpen() && channel.isRegistered() && performInjection(pipeline, handler);
             } catch (RuntimeException | LinkageError exception) {
                 logger.log(Level.FINE, "[NoLag-Netty] Failed to inject pipeline", exception);
                 success = false;
@@ -98,10 +94,6 @@ public final class NettyChannelInjector {
         }
 
         ChannelPipeline pipeline = channel.pipeline();
-        if (pipeline == null) {
-            return GlobalEventExecutor.INSTANCE.newSucceededFuture(null);
-        }
-
         EventExecutor executor = channel.eventLoop();
         if (executor.inEventLoop()) {
             removeHandler(pipeline, expected);

@@ -9,6 +9,9 @@ import io.netty.channel.ChannelPromise;
 import me.nolag.NoLag;
 import me.nolag.modules.netty.NettyChannelInjector;
 import me.nolag.platform.SchedulerAdapter;
+import me.nolag.text.AdventureText;
+import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
 import java.util.Map;
@@ -16,6 +19,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -26,10 +30,8 @@ public final class NlacNettyBridge {
     private static volatile boolean consoleAlertsEnabled = true;
     private static volatile boolean opAlertsEnabled = true;
 
-    private final java.util.concurrent.atomic.LongAdder classifiedPackets =
-            new java.util.concurrent.atomic.LongAdder();
-    private final java.util.concurrent.atomic.LongAdder unclassifiedPackets =
-            new java.util.concurrent.atomic.LongAdder();
+    private final LongAdder classifiedPackets = new LongAdder();
+    private final LongAdder unclassifiedPackets = new LongAdder();
 
     static void configureAlerts(boolean console, boolean ops) {
         consoleAlertsEnabled = console;
@@ -133,7 +135,7 @@ public final class NlacNettyBridge {
     public boolean isInstalled(UUID playerId) {
         if (playerId == null) return false;
         PlayerChannelEntry entry = entries.get(playerId);
-        if (entry == null || !entry.installed) return false;
+        if (entry == null || entry.retired || !entry.installed) return false;
         Channel channel = entry.channel;
         return channel != null && channel.isOpen();
     }
@@ -151,10 +153,10 @@ public final class NlacNettyBridge {
     }
 
     static SchedulerAdapter.TaskHandle dispatchAlert(SchedulerAdapter scheduler, Logger logger,
-                                                     net.kyori.adventure.text.Component alert,
+                                                     Component alert,
                                                      String checkLabel, String playerName) {
         if (logger != null) {
-            String plain = me.nolag.text.AdventureText.plain(alert);
+            String plain = AdventureText.plain(alert);
             if (consoleAlertsEnabled) {
                 logger.info(plain);
             } else {
@@ -165,13 +167,13 @@ public final class NlacNettyBridge {
             return null;
         }
         SchedulerAdapter.TaskHandle task = scheduler.runGlobal(() -> {
-            org.bukkit.entity.Player[] onlinePlayers;
+            Player[] onlinePlayers;
             try {
-                onlinePlayers = org.bukkit.Bukkit.getOnlinePlayers().toArray(org.bukkit.entity.Player[]::new);
+                onlinePlayers = Bukkit.getOnlinePlayers().toArray(Player[]::new);
             } catch (RuntimeException ignored) {
                 return;
             }
-            for (org.bukkit.entity.Player recipient : onlinePlayers) {
+            for (Player recipient : onlinePlayers) {
                 if (isAlertRecipient(recipient)) {
                     scheduler.runEntity(recipient, () -> {
                         if (isAlertRecipient(recipient)) {
@@ -196,7 +198,6 @@ public final class NlacNettyBridge {
     }
 
     void registerAutoTotem(Player player, AutoTotemCheck check, AutoTotemCheck.Session session) {
-        if (player == null || check == null || session == null) return;
         while (true) {
             PlayerChannelEntry entry = obtainEntry(player);
             synchronized (entry) {
@@ -213,7 +214,6 @@ public final class NlacNettyBridge {
     }
 
     void unregisterAutoTotem(UUID playerId, AutoTotemCheck.Session session) {
-        if (playerId == null) return;
         PlayerChannelEntry entry = entries.get(playerId);
         if (entry == null) return;
         synchronized (entry) {
@@ -225,7 +225,6 @@ public final class NlacNettyBridge {
     }
 
     void registerBoatFly(Player player, BoatFlyCheck check, BoatFlyCheck.Session session) {
-        if (player == null || check == null || session == null) return;
         while (true) {
             PlayerChannelEntry entry = obtainEntry(player);
             synchronized (entry) {
@@ -242,7 +241,6 @@ public final class NlacNettyBridge {
     }
 
     void unregisterBoatFly(UUID playerId, BoatFlyCheck.Session session) {
-        if (playerId == null) return;
         PlayerChannelEntry entry = entries.get(playerId);
         if (entry == null) return;
         synchronized (entry) {
@@ -254,7 +252,6 @@ public final class NlacNettyBridge {
     }
 
     void registerSpeed(Player player, SpeedCheck check, SpeedCheck.Session session) {
-        if (player == null || check == null || session == null) return;
         while (true) {
             PlayerChannelEntry entry = obtainEntry(player);
             synchronized (entry) {
@@ -271,7 +268,6 @@ public final class NlacNettyBridge {
     }
 
     void unregisterSpeed(UUID playerId, SpeedCheck.Session session) {
-        if (playerId == null) return;
         PlayerChannelEntry entry = entries.get(playerId);
         if (entry == null) return;
         synchronized (entry) {
@@ -283,7 +279,6 @@ public final class NlacNettyBridge {
     }
 
     void registerReach(Player player, ReachCheck check, ReachCheck.PlayerData session) {
-        if (player == null || check == null || session == null) return;
         while (true) {
             PlayerChannelEntry entry = obtainEntry(player);
             synchronized (entry) {
@@ -300,7 +295,6 @@ public final class NlacNettyBridge {
     }
 
     void unregisterReach(UUID playerId, ReachCheck.PlayerData session) {
-        if (playerId == null) return;
         PlayerChannelEntry entry = entries.get(playerId);
         if (entry == null) return;
         synchronized (entry) {
@@ -346,8 +340,12 @@ public final class NlacNettyBridge {
         if (entry.channel != channel) {
             detachChannelLocked(entry);
             entry.channel = channel;
-            entry.closeListener = future -> handleChannelClosed(entry);
-            channel.closeFuture().addListener(entry.closeListener);
+            ChannelFutureListener closeListener = future -> handleChannelClosed(entry);
+            entry.closeListener = closeListener;
+            channel.closeFuture().addListener(closeListener);
+            if (entry.retired || !channel.isOpen() || entry.channel != channel) {
+                return;
+            }
         }
 
         BridgeHandler handler = new BridgeHandler(entry);
@@ -457,6 +455,7 @@ public final class NlacNettyBridge {
         entry.retired = true;
         entry.installed = false;
         entry.installationPending = false;
+        entry.player = null;
         entry.retryScheduled.set(false);
         SchedulerAdapter.TaskHandle retryTask = entry.retryTask;
         entry.retryTask = null;
@@ -482,7 +481,6 @@ public final class NlacNettyBridge {
     }
 
     private static void removeHandler(Channel channel, BridgeHandler expected) {
-        if (channel == null || expected == null) return;
         Runnable removal = () -> {
             try {
                 if (channel.pipeline().get(HANDLER_NAME) == expected) {
@@ -572,11 +570,11 @@ public final class NlacNettyBridge {
 
         @Override
         public void write(ChannelHandlerContext context, Object message, ChannelPromise promise) throws Exception {
-            if (message != null && !entry.retired && entry.handler == this && entry.reachCheck != null) {
-                if (OUTBOUND_KINDS.get(message.getClass()) == OutboundPacketKind.KEEP_ALIVE_OUT) {
-                    ReachCheck reach = entry.reachCheck;
+            if (message != null && !entry.retired && entry.handler == this) {
+                ReachCheck reach = entry.reachCheck;
+                if (reach != null && OUTBOUND_KINDS.get(message.getClass()) == OutboundPacketKind.KEEP_ALIVE_OUT) {
                     ReachCheck.PlayerData reachSession = entry.reachSession;
-                    if (reach != null && reachSession != null && reach.isEnabled()) {
+                    if (reachSession != null && reach.isEnabled()) {
                         reach.onOutboundKeepAlivePacket(reachSession, message, System.nanoTime());
                     }
                 }
@@ -620,8 +618,6 @@ public final class NlacNettyBridge {
                     if (autoTotem != null && autoTotemSession != null && autoTotem.isEnabled()) {
                         autoTotem.onInboundPacket(autoTotemSession, kind, message, System.nanoTime());
                     }
-                }
-                case OTHER -> {
                 }
             }
         }

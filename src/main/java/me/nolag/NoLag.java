@@ -660,9 +660,6 @@ public final class NoLag extends JavaPlugin {
     }
 
     private static void applyParsedConfiguration(FileConfiguration target, YamlConfiguration snapshot) {
-        if (target == null || snapshot == null) {
-            return;
-        }
         for (String staleKey : new ArrayList<>(target.getKeys(false))) {
             target.set(staleKey, null);
         }

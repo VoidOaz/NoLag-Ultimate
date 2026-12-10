@@ -2,16 +2,6 @@ package me.nolag.modules.physics;
 
 import java.util.Arrays;
 
-/**
- * Sliding-window counter for redstone power increases of one block.
- *
- * <p>The window is split into {@value #BUCKET_COUNT} ring buckets. A fixed window that resets at
- * the boundary lets a build spend its budget on both sides of the reset and reach twice the
- * intended rate; a sliding sum does not.</p>
- *
- * <p>All methods are synchronized; redstone events may arrive on different region threads on
- * Folia.</p>
- */
 public final class RedstoneActivityWindow {
 
     private static final int BUCKET_COUNT = 8;
@@ -27,11 +17,6 @@ public final class RedstoneActivityWindow {
         Arrays.fill(bucketIds, Long.MIN_VALUE);
     }
 
-    /**
-     * Records one update and returns the number of updates inside the sliding window, capped at
-     * {@code maximumUpdates + 1} so a caller can detect "over budget" without overflow.
-     * Returns {@code -1} when this window was already retired.
-     */
     public synchronized int record(long nowNanos, long windowNanos, int maximumUpdates) {
         if (retired) {
             return -1;
@@ -54,7 +39,6 @@ public final class RedstoneActivityWindow {
         return totalFor(currentBucket, cap);
     }
 
-    /** Updates inside the sliding window that ends at {@code nowNanos}. */
     public synchronized int getUpdates(long nowNanos, long windowNanos) {
         if (retired || !hasSample) {
             return 0;
@@ -89,7 +73,6 @@ public final class RedstoneActivityWindow {
     private long bucketWidth(long windowNanos) {
         long width = Math.max(1L, windowNanos / BUCKET_COUNT);
         if (bucketNanos != width) {
-            // A changed window size invalidates the ring layout.
             bucketNanos = width;
             Arrays.fill(bucketIds, Long.MIN_VALUE);
             Arrays.fill(bucketCounts, 0);

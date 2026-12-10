@@ -12,17 +12,11 @@ final class DupeBudgetPolicy {
     }
 
     static boolean exceedsByDelta(long establishedBytes, long additionalBytes, int configuredMax) {
-        if (configuredMax <= 0 || additionalBytes <= 0L) {
-            return false;
-        }
-        return exceedsLimit(establishedBytes, additionalBytes, limitFor(configuredMax));
+        return exceedsBudget(establishedBytes, additionalBytes, configuredMax);
     }
 
-    static boolean exceedsTotal(long establishedBytes, long updatedTotalBytes, int configuredMax) {
-        if (configuredMax <= 0 || updatedTotalBytes <= 0L) {
-            return false;
-        }
-        return exceedsLimit(establishedBytes, updatedTotalBytes, limitFor(configuredMax));
+    static boolean exceedsTotal(long otherBytes, long updatedTotalBytes, int configuredMax) {
+        return exceedsBudget(otherBytes, updatedTotalBytes, configuredMax);
     }
 
     static boolean containerCapExceeded(int containers, int shulkers, boolean placingShulker,
@@ -31,17 +25,17 @@ final class DupeBudgetPolicy {
                 || (placingShulker && maxShulkers > 0 && shulkers > maxShulkers);
     }
 
-    private static long limitFor(int configuredMax) {
-        return configuredMax + (long) (configuredMax * CHUNK_BUDGET_HEADROOM);
+    static long limitFor(int configuredMax) {
+        long base = Math.max(0L, configuredMax);
+        return base + (long) (base * CHUNK_BUDGET_HEADROOM);
     }
 
-    private static boolean exceedsLimit(long establishedBytes, long incomingBytes, long limit) {
-        if (establishedBytes <= 0L) {
-            return incomingBytes > limit;
+    private static boolean exceedsBudget(long establishedBytes, long incomingBytes, int configuredMax) {
+        if (configuredMax <= 0 || incomingBytes <= 0L) {
+            return false;
         }
-        if (establishedBytes >= limit) {
-            return true;
-        }
-        return incomingBytes > limit - establishedBytes;
+        long limit = limitFor(configuredMax);
+        long remaining = limit - Math.max(0L, establishedBytes);
+        return incomingBytes > remaining;
     }
 }

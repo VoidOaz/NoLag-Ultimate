@@ -53,7 +53,6 @@ public final class EntityAIOptimizationModule implements Listener {
     private final ConcurrentMap<UUID, Set<Long>> loadedChunksByWorld = new ConcurrentHashMap<>();
 
     private TaskHandle aiTask;
-    private volatile long taskGeneration;
     private volatile boolean enabled;
     private volatile boolean throttlingActive;
     private volatile double activationRange = 48.0;
@@ -103,7 +102,6 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     public synchronized void startTask() {
-        taskGeneration++;
         throttlingActive = false;
         if (aiTask != null) {
             aiTask.cancel();
@@ -120,7 +118,6 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     public synchronized void stop() {
-        taskGeneration++;
         throttlingActive = false;
         if (aiTask != null) {
             aiTask.cancel();
@@ -143,14 +140,11 @@ public final class EntityAIOptimizationModule implements Listener {
 
     private void seedActiveRegions() {
         for (World world : Bukkit.getWorlds()) {
-            if (world == null) {
-                continue;
-            }
             Location spawn = world.getSpawnLocation();
             seedLoadedRadius(world, spawn.getBlockX() >> 4, spawn.getBlockZ() >> 4, INITIAL_SPAWN_SEED_RADIUS);
             int viewRadius = Math.max(2, Math.min(16, world.getViewDistance()));
             for (Player player : world.getPlayers()) {
-                if (player != null && player.isOnline()) {
+                if (player.isOnline()) {
                     Location loc = player.getLocation();
                     seedLoadedRadius(world, loc.getBlockX() >> 4, loc.getBlockZ() >> 4, viewRadius);
                 }
@@ -173,7 +167,7 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     private void recordLoadedChunk(Chunk chunk) {
-        if (chunk == null || plugin.getSchedulerAdapter().isFolia()) {
+        if (plugin.getSchedulerAdapter().isFolia()) {
             return;
         }
         loadedChunksByWorld
@@ -233,7 +227,7 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     private boolean isProtected(LivingEntity entity) {
-        if (entity == null || !entity.isValid() || entity.isDead()) {
+        if (!entity.isValid() || entity.isDead()) {
             return true;
         }
         if (entity instanceof Player || entity instanceof ArmorStand || entity instanceof Boss
@@ -273,9 +267,7 @@ public final class EntityAIOptimizationModule implements Listener {
         long deadline = System.nanoTime() + MAX_SCAN_NANOS;
         int inspected = 0;
         if (restoreOnly) {
-            if (!aiDisabledEntities.isEmpty()) {
-                restoreTrackedDisabledEntitiesBounded(entitiesPerRun, deadline);
-            }
+            restoreTrackedDisabledEntitiesBounded(entitiesPerRun, deadline);
             resetScanState();
             if (!enabled && aiDisabledEntities.isEmpty() && aiTask != null) {
                 aiTask.cancel();
@@ -315,7 +307,7 @@ public final class EntityAIOptimizationModule implements Listener {
                     }
 
                     World candidate = scanWorlds.get(worldCursor++);
-                    if (candidate == null || Bukkit.getWorld(candidate.getUID()) != candidate) {
+                    if (Bukkit.getWorld(candidate.getUID()) != candidate) {
                         continue;
                     }
                     Set<Long> worldChunks = loadedChunksByWorld.get(candidate.getUID());
@@ -376,8 +368,7 @@ public final class EntityAIOptimizationModule implements Listener {
                 }
             }
 
-            boolean protectedEntity = isProtected(living);
-            if (restoreOnly || protectedEntity) {
+            if (isProtected(living)) {
                 if (markedByNoLag) {
                     restoreEntityAI(living);
                 }
@@ -431,7 +422,7 @@ public final class EntityAIOptimizationModule implements Listener {
     private List<Location> snapshotPlayerLocations(World world) {
         List<Location> locations = new ArrayList<>();
         for (Player player : world.getPlayers()) {
-            if (player != null && player.isOnline()) {
+            if (player.isOnline()) {
                 locations.add(player.getLocation());
             }
         }
@@ -463,40 +454,15 @@ public final class EntityAIOptimizationModule implements Listener {
         if (!aiDisabledEntities.add(entityId)) {
             return;
         }
-
-        if (!plugin.getSchedulerAdapter().isFolia()) {
-            if (!enabled || !entity.isValid() || entity.isDead() || !entity.hasAI()
-                    || isProtected(entity) || shouldRestoreOnly(
-                    plugin.getTPSMonitor().getTPS(), plugin.getTPSMonitor().getMSPT(),
-                    emergencyMSPT, throttlingActive)
-                    || hasNearbyPlayer(entity)) {
-                aiDisabledEntities.remove(entityId);
-                return;
-            }
-            applyDisableEntityAI(entity, entityId);
+        if (!enabled || !entity.isValid() || entity.isDead() || !entity.hasAI()
+                || isProtected(entity) || shouldRestoreOnly(
+                plugin.getTPSMonitor().getTPS(), plugin.getTPSMonitor().getMSPT(),
+                emergencyMSPT, throttlingActive)
+                || hasNearbyPlayer(entity)) {
+            aiDisabledEntities.remove(entityId);
             return;
         }
-
-        long generation = taskGeneration;
-        TaskHandle handle = plugin.getSchedulerAdapter().runEntity(entity, () -> {
-            if (generation != taskGeneration || !enabled || !aiDisabledEntities.contains(entityId)) {
-                aiDisabledEntities.remove(entityId);
-                return;
-            }
-            if (!entity.isValid() || entity.isDead() || !entity.hasAI()
-                    || isProtected(entity) || shouldRestoreOnly(
-                    plugin.getTPSMonitor().getTPS(), plugin.getTPSMonitor().getMSPT(),
-                    emergencyMSPT, throttlingActive)
-                    || hasNearbyPlayer(entity)) {
-                aiDisabledEntities.remove(entityId);
-                return;
-            }
-            applyDisableEntityAI(entity, entityId);
-        }, () -> aiDisabledEntities.remove(entityId));
-
-        if (handle == null || handle.isCancelled()) {
-            aiDisabledEntities.remove(entityId);
-        }
+        applyDisableEntityAI(entity, entityId);
     }
 
     private void applyDisableEntityAI(LivingEntity entity, UUID entityId) {
@@ -520,7 +486,7 @@ public final class EntityAIOptimizationModule implements Listener {
         double entityY = entity.getY();
         double entityZ = entity.getZ();
         for (Player player : entity.getWorld().getPlayers()) {
-            if (player == null || !player.isOnline()) {
+            if (!player.isOnline()) {
                 continue;
             }
             double dx = player.getX() - entityX;
@@ -598,9 +564,6 @@ public final class EntityAIOptimizationModule implements Listener {
     public void onEntitiesLoad(EntitiesLoadEvent event) {
         if (enabled) {
             recordLoadedChunk(event.getChunk());
-        }
-        if (event.getEntities() == null) {
-            return;
         }
         for (Entity entity : event.getEntities()) {
             if (!(entity instanceof LivingEntity living)

@@ -97,9 +97,6 @@ public final class PlatformDetector {
         }
     }
 
-    /**
-     * Null-safe Folia check for code paths that run before the scheduler adapter exists.
-     */
     public static boolean isFolia(me.nolag.platform.SchedulerAdapter scheduler) {
         if (scheduler != null) {
             return scheduler.isFolia();
@@ -176,18 +173,14 @@ public final class PlatformDetector {
     }
 
     private static boolean containsAny(String value, String... identifiers) {
-        if (value == null || value.isEmpty() || identifiers == null) {
+        if (value.isEmpty()) {
             return false;
         }
-
         for (String identifier : identifiers) {
-            if (identifier != null
-                    && !identifier.isEmpty()
-                    && value.contains(identifier.toLowerCase(Locale.ROOT))) {
+            if (value.contains(identifier)) {
                 return true;
             }
         }
-
         return false;
     }
 }

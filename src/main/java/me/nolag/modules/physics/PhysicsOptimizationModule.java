@@ -23,14 +23,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-/**
- * Counts (and, when hard throttling is enabled, suppresses) redstone power increases that exceed
- * a per-block sliding-window budget while the server is under TPS pressure.
- *
- * <p>Observation is the default. With {@code advanced-optimization.redstone-hard-throttle-enabled}
- * false the module only counts and, in debug mode, logs. Suppressed updates are therefore reported
- * separately from observed ones.</p>
- */
 public final class PhysicsOptimizationModule implements Listener {
 
     private static final int MAX_TRACKED_REDSTONE_BLOCKS = 50_000;
@@ -183,10 +175,6 @@ public final class PhysicsOptimizationModule implements Listener {
                 }
             }
             if (removed > 0) {
-                // Same lock order as clearActivity() and onWorldUnload(): pruneLock then
-                // activityLifecycleLock. The cap check reads this counter under the lifecycle
-                // lock, so the decrement must happen there too, or a concurrent insert sees a
-                // stale high count and is rejected.
                 synchronized (activityLifecycleLock) {
                     final int delta = removed;
                     trackedRedstoneBlocks.updateAndGet(value -> Math.max(0, value - delta));
@@ -195,11 +183,6 @@ public final class PhysicsOptimizationModule implements Listener {
         }
     }
 
-    /**
-     * Entry/exit rule for the TPS throttle. Entry uses the reported TPS plus the worst recent tick
-     * so a violent spike is caught before the one-minute TPS average reacts; exit needs the higher
-     * hysteresis threshold so the state does not oscillate at the boundary.
-     */
     static boolean nextThrottleState(boolean active, double tps, double maxRecentTickMs,
                                      double enterTps, double exitTps) {
         if (active) {
@@ -332,9 +315,6 @@ public final class PhysicsOptimizationModule implements Listener {
         synchronized (pruneLock) {
             synchronized (activityLifecycleLock) {
                 activityGeneration.incrementAndGet();
-                // The cursor is not reset here: the generation bump already replaces the
-                // iterator, and resetting it on every unload restarted the sweep before it could
-                // evict anything on servers that reload worlds often.
                 redstoneActivity.keySet().removeIf(key -> key.worldId().equals(worldId));
                 trackedRedstoneBlocks.set(redstoneActivity.size());
             }
@@ -357,7 +337,6 @@ public final class PhysicsOptimizationModule implements Listener {
         return observationOnlyUpdates.get();
     }
 
-    /** True while the TPS/tick-time throttle window is open. */
     public boolean isThrottleWindowActive() {
         return throttleWindowActive;
     }

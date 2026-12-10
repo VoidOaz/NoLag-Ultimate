@@ -191,9 +191,6 @@ public final class ItemExpiryModule implements Listener {
         bootstrapEntityCursor = 0;
         Set<BootstrapCoord> seen = new HashSet<>();
         for (org.bukkit.World world : org.bukkit.Bukkit.getWorlds()) {
-            if (world == null) {
-                continue;
-            }
             UUID worldId = world.getUID();
             org.bukkit.Location spawn = world.getSpawnLocation();
             int scx = spawn.getBlockX() >> 4;
@@ -335,28 +332,25 @@ public final class ItemExpiryModule implements Listener {
     }
 
     public int trimCaches() {
-        java.util.concurrent.atomic.AtomicInteger removed = new java.util.concurrent.atomic.AtomicInteger();
-
-        if (plugin.getSchedulerAdapter().isFolia()) {
-            trackedItems.forEach((id, entry) -> {
-                if (entry.getItem() == null && trackedItems.remove(id, entry)) {
-                    removed.incrementAndGet();
-                }
-            });
-        } else {
-            trackedItems.forEach((id, entry) -> {
-                Item item = entry.getItem();
-                if ((item == null || !item.isValid() || item.isDead()) && trackedItems.remove(id, entry)) {
-                    removed.incrementAndGet();
-                }
-            });
-        }
-        pendingExpirations.forEach((id, ignored) -> {
-            if (!trackedItems.containsKey(id) && pendingExpirations.remove(id) != null) {
-                removed.incrementAndGet();
+        int removed = 0;
+        boolean folia = plugin.getSchedulerAdapter().isFolia();
+        for (Map.Entry<UUID, ExpiryEntry> mapEntry : trackedItems.entrySet()) {
+            UUID id = mapEntry.getKey();
+            ExpiryEntry entry = mapEntry.getValue();
+            Item item = entry.getItem();
+            boolean stale = folia
+                    ? item == null
+                    : (item == null || !item.isValid() || item.isDead());
+            if (stale && trackedItems.remove(id, entry)) {
+                removed++;
             }
-        });
-        return removed.get();
+        }
+        for (UUID id : pendingExpirations.keySet()) {
+            if (!trackedItems.containsKey(id) && pendingExpirations.remove(id) != null) {
+                removed++;
+            }
+        }
+        return removed;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -425,7 +419,6 @@ public final class ItemExpiryModule implements Listener {
         if (!enabled) return;
         Item source = event.getEntity();
         Item target = event.getTarget();
-        if (source == null || target == null) return;
 
         ItemStack sourceStack = source.getItemStack();
         ItemStack targetStack = target.getItemStack();
@@ -438,9 +431,7 @@ public final class ItemExpiryModule implements Listener {
         long fallback = now > Long.MAX_VALUE - lifetime ? Long.MAX_VALUE : now + lifetime;
         long sourceExpiry = getStoredExpiry(source, fallback);
         long mergedExpiry = Math.max(sourceExpiry, getStoredExpiry(target, fallback));
-        if (fullyConsumed) {
-            unregisterItem(source.getUniqueId());
-        } else if (isProtected(source)) {
+        if (fullyConsumed || isProtected(source)) {
             unregisterItem(source.getUniqueId());
         } else {
             registerItemAt(source, sourceExpiry);
@@ -560,7 +551,7 @@ public final class ItemExpiryModule implements Listener {
     }
 
     public void registerItem(Item item, long lifetimeSecs) {
-        if (item == null || !item.isValid() || item.isDead() || isProtected(item)) return;
+        if (isProtected(item)) return;
         long safeLifetimeSeconds = Math.max(1L, Math.min(MAX_LIFETIME_SECONDS, lifetimeSecs));
         long lifetimeMillis = safeLifetimeSeconds * 1_000L;
         long now = System.currentTimeMillis();
@@ -583,7 +574,7 @@ public final class ItemExpiryModule implements Listener {
     }
 
     private void registerItemAt(Item item, long expiryAtMillis) {
-        if (!enabled || item == null || !item.isValid() || item.isDead() || isProtected(item)) return;
+        if (!enabled || isProtected(item)) return;
         item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, expiryAtMillis);
         UUID id = item.getUniqueId();
         ExpiryEntry entry = new ExpiryEntry(new WeakReference<>(item), expiryAtMillis);
@@ -591,7 +582,7 @@ public final class ItemExpiryModule implements Listener {
     }
 
     private void processScheduledExpiry(UUID id, long expectedExpiry) {
-        if (!enabled || id == null) return;
+        if (!enabled) return;
 
         ExpiryEntry entry = trackedItems.get(id);
         if (entry == null || entry.expireAtMillis() != expectedExpiry) return;
@@ -629,7 +620,7 @@ public final class ItemExpiryModule implements Listener {
 
     private record ExpiryEntry(WeakReference<Item> itemRef, long expireAtMillis) {
         Item getItem() {
-            return itemRef != null ? itemRef.get() : null;
+            return itemRef.get();
         }
     }
 

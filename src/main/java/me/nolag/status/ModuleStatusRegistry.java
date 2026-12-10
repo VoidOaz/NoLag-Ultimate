@@ -11,16 +11,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * Collects the state of every module for {@code /nolag status}.
- *
- * <p>Each module is evaluated inside its own guard: one failing module is reported as
- * {@link ModuleStatusState#TEMPORARILY_UNAVAILABLE} and the remaining modules still print. A
- * diagnosis command must work best while the server is unhealthy.</p>
- *
- * <p>Contract: the collector reads cached counters and configuration only; it never mutates
- * module state and never runs a global scan. It may be called from the command thread.</p>
- */
 public final class ModuleStatusRegistry {
 
     private static final Map<String, Boolean> CLASS_AVAILABILITY = new ConcurrentHashMap<>();
@@ -140,8 +130,7 @@ public final class ModuleStatusRegistry {
                     : (module.isTimingsAvailable()
                             ? "Listener timing data is available; estimates are diagnostic, not causal proof. "
                             : "Timings are unavailable on this server, so MSPT estimates are disabled; "
-                            + "only listener counts are reported. ")
-                    + (module == null ? "" : module.getAnalysisCycles() + " analysis cycles completed.");
+                    + module.getAnalysisCycles() + " analysis cycles completed.");
             return status("Plugin Lag Watcher", enabled(config, "features.plugin-lag-watcher"), true,
                     module != null && module.isEnabled(), false, detail, folia);
         });
@@ -286,9 +275,6 @@ public final class ModuleStatusRegistry {
         return List.copyOf(statuses);
     }
 
-    /**
-     * Short aggregate line for the end of {@code /nolag status}.
-     */
     public static String summary(List<ModuleStatus> statuses) {
         if (statuses == null || statuses.isEmpty()) {
             return "0 modules reported";
@@ -326,8 +312,8 @@ public final class ModuleStatusRegistry {
     }
 
     private static ModuleStatus failed(String name, Throwable error) {
-        String reason = error == null ? "unknown error" : error.getClass().getSimpleName();
-        String message = error == null ? null : error.getMessage();
+        String reason = error.getClass().getSimpleName();
+        String message = error.getMessage();
         if (message != null && !message.isBlank()) {
             reason = reason + ": " + message;
         }
@@ -343,18 +329,10 @@ public final class ModuleStatusRegistry {
         return new ModuleStatus(name, state, detail);
     }
 
-    /**
-     * Reads a module switch through {@link FeatureFlags}, so both config layouts resolve the
-     * same way as the module itself does.
-     */
     private static boolean enabled(org.bukkit.configuration.file.FileConfiguration config, String key) {
         return FeatureFlags.flagEnabled(config, key);
     }
 
-    /**
-     * Fail-safe platform check: a missing scheduler adapter means "assume Folia", the same
-     * direction the Folia-bound modules use for their own disabled state.
-     */
     private static boolean isFolia(me.nolag.platform.SchedulerAdapter scheduler) {
         if (scheduler != null) {
             return scheduler.isFolia();
@@ -363,19 +341,14 @@ public final class ModuleStatusRegistry {
     }
 
     private static boolean classAvailable(NoLag plugin, String className) {
-        Boolean cached = CLASS_AVAILABILITY.get(className);
-        if (cached != null) {
-            return cached;
-        }
-        boolean available;
-        try {
-            Class.forName(className, false, plugin.getClass().getClassLoader());
-            available = true;
-        } catch (ClassNotFoundException | LinkageError exception) {
-            available = false;
-        }
-        CLASS_AVAILABILITY.put(className, available);
-        return available;
+        return CLASS_AVAILABILITY.computeIfAbsent(className, name -> {
+            try {
+                Class.forName(name, false, plugin.getClass().getClassLoader());
+                return true;
+            } catch (ClassNotFoundException | LinkageError exception) {
+                return false;
+            }
+        });
     }
 
     private interface StatusSupplier {

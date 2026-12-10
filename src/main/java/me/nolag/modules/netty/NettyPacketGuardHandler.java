@@ -6,7 +6,10 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.ReferenceCountUtil;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 
+import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -21,15 +24,16 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     private final String playerName;
 
     private long currentSecond = Long.MIN_VALUE;
-    private int packetCount = 0;
-    private int tabCompleteCount = 0;
-    private int customPayloadCount = 0;
-    private int windowClickCount = 0;
-    private boolean extremeExceededThisSecond = false;
+    private int packetCount;
+    private int tabCompleteCount;
+    private int customPayloadCount;
+    private int windowClickCount;
+    private boolean extremeExceededThisSecond;
     private volatile boolean installed;
     private volatile boolean kickScheduled;
-    private int consecutiveFloodSeconds = 0;
-    private int lastFloodSecondPackets = 0;
+    private boolean unregistered;
+    private int consecutiveFloodSeconds;
+    private int lastFloodSecondPackets;
 
     private double packetTokens = -1.0;
     private long lastRefillNanos = Long.MIN_VALUE;
@@ -43,6 +47,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     @Override
     public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
         installed = true;
+        unregistered = false;
         super.handlerAdded(ctx);
     }
 
@@ -52,7 +57,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        if (msg == null || module == null || !module.isEnabled()) {
+        if (msg == null || !module.isEnabled()) {
             super.channelRead(ctx, msg);
             return;
         }
@@ -84,9 +89,11 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             extremeExceededThisSecond = false;
             kickScheduled = true;
             module.incrementFloodPacketsBlocked();
-            module.logWarning("Terminating connection of " + playerName + " due to extreme packet flood sustained over "
-                    + sustainedSeconds + " consecutive seconds (" + sustainedPackets
-                    + " packets/s, threshold " + extremeThreshold + ")");
+            if (module.isWarningLogDue(nowNanos)) {
+                module.logWarning("Terminating connection of " + playerName + " due to extreme packet flood sustained over "
+                        + sustainedSeconds + " consecutive seconds (" + sustainedPackets
+                        + " packets/s, threshold " + extremeThreshold + ")");
+            }
             ReferenceCountUtil.release(msg);
             kickPlayer(ctx, "Extreme packet flood");
             return;
@@ -94,13 +101,13 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
         if (!consumePacketToken(nowNanos)) {
             module.incrementFloodPacketsBlocked();
-            module.logWarning("Packet rate exceeded for " + playerName);
+            if (module.isWarningLogDue(nowNanos)) {
+                module.logWarning("Packet rate exceeded for " + playerName);
+            }
             ReferenceCountUtil.release(msg);
             return;
         }
 
-        // Resolve the profile only for packets that passed the token bucket: dropped flood
-        // packets used to pay for a profile lookup too.
         Paper1218PacketInspector.PacketProfile profile = profileFor(msg);
 
         if (module.isProtectTabCompleteFlood() && profile.tabComplete()) {
@@ -121,8 +128,10 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             windowClickCount++;
             if (windowClickCount > module.getMaxWindowClickPerSecond()) {
                 module.incrementFloodPacketsBlocked();
-                module.logWarning("Inventory window-click flood from " + playerName
-                        + "; closing connection to avoid inventory desync");
+                if (module.isWarningLogDue(nowNanos)) {
+                    module.logWarning("Inventory window-click flood from " + playerName
+                            + "; closing connection to avoid inventory desync");
+                }
                 kickScheduled = true;
                 ReferenceCountUtil.release(msg);
                 kickPlayer(ctx, "Inventory packet flood");
@@ -132,14 +141,18 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
         if (module.isFilterCrashPackets() && profile.crashProne() && PACKET_INSPECTOR.isLikelyCrashPacket(msg, profile)) {
             module.incrementExploitsBlocked();
-            module.logWarning("Blocked potential crash-exploit packet (" + msg.getClass().getSimpleName() + ") from " + playerName);
+            if (module.isWarningLogDue(nowNanos)) {
+                module.logWarning("Blocked potential crash-exploit packet (" + msg.getClass().getSimpleName() + ") from " + playerName);
+            }
             ReferenceCountUtil.release(msg);
             return;
         }
 
         if (module.isFilterInvalidMovement() && PACKET_INSPECTOR.isInvalidMovementPacket(msg)) {
             module.incrementExploitsBlocked();
-            module.logWarning("Blocked invalid coordinate exploit packet from " + playerName);
+            if (module.isWarningLogDue(nowNanos)) {
+                module.logWarning("Blocked invalid coordinate exploit packet from " + playerName);
+            }
             ReferenceCountUtil.release(msg);
             return;
         }
@@ -148,7 +161,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     }
 
     void rollSecondWindow(long nowSecond) {
-        if (packetCount > 0 && module != null) {
+        if (packetCount > 0) {
             module.addPacketsInspected(packetCount);
         }
 
@@ -177,20 +190,15 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     }
 
     private void kickPlayer(ChannelHandlerContext ctx, String reason) {
-        NettyProtectionModule owner = module;
-        var scheduler = (owner != null && owner.getPlugin() != null && owner.getPlugin().isEnabled())
-                ? owner.getPlugin().getSchedulerAdapter()
-                : null;
+        var scheduler = module.getPlugin().isEnabled() ? module.getPlugin().getSchedulerAdapter() : null;
         if (scheduler == null) {
-            if (ctx != null) {
-                ctx.close();
-            }
+            ctx.close();
             kickScheduled = false;
             return;
         }
 
-        Channel channel = ctx != null ? ctx.channel() : null;
-        if (channel != null && channel.isOpen()) {
+        Channel channel = ctx.channel();
+        if (channel.isOpen()) {
             try {
                 channel.eventLoop().schedule(() -> {
                     if (channel.isOpen() && kickScheduled) {
@@ -202,17 +210,17 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
         }
 
         var dispatch = scheduler.runGlobal(() -> {
-            if (!owner.getPlugin().isEnabled()) {
+            if (!module.getPlugin().isEnabled()) {
                 kickScheduled = false;
-                if (channel != null && channel.isOpen()) {
+                if (channel.isOpen()) {
                     channel.close();
                 }
                 return;
             }
-            org.bukkit.entity.Player player = org.bukkit.Bukkit.getPlayer(playerUuid);
+            Player player = Bukkit.getPlayer(playerUuid);
             if (player == null || !player.isOnline()) {
                 kickScheduled = false;
-                if (channel != null && channel.isOpen()) {
+                if (channel.isOpen()) {
                     channel.close();
                 }
                 return;
@@ -221,7 +229,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
                 try {
                     if (player.isOnline()) {
                         player.kick(AdventureText.deserialize("&c[NoLag] ").append(Component.text(reason)));
-                    } else if (channel != null && channel.isOpen()) {
+                    } else if (channel.isOpen()) {
                         channel.close();
                     }
                 } finally {
@@ -229,22 +237,20 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
                 }
             }, () -> {
                 kickScheduled = false;
-                if (channel != null && channel.isOpen()) {
+                if (channel.isOpen()) {
                     channel.close();
                 }
             });
             if (kickTask == null || kickTask.isCancelled()) {
                 kickScheduled = false;
-                if (channel != null && channel.isOpen()) {
+                if (channel.isOpen()) {
                     channel.close();
                 }
             }
         });
         if (dispatch == null || dispatch.isCancelled()) {
             kickScheduled = false;
-            if (ctx != null) {
-                ctx.close();
-            }
+            ctx.close();
         }
     }
 
@@ -279,30 +285,29 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
-        installed = false;
-        flushInspected();
-
-        if (module != null) {
-            module.unregisterChannel(playerUuid, ctx.channel(), this);
-        }
+        cleanupRegistration(ctx);
         super.channelInactive(ctx);
     }
 
     @Override
     public void handlerRemoved(ChannelHandlerContext ctx) throws Exception {
+        cleanupRegistration(ctx);
+        super.handlerRemoved(ctx);
+    }
+
+    private void cleanupRegistration(ChannelHandlerContext ctx) {
         installed = false;
+        kickScheduled = false;
         flushInspected();
-        if (module != null) {
+        if (!unregistered) {
+            unregistered = true;
             module.unregisterChannel(playerUuid, ctx.channel(), this);
         }
-        super.handlerRemoved(ctx);
     }
 
     private void flushInspected() {
         if (packetCount > 0) {
-            if (module != null) {
-                module.addPacketsInspected(packetCount);
-            }
+            module.addPacketsInspected(packetCount);
             packetCount = 0;
         }
     }
@@ -310,14 +315,11 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         if (isBenignNetworkException(cause)) {
-
             ctx.close();
             return;
         }
 
-        if (module != null) {
-            module.getLogger().log(Level.FINE, "[NoLag-Netty] Non-network channel exception for " + playerName + ": " + cause, cause);
-        }
+        module.getLogger().log(Level.FINE, "[NoLag-Netty] Non-network channel exception for " + playerName + ": " + cause, cause);
         super.exceptionCaught(ctx, cause);
     }
 
@@ -325,7 +327,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
         if (cause == null) {
             return false;
         }
-        if (cause instanceof java.io.IOException) {
+        if (cause instanceof IOException) {
             return true;
         }
         String msg = cause.getMessage();
@@ -333,5 +335,4 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
                 || msg.contains("An existing connection was forcibly closed")
                 || msg.contains("Broken pipe"));
     }
-
 }

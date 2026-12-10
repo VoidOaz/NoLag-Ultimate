@@ -165,34 +165,28 @@ public final class WorldOptimizationModule implements Listener {
         protectionActiveSamples.set(0L);
         dutyCycleWarningLogged.set(false);
         guardMismatchWarned.set(false);
-        // A stopped module must never rescue players: the configured switch alone is not enough.
         voidTeleportEnabled = false;
     }
 
     public int trimCaches() {
-        final long now = System.nanoTime();
-        java.util.concurrent.atomic.AtomicInteger removed = new java.util.concurrent.atomic.AtomicInteger();
-        removed.addAndGet(abandonStaleOperations(now));
+        long now = System.nanoTime();
+        int removed = abandonStaleOperations(now);
         recordProtectionDutyCycle();
-        lastVoidRescueTime.forEach((id, timestamp) -> {
-            if (now - timestamp > RESCUE_ENTRY_TTL_NANOS
-                    && lastVoidRescueTime.remove(id, timestamp)) {
-                removed.incrementAndGet();
+        for (var entry : lastVoidRescueTime.entrySet()) {
+            if (now - entry.getValue() > RESCUE_ENTRY_TTL_NANOS
+                    && lastVoidRescueTime.remove(entry.getKey(), entry.getValue())) {
+                removed++;
             }
-        });
-        pendingConfirmations.forEach((key, pending) -> {
-            if (now >= pending.expiresAtNanos() && pendingConfirmations.remove(key, pending)) {
-                removed.incrementAndGet();
+        }
+        for (var entry : pendingConfirmations.entrySet()) {
+            if (now >= entry.getValue().expiresAtNanos()
+                    && pendingConfirmations.remove(entry.getKey(), entry.getValue())) {
+                removed++;
             }
-        });
-        return removed.get();
+        }
+        return removed;
     }
 
-    /**
-     * Closes operations older than twice the configured timeout. A ticket whose timeout task could
-     * not be scheduled, and whose world never fires a lifecycle event, would otherwise keep the
-     * guard busy for the rest of the uptime.
-     */
     private int abandonStaleOperations(long nowNanos) {
         long hardCapNanos = Math.max(1L, operationTimeoutTicks * 2L) * 50_000_000L;
         int abandoned = operationGuard.abandonOlderThan(nowNanos, hardCapNanos);
@@ -220,17 +214,14 @@ public final class WorldOptimizationModule implements Listener {
             closed++;
         }
 
-        plugin.getLogger().warning("[WorldOptimization] Forced " + closed
-                + " stale world operation(s) to close after " + (hardCapNanos / 1_000_000_000L)
-                + "s without a lifecycle event; recovery protection is released.");
+        if (closed > 0) {
+            plugin.getLogger().warning("[WorldOptimization] Forced " + closed
+                    + " stale world operation(s) to close after " + (hardCapNanos / 1_000_000_000L)
+                    + "s without a lifecycle event; recovery protection is released.");
+        }
         return closed;
     }
 
-    /**
-     * Samples whether operation protection is active. A protection window that covers more than
-     * half of the samples means the adaptive features are effectively switched off, which is a
-     * configuration problem rather than a transient operation.
-     */
     private void recordProtectionDutyCycle() {
         if (!enabled) {
             return;
@@ -342,13 +333,11 @@ public final class WorldOptimizationModule implements Listener {
         }
 
         long now = System.nanoTime();
-        if (!pendingConfirmations.isEmpty()) {
-            pendingConfirmations.forEach((key, pending) -> {
-                if (now >= pending.expiresAtNanos()) {
-                    pendingConfirmations.remove(key, pending);
-                }
-            });
-        }
+        pendingConfirmations.forEach((key, pending) -> {
+            if (now >= pending.expiresAtNanos()) {
+                pendingConfirmations.remove(key, pending);
+            }
+        });
 
         String sourceKey = getSourceKey(sender);
         if (parsed.confirmation()) {
@@ -459,7 +448,7 @@ public final class WorldOptimizationModule implements Listener {
         if (sender instanceof Player player) {
             return player.getUniqueId().toString();
         }
-        return sender == null ? "unknown" : sender.getName().toLowerCase(Locale.ROOT);
+        return sender.getName().toLowerCase(Locale.ROOT);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -523,8 +512,8 @@ public final class WorldOptimizationModule implements Listener {
         World world = event.getWorld();
         worldSaveEvents.incrementAndGet();
         lastWorldSaveAtMillis = System.currentTimeMillis();
-        lastSavedWorldName = world == null ? "Unknown" : world.getName();
-        OperationTicket saveTicket = world == null ? null : findMatchingOperation(world.getName(), OperationType.SAVE);
+        lastSavedWorldName = world.getName();
+        OperationTicket saveTicket = findMatchingOperation(world.getName(), OperationType.SAVE);
         if (saveTicket != null) {
             confirmPendingOperation(saveTicket, "Bukkit world save");
             if (saveTicket.completionScheduled.compareAndSet(false, true)) {
@@ -539,14 +528,11 @@ public final class WorldOptimizationModule implements Listener {
     private OperationTicket beginOperation(OperationType type, String worldName,
                                            String sourceKey, String source, boolean pendingCommand) {
         long id = operationSequence.incrementAndGet();
-        OperationTicket ticket = new OperationTicket(id, type, worldName == null ? "" : worldName,
-                sourceKey == null ? "unknown" : sourceKey, source, pendingCommand);
+        OperationTicket ticket = new OperationTicket(id, type, worldName, sourceKey, source, pendingCommand);
         activeOperations.put(id, ticket);
         operationGuard.beginOperation(ticket.startedAtNanos);
 
         if (pendingCommand) {
-            // A confirmed DELETE can spend seconds in file I/O; the short pending window would
-            // drop its protection while the deletion is still running.
             long pendingTimeout = ticket.type == OperationType.DELETE
                     ? operationTimeoutTicks
                     : Math.min(operationTimeoutTicks, PENDING_COMMAND_TIMEOUT_TICKS);
@@ -591,15 +577,13 @@ public final class WorldOptimizationModule implements Listener {
             if (timeout == null || timeout.isCancelled()) {
                 plugin.getLogger().warning("[WorldOptimization] Could not schedule a world-operation "
                         + "timeout; closing the operation now instead of waiting for a lifecycle event.");
-                // Fail-safe: without a timeout task an unobserved world keeps the guard busy and
-                // switches off every adaptive feature that reads the protection window.
                 completeOperation(ticket, "Timeout scheduling failed");
             }
         }
     }
 
     private void confirmPendingOperation(OperationTicket ticket, String reason) {
-        if (ticket == null || ticket.completed.get() || !ticket.pendingCommand.compareAndSet(true, false)) {
+        if (ticket.completed.get() || !ticket.pendingCommand.compareAndSet(true, false)) {
             return;
         }
         recordConfirmedOperationStart(ticket);
@@ -639,7 +623,7 @@ public final class WorldOptimizationModule implements Listener {
     }
 
     private boolean matchesWorldName(String expected, String actual) {
-        if (expected == null || expected.isBlank() || actual == null || actual.isBlank()) {
+        if (expected.isBlank() || actual.isBlank()) {
             return false;
         }
         String left = expected.toLowerCase(Locale.ROOT);
@@ -657,7 +641,7 @@ public final class WorldOptimizationModule implements Listener {
     }
 
     private void cancelPendingOperation(OperationTicket ticket, String reason) {
-        if (ticket == null || !ticket.pendingCommand.get() || !ticket.completed.compareAndSet(false, true)) {
+        if (!ticket.pendingCommand.get() || !ticket.completed.compareAndSet(false, true)) {
             return;
         }
         activeOperations.remove(ticket.id, ticket);
@@ -675,7 +659,7 @@ public final class WorldOptimizationModule implements Listener {
     }
 
     private void completeOperation(OperationTicket ticket, String reason) {
-        if (ticket == null || !ticket.completed.compareAndSet(false, true)) {
+        if (!ticket.completed.compareAndSet(false, true)) {
             return;
         }
         ticket.pendingCommand.set(false);
@@ -702,10 +686,6 @@ public final class WorldOptimizationModule implements Listener {
         plugin.getLogger().fine("[WorldOptimization] " + lastOperationSummary + " (" + reason + ").");
     }
 
-    /**
-     * Removes only the pending confirmation that belongs to this ticket. Removing by source key
-     * alone also deleted an unrelated DELETE confirmation from the same sender.
-     */
     private void removeMatchingPendingConfirmation(OperationTicket ticket) {
         pendingConfirmations.forEach((key, pending) -> {
             if (key.equals(ticket.sourceKey)

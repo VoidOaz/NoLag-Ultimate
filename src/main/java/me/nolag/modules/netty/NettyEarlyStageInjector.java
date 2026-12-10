@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
@@ -66,7 +67,7 @@ final class NettyEarlyStageInjector {
     boolean hasActiveListener() {
         boolean active = false;
         for (Channel listener : listeners) {
-            if (listener == null || !listener.isOpen() || !listener.isRegistered()) {
+            if (!listener.isOpen() || !listener.isRegistered()) {
                 listeners.remove(listener);
             } else {
                 active = true;
@@ -77,7 +78,7 @@ final class NettyEarlyStageInjector {
 
     void scheduleHook() {
         synchronized (lifecycleLock) {
-            if (stopped || !module.isEnabled()
+            if (stopped || !plugin.isEnabled() || !module.isEnabled()
                     || !(module.isEarlyStageProtectionEnabled() || module.isProtectConcurrentConnectionFlood())) {
                 return;
             }
@@ -96,10 +97,10 @@ final class NettyEarlyStageInjector {
             }
 
             long generation = lifecycleGeneration.get();
-            int[] attempts = {0};
-            boolean[] finalDispatched = {false};
+            AtomicInteger attempts = new AtomicInteger();
+            AtomicBoolean finalDispatched = new AtomicBoolean();
             retryTask = scheduler.runGlobalTimer(() -> {
-                if (stopped || lifecycleGeneration.get() != generation || finalDispatched[0]) {
+                if (stopped || lifecycleGeneration.get() != generation || finalDispatched.get()) {
                     cancelRetryTask();
                     return;
                 }
@@ -107,9 +108,9 @@ final class NettyEarlyStageInjector {
                     cancelRetryTask();
                     return;
                 }
-                int attempt = ++attempts[0];
+                int attempt = attempts.incrementAndGet();
                 if (attempt >= MAX_ATTEMPTS) {
-                    finalDispatched[0] = true;
+                    finalDispatched.set(true);
                     cancelRetryTask();
                 }
                 attemptHook(generation, () -> {
@@ -215,6 +216,13 @@ final class NettyEarlyStageInjector {
 
         try {
             pipeline.addBefore(acceptor, ACCEPT_GUARD, new AcceptGuardHandler(generation));
+            if (stopped || lifecycleGeneration.get() != generation) {
+                ChannelHandler current = pipeline.get(ACCEPT_GUARD);
+                if (current instanceof AcceptGuardHandler guard && guard.generation == generation) {
+                    pipeline.remove(guard);
+                }
+                return;
+            }
             registerListener(listener);
         } catch (RuntimeException exception) {
             logger.log(Level.FINE, "[NoLag-Netty] Could not attach listener guard", exception);
@@ -223,6 +231,10 @@ final class NettyEarlyStageInjector {
 
     private void registerListener(Channel listener) {
         if (listeners.add(listener)) {
+            if (stopped || !listener.isOpen()) {
+                listeners.remove(listener);
+                return;
+            }
             listener.closeFuture().addListener(ignored -> listeners.remove(listener));
         }
     }
@@ -240,6 +252,11 @@ final class NettyEarlyStageInjector {
                     && lifecycleGeneration.get() == generation && module.isEnabled()) {
                 try {
                     children.add(child);
+                    if (stopped || lifecycleGeneration.get() != generation) {
+                        children.remove(child);
+                        context.fireChannelRead(message);
+                        return;
+                    }
                     child.closeFuture().addListener(ignored -> {
                         children.remove(child);
                         childGuards.remove(child);
@@ -271,7 +288,7 @@ final class NettyEarlyStageInjector {
                 channel.close();
                 return;
             }
-            if (!module.isEarlyStageProtectionEnabled()) {
+            if (!module.isEarlyStageProtectionEnabled() || stopped || lifecycleGeneration.get() != generation) {
                 return;
             }
             try {
@@ -398,9 +415,6 @@ final class NettyEarlyStageInjector {
     }
 
     void markPlayStage(Channel child) {
-        if (child == null) {
-            return;
-        }
         ChannelHandler guard = childGuards.get(child);
         if (guard instanceof NettyPreLoginGuardHandler earlyGuard) {
             earlyGuard.markPlayStage();
@@ -418,7 +432,7 @@ final class NettyEarlyStageInjector {
     }
 
     void removeChildGuard(Channel child) {
-        if (child == null || !child.isOpen() || !child.isRegistered()) {
+        if (!child.isOpen() || !child.isRegistered()) {
             return;
         }
         ChannelHandler expected = childGuards.remove(child);
@@ -543,9 +557,6 @@ final class NettyEarlyStageInjector {
     static boolean detachStaleChildPreLoginGuard(ChannelPipeline pipeline,
                                                  ChannelHandler expectedGuard,
                                                  long removeUpToGeneration) {
-        if (pipeline == null) {
-            return false;
-        }
         String name = NettyPreLoginGuardHandler.handlerName();
         ChannelHandler currentGuard = pipeline.get(name);
         if (currentGuard == null) {

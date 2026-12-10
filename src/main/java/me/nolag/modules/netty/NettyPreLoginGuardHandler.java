@@ -39,7 +39,7 @@ final class NettyPreLoginGuardHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        if (msg == null || module == null || !module.isEnabled() || !module.isEarlyStageProtectionEnabled()) {
+        if (msg == null || !module.isEnabled() || !module.isEarlyStageProtectionEnabled()) {
             ctx.fireChannelRead(msg);
             return;
         }
@@ -64,7 +64,9 @@ final class NettyPreLoginGuardHandler extends ChannelInboundHandlerAdapter {
         if (tokens < 1.0) {
             closing = true;
             module.incrementFloodPacketsBlocked();
-            module.logWarning("Pre-login packet rate exceeded for " + remoteAddress(ctx));
+            if (module.isWarningLogDue(now)) {
+                module.logWarning("Pre-login packet rate exceeded for " + remoteAddress(ctx));
+            }
             ReferenceCountUtil.release(msg);
             ctx.close();
             return;
@@ -80,8 +82,7 @@ final class NettyPreLoginGuardHandler extends ChannelInboundHandlerAdapter {
 
     private String remoteAddress(ChannelHandlerContext ctx) {
         try {
-            var channel = ctx.channel();
-            return channel == null ? "unknown" : String.valueOf(channel.remoteAddress());
+            return String.valueOf(ctx.channel().remoteAddress());
         } catch (RuntimeException exception) {
             return "unknown";
         }

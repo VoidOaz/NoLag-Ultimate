@@ -2,17 +2,20 @@ package me.nolag.modules.anticheat;
 
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
-import org.bukkit.Bukkit;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
+import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.Waterlogged;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Boat;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -22,6 +25,7 @@ import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityExplodeEvent;
+import org.bukkit.event.entity.EntityMountEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
@@ -31,16 +35,17 @@ import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.vehicle.VehicleEnterEvent;
 import org.bukkit.event.vehicle.VehicleExitEvent;
 import org.bukkit.event.vehicle.VehicleMoveEvent;
-import org.bukkit.Location;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.ArrayDeque;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -54,6 +59,7 @@ import java.util.logging.Logger;
 public final class BoatFlyCheck implements Listener {
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1L);
+    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long AIRTIME_LIMIT_NANOS = SECOND;
     private static final long TELEPORT_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long IMPULSE_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2L);
@@ -62,6 +68,7 @@ public final class BoatFlyCheck implements Listener {
     private static final long MIN_VERTICAL_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(45L);
     private static final int HOVER_PACKET_THRESHOLD = 5;
     private static final int GRAVITY_SAMPLE_THRESHOLD = 4;
+    private static final int PACKET_RING_CAPACITY = 64;
     private static final double TICK_NANOS = 50_000_000.0D;
     private static final double MAX_BOAT_SPEED_PER_SECOND = 90.0D;
     private static final double MIN_VERTICAL_MOVEMENT = 1.0E-7D;
@@ -71,29 +78,94 @@ public final class BoatFlyCheck implements Listener {
     private static final MethodType DOUBLE_ACCESSOR_TYPE = MethodType.methodType(double.class, Object.class);
     private static final MethodType OBJECT_ACCESSOR_TYPE = MethodType.methodType(Object.class, Object.class);
 
+    private static final Set<Material> WATER_MATERIALS = EnumSet.of(
+            Material.WATER,
+            Material.BUBBLE_COLUMN,
+            Material.KELP,
+            Material.KELP_PLANT,
+            Material.SEAGRASS,
+            Material.TALL_SEAGRASS,
+            Material.SEA_PICKLE
+    );
+    private static final Set<Material> TALL_SUPPORT_MATERIALS = buildTallSupportMaterials();
+    private static final Set<Material> CARPET_MATERIALS = buildCarpetMaterials();
+
+    private static Set<Material> buildTallSupportMaterials() {
+        EnumSet<Material> materials = EnumSet.noneOf(Material.class);
+        materials.addAll(Tag.FENCES.getValues());
+        materials.addAll(Tag.WALLS.getValues());
+        materials.addAll(Tag.FENCE_GATES.getValues());
+        for (Material material : Material.values()) {
+            String name = material.name();
+            if (name.endsWith("_FENCE") || name.endsWith("_WALL") || name.endsWith("_FENCE_GATE")) {
+                materials.add(material);
+            }
+        }
+        return materials;
+    }
+
+    private static Set<Material> buildCarpetMaterials() {
+        EnumSet<Material> materials = EnumSet.noneOf(Material.class);
+        materials.addAll(Tag.CARPETS.getValues());
+        for (Material material : Material.values()) {
+            if (material.name().endsWith("_CARPET")) {
+                materials.add(material);
+            }
+        }
+        return materials;
+    }
+
     private static final ClassValue<PacketAccessors> PACKET_ACCESSORS = new ClassValue<>() {
         @Override
         protected PacketAccessors computeValue(Class<?> type) {
             if (!isVehicleMovePacket(type)) return PacketAccessors.UNSUPPORTED;
             try {
-                MethodHandle x = findDoubleAccessor(type, new String[]{"getX", "x", "a"}, new String[]{"x", "b"});
-                MethodHandle y = findDoubleAccessor(type, new String[]{"getY", "y", "e"}, new String[]{"y", "c"});
-                MethodHandle z = findDoubleAccessor(type, new String[]{"getZ", "z", "f"}, new String[]{"z", "d"});
+                MethodHandle x = findDoubleAccessor(type, new String[]{"getX", "x"}, new String[]{"x"});
+                MethodHandle y = findDoubleAccessor(type, new String[]{"getY", "y"}, new String[]{"y"});
+                MethodHandle z = findDoubleAccessor(type, new String[]{"getZ", "z"}, new String[]{"z"});
                 if (x != null && y != null && z != null) {
                     return new PacketAccessors(x, y, z, null, null, null, null, true);
                 }
-                MethodHandle position = findObjectAccessor(type,
-                        new String[]{"position", "getPosition", "b"}, new String[]{"position", "b"});
-                if (position == null) return PacketAccessors.UNSUPPORTED;
-                Class<?> vectorType = position.type().returnType();
-                MethodHandle vectorX = findDoubleAccessor(vectorType,
-                        new String[]{"x", "getX", "a"}, new String[]{"x", "d"});
-                MethodHandle vectorY = findDoubleAccessor(vectorType,
-                        new String[]{"y", "getY", "b"}, new String[]{"y", "e"});
-                MethodHandle vectorZ = findDoubleAccessor(vectorType,
-                        new String[]{"z", "getZ", "c"}, new String[]{"z", "f"});
-                if (vectorX == null || vectorY == null || vectorZ == null) return PacketAccessors.UNSUPPORTED;
-                return new PacketAccessors(null, null, null, position, vectorX, vectorY, vectorZ, true);
+                ObjectAccessor position = findObjectAccessor(type,
+                        new String[]{"position", "getPosition"}, new String[]{"position"});
+                if (position != null) {
+                    Class<?> vectorType = position.valueType();
+                    MethodHandle vectorX = findDoubleAccessor(vectorType, new String[]{"x", "getX"}, new String[]{"x"});
+                    MethodHandle vectorY = findDoubleAccessor(vectorType, new String[]{"y", "getY"}, new String[]{"y"});
+                    MethodHandle vectorZ = findDoubleAccessor(vectorType, new String[]{"z", "getZ"}, new String[]{"z"});
+                    if (vectorX == null || vectorY == null || vectorZ == null) {
+                        vectorX = findDoubleAccessor(vectorType, new String[]{"a"}, new String[]{"d"});
+                        vectorY = findDoubleAccessor(vectorType, new String[]{"b"}, new String[]{"e"});
+                        vectorZ = findDoubleAccessor(vectorType, new String[]{"c"}, new String[]{"f"});
+                    }
+                    if (vectorX != null && vectorY != null && vectorZ != null) {
+                        return new PacketAccessors(null, null, null, position.handle(),
+                                vectorX, vectorY, vectorZ, true);
+                    }
+                }
+                if (isLegacyObfuscatedVehiclePacket(type)) {
+                    MethodHandle obfX = findDoubleAccessor(type, new String[]{"a"}, new String[]{"b"});
+                    MethodHandle obfY = findDoubleAccessor(type, new String[]{"e"}, new String[]{"c"});
+                    MethodHandle obfZ = findDoubleAccessor(type, new String[]{"f"}, new String[]{"d"});
+                    if (obfX != null && obfY != null && obfZ != null) {
+                        return new PacketAccessors(obfX, obfY, obfZ, null, null, null, null, true);
+                    }
+                    ObjectAccessor obfPosition = findObjectAccessor(type, new String[]{"b"}, new String[]{"b"});
+                    if (obfPosition != null) {
+                        Class<?> vectorType = obfPosition.valueType();
+                        MethodHandle vectorX = findDoubleAccessor(vectorType,
+                                new String[]{"x", "getX", "a"}, new String[]{"x", "d"});
+                        MethodHandle vectorY = findDoubleAccessor(vectorType,
+                                new String[]{"y", "getY", "b"}, new String[]{"y", "e"});
+                        MethodHandle vectorZ = findDoubleAccessor(vectorType,
+                                new String[]{"z", "getZ", "c"}, new String[]{"z", "f"});
+                        if (vectorX != null && vectorY != null && vectorZ != null) {
+                            return new PacketAccessors(null, null, null, obfPosition.handle(),
+                                    vectorX, vectorY, vectorZ, true);
+                        }
+                    }
+                }
+                return PacketAccessors.UNSUPPORTED;
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
                 return PacketAccessors.UNSUPPORTED;
             }
@@ -155,9 +227,13 @@ public final class BoatFlyCheck implements Listener {
     }
 
     public long getPacketProtectedCount() {
-        return sessions.values().stream()
-                .filter(session -> session.active && nettyBridge.isInstalled(session.id))
-                .count();
+        long count = 0L;
+        for (Session session : sessions.values()) {
+            if (session.active && nettyBridge.isInstalled(session.id)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public long getDetectionCount() {
@@ -211,7 +287,7 @@ public final class BoatFlyCheck implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onVehicleMove(VehicleMoveEvent event) {
         if (!(event.getVehicle() instanceof Boat boat)) return;
-        java.util.List<Entity> passengers = boat.getPassengers();
+        List<Entity> passengers = boat.getPassengers();
         if (passengers.isEmpty() || !(passengers.get(0) instanceof Player player)) return;
         long now = System.nanoTime();
         Location from = event.getFrom();
@@ -246,7 +322,7 @@ public final class BoatFlyCheck implements Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onEntityMount(org.bukkit.event.entity.EntityMountEvent event) {
+    public void onEntityMount(EntityMountEvent event) {
         if (event.getMount() instanceof Boat && event.getEntity() instanceof Player player) {
             Session session = sessions.get(player.getUniqueId());
             if (session != null && session.active) {
@@ -263,10 +339,8 @@ public final class BoatFlyCheck implements Listener {
             if (session != null && session.active) {
                 session.inBoat = false;
                 long now = System.nanoTime();
-                NlacUtils.GraceState grace = session.graceState.get();
-                boolean hasGrace = isGraceActive(grace, now);
-                long graceUntil = hasGrace ? grace.untilNanos() : Long.MIN_VALUE;
-                session.snapshot = Snapshot.inactive(now, graceUntil, hasGrace);
+                long graceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+                session.snapshot = Snapshot.inactive(now, graceUntil);
                 resetMovementState(session);
             }
         }
@@ -308,10 +382,7 @@ public final class BoatFlyCheck implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onBlockExplode(BlockExplodeEvent event) {
         if (!isEnabled()) return;
-        Block block = event.getBlock();
-        if (block != null) {
-            markImpulseGraceNearLocation(block.getLocation(), EXPLOSION_GRACE_RADIUS_SQUARED);
-        }
+        markImpulseGraceNearLocation(event.getBlock().getLocation(), EXPLOSION_GRACE_RADIUS_SQUARED);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -328,41 +399,24 @@ public final class BoatFlyCheck implements Listener {
     }
 
     private void markImpulseGrace(Player player, long durationNanos, boolean resetState) {
-        if (player == null) return;
         Session session = sessions.get(player.getUniqueId());
         if (session == null || !session.active) return;
-        extendGrace(session.graceState, System.nanoTime(), durationNanos);
+        NlacUtils.extendGrace(session.graceState, System.nanoTime(), durationNanos);
         if (resetState) {
             resetMovementState(session);
         }
     }
 
-    static NlacUtils.GraceState extendGrace(AtomicReference<NlacUtils.GraceState> stateRef, long now, long durationNanos) {
-        return NlacUtils.extendGrace(stateRef, now, durationNanos);
-    }
-
-    static boolean clearExpiredGrace(AtomicReference<NlacUtils.GraceState> stateRef, long now) {
-        return NlacUtils.clearExpiredGrace(stateRef, now);
-    }
-
-    static boolean isGraceActive(NlacUtils.GraceState state, long now) {
-        return NlacUtils.isGraceActive(state, now);
-    }
-
-    private void markImpulseGraceNearBlocks(Block origin, java.util.List<Block> movedBlocks, double maxDistSq) {
-        if (origin == null || sessions.isEmpty()) return;
+    private void markImpulseGraceNearBlocks(Block origin, List<Block> movedBlocks, double maxDistSq) {
+        if (sessions.isEmpty()) return;
         markImpulseGraceNearLocation(origin.getLocation(), maxDistSq);
-        if (movedBlocks != null) {
-            for (Block moved : movedBlocks) {
-                if (moved != null) {
-                    markImpulseGraceNearLocation(moved.getLocation(), maxDistSq);
-                }
-            }
+        for (Block moved : movedBlocks) {
+            markImpulseGraceNearLocation(moved.getLocation(), maxDistSq);
         }
     }
 
     private void markImpulseGraceNearLocation(Location location, double maxDistSq) {
-        if (location == null || location.getWorld() == null || sessions.isEmpty()) return;
+        if (sessions.isEmpty() || location.getWorld() == null) return;
         UUID worldId = location.getWorld().getUID();
         double ox = location.getX() + 0.5D;
         double oy = location.getY() + 0.5D;
@@ -394,7 +448,7 @@ public final class BoatFlyCheck implements Listener {
         if (!isEnabled()) return;
         long now = System.nanoTime();
         long refreshIntervalNanos = SNAPSHOT_MAX_AGE_NANOS / 2L;
-        boolean folia = scheduler.isFolia();
+        boolean folia = scheduler != null && scheduler.isFolia();
         for (Session session : sessions.values()) {
             if (!current(session)) continue;
             Snapshot snapshot = session.snapshot;
@@ -444,13 +498,12 @@ public final class BoatFlyCheck implements Listener {
     }
 
     private static boolean isControllingDriver(Player player, Boat boat) {
-        if (player == null || boat == null) return false;
-        java.util.List<Entity> passengers = boat.getPassengers();
+        List<Entity> passengers = boat.getPassengers();
         return !passengers.isEmpty() && passengers.get(0) == player;
     }
 
     private void track(Player player) {
-        if (!isEnabled() || player == null || !player.isOnline()) return;
+        if (!isEnabled() || !player.isOnline()) return;
         UUID uuid = player.getUniqueId();
         Session existing = sessions.get(uuid);
         if (existing != null && existing.active && existing.player == player) return;
@@ -459,6 +512,15 @@ public final class BoatFlyCheck implements Listener {
         if (previous != null) retire(previous);
         updateSnapshot(session);
         nettyBridge.registerBoatFly(player, this, session);
+    }
+
+    private static boolean isBypassed(Player player, Session session, long now) {
+        long checkedAt = session.bypassCheckedAtNanos;
+        if (checkedAt == Long.MIN_VALUE || now - checkedAt > BYPASS_CACHE_NANOS) {
+            session.bypass = player.hasPermission(BYPASS_PERMISSION);
+            session.bypassCheckedAtNanos = now;
+        }
+        return session.bypass;
     }
 
     private void updateSnapshot(Session session) {
@@ -471,16 +533,14 @@ public final class BoatFlyCheck implements Listener {
         }
 
         long now = System.nanoTime();
-        clearExpiredGrace(session.graceState, now);
+        NlacUtils.clearExpiredGrace(session.graceState, now);
 
-        if (player.hasPermission(BYPASS_PERMISSION)
+        if (isBypassed(player, session, now)
                 || player.getGameMode() == GameMode.CREATIVE
                 || player.getGameMode() == GameMode.SPECTATOR) {
             Snapshot previous = session.snapshot;
-            NlacUtils.GraceState currentGrace = session.graceState.get();
-            boolean hasGrace = isGraceActive(currentGrace, now);
-            long graceUntil = hasGrace ? currentGrace.untilNanos() : Long.MIN_VALUE;
-            session.snapshot = Snapshot.inactive(now, graceUntil, hasGrace);
+            long graceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+            session.snapshot = Snapshot.inactive(now, graceUntil);
             if (previous == null || previous.active()) resetMovementState(session);
             return;
         }
@@ -489,52 +549,45 @@ public final class BoatFlyCheck implements Listener {
         if (!(ridden instanceof Boat boat) || !isControllingDriver(player, boat)) {
             session.inBoat = false;
             Snapshot previous = session.snapshot;
-            NlacUtils.GraceState currentGrace = session.graceState.get();
-            boolean hasGrace = isGraceActive(currentGrace, now);
-            long graceUntil = hasGrace ? currentGrace.untilNanos() : Long.MIN_VALUE;
-            session.snapshot = Snapshot.inactive(now, graceUntil, hasGrace);
+            long graceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+            session.snapshot = Snapshot.inactive(now, graceUntil);
             if (previous == null || previous.active()) resetMovementState(session);
             return;
         }
         session.inBoat = true;
 
         Location location = boat.getLocation();
-        World world = boat.getWorld();
+        World world = location.getWorld();
+        if (world == null) return;
         double x = location.getX();
         double y = location.getY();
         double z = location.getZ();
         Environment environment = inspectEnvironment(world, boat, x, y, z);
         now = System.nanoTime();
-        clearExpiredGrace(session.graceState, now);
+        NlacUtils.clearExpiredGrace(session.graceState, now);
         NlacUtils.GraceState currentGrace = session.graceState.get();
         int ping = Math.max(0, player.getPing());
         Snapshot previous = session.snapshot;
 
-        if (previous != null && previous.active() && previous.boatId() != null
+        if (previous != null && previous.active()
                 && previous.boatId().equals(boat.getUniqueId())
-                && previous.worldId() != null && previous.worldId().equals(world.getUID())) {
+                && previous.worldId().equals(world.getUID())) {
             double serverDistance = distance(previous.x(), previous.y(), previous.z(), x, y, z);
             if (serverDistance > 6.0D) {
-                currentGrace = extendGrace(session.graceState, now, TELEPORT_GRACE_NANOS);
+                currentGrace = NlacUtils.extendGrace(session.graceState, now, TELEPORT_GRACE_NANOS);
             }
         }
 
         if (environment.slimeBounce()) {
-            currentGrace = extendGrace(session.graceState, now, IMPULSE_GRACE_NANOS);
+            currentGrace = NlacUtils.extendGrace(session.graceState, now, IMPULSE_GRACE_NANOS);
         }
 
-        boolean graceActive = isGraceActive(currentGrace, now);
-        boolean hasGrace = graceActive;
-        long graceUntil = graceActive ? currentGrace.untilNanos() : Long.MIN_VALUE;
-        if (previous != null && previous.hasTeleportGrace() && now - previous.teleportGraceUntilNanos() < 0L
-                && (!hasGrace || previous.teleportGraceUntilNanos() - graceUntil > 0L)) {
-            hasGrace = true;
-            graceUntil = previous.teleportGraceUntilNanos();
-        }
+        long graceUntil = NlacUtils.activeGraceUntil(
+                currentGrace, previous != null ? previous.teleportGraceUntilNanos() : Long.MIN_VALUE, now);
 
         Snapshot next = new Snapshot(true, boat.getUniqueId(), world.getUID(), x, y, z, ping,
                 environment.waterOrBubble(), environment.solidOrLiquid(), environment.known(),
-                now, graceUntil, hasGrace);
+                now, graceUntil);
         session.snapshot = next;
 
         if (previous == null || !previous.active() || !boat.getUniqueId().equals(previous.boatId())
@@ -544,13 +597,13 @@ public final class BoatFlyCheck implements Listener {
     }
 
     private Environment inspectEnvironment(World world, Boat boat, double x, double y, double z) {
-        int centerX = floor(x);
+        int centerX = NlacUtils.floor(x);
         int minHeight = world.getMinHeight();
         int maxHeight = world.getMaxHeight() - 1;
-        int centerY = Math.max(minHeight, Math.min(maxHeight, floor(y)));
-        int standardMinimumY = Math.max(minHeight, Math.min(centerY, floor(y - 0.62D)));
-        int tallMinimumY = Math.max(minHeight, Math.min(standardMinimumY, floor(y - 1.05D)));
-        int centerZ = floor(z);
+        int centerY = Math.max(minHeight, Math.min(maxHeight, NlacUtils.floor(y)));
+        int standardMinimumY = Math.max(minHeight, Math.min(centerY, NlacUtils.floor(y - 0.62D)));
+        int tallMinimumY = Math.max(minHeight, Math.min(standardMinimumY, NlacUtils.floor(y - 1.05D)));
+        int centerZ = NlacUtils.floor(z);
         if (!world.isChunkLoaded(centerX >> 4, centerZ >> 4)) {
             return new Environment(false, false, false, false);
         }
@@ -561,11 +614,11 @@ public final class BoatFlyCheck implements Listener {
         boolean known = false;
 
         int bx0 = centerX;
-        int bx1 = floor(x + ENV_OFFSETS[1]);
-        int bx2 = floor(x + ENV_OFFSETS[2]);
+        int bx1 = NlacUtils.floor(x + ENV_OFFSETS[1]);
+        int bx2 = NlacUtils.floor(x + ENV_OFFSETS[2]);
         int bz0 = centerZ;
-        int bz1 = floor(z + ENV_OFFSETS[1]);
-        int bz2 = floor(z + ENV_OFFSETS[2]);
+        int bz1 = NlacUtils.floor(z + ENV_OFFSETS[1]);
+        int bz2 = NlacUtils.floor(z + ENV_OFFSETS[2]);
 
         for (int xi = 0; xi < 3; xi++) {
             int blockX = xi == 0 ? bx0 : (xi == 1 ? bx1 : bx2);
@@ -609,10 +662,10 @@ public final class BoatFlyCheck implements Listener {
             }
         }
 
-        if (!solidOrLiquid && known && boat != null) {
+        if (!solidOrLiquid && known) {
             try {
                 for (Entity nearby : boat.getNearbyEntities(0.95D, 0.85D, 0.95D)) {
-                    if (nearby != boat && (nearby instanceof Boat || nearby.getType().name().equals("SHULKER"))) {
+                    if (nearby != boat && (nearby instanceof Boat || nearby.getType() == EntityType.SHULKER)) {
                         solidOrLiquid = true;
                         break;
                     }
@@ -624,38 +677,24 @@ public final class BoatFlyCheck implements Listener {
         return new Environment(waterOrBubble, solidOrLiquid, slimeBounce, known);
     }
 
-    private static int clampInt(int value, int minimum, int maximum) {
-        return NlacUtils.clampInt(value, minimum, maximum);
-    }
-
     private static boolean isWaterMaterial(Material material) {
-        return material == Material.WATER
-                || material == Material.BUBBLE_COLUMN
-                || material == Material.KELP
-                || material == Material.KELP_PLANT
-                || material == Material.SEAGRASS
-                || material == Material.TALL_SEAGRASS
-                || material == Material.SEA_PICKLE;
+        return WATER_MATERIALS.contains(material);
     }
 
     private static boolean isTallBoatSupportMaterial(Material material) {
-        String name = material.name();
-        return name.endsWith("_FENCE") || name.endsWith("_WALL") || name.endsWith("_FENCE_GATE");
+        return TALL_SUPPORT_MATERIALS.contains(material);
     }
 
     private static boolean isBoatSupportMaterial(Material material) {
-        if (material.isSolid()
+        return material.isSolid()
                 || material == Material.LILY_PAD
                 || material == Material.SNOW
-                || material == Material.SCAFFOLDING) {
-            return true;
-        }
-        return (org.bukkit.Tag.CARPETS != null && org.bukkit.Tag.CARPETS.isTagged(material))
-                || material.name().endsWith("_CARPET");
+                || material == Material.SCAFFOLDING
+                || CARPET_MATERIALS.contains(material);
     }
 
     private boolean current(Session session) {
-        return session != null && session.active && isEnabled() && sessions.get(session.id) == session;
+        return session.active && isEnabled() && sessions.get(session.id) == session;
     }
 
     private void retire(Session session) {
@@ -663,7 +702,8 @@ public final class BoatFlyCheck implements Listener {
         session.inBoat = false;
         nettyBridge.unregisterBoatFly(session.id, session);
         session.graceState.set(NlacUtils.GraceState.NONE);
-        session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE, false);
+        session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
+        resetMovementState(session);
     }
 
     void handleChannelClosed(UUID playerId, Session session) {
@@ -671,7 +711,8 @@ public final class BoatFlyCheck implements Listener {
             session.active = false;
             session.inBoat = false;
             session.graceState.set(NlacUtils.GraceState.NONE);
-            session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE, false);
+            session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
+            resetMovementState(session);
         }
     }
 
@@ -706,35 +747,25 @@ public final class BoatFlyCheck implements Listener {
         session.lastGravityViolationNanos = Long.MIN_VALUE;
         session.upwardSamples = 0;
         session.lastUpwardViolationNanos = Long.MIN_VALUE;
-        session.packetTimes.clear();
+        session.packetTimeHead = 0;
+        session.packetTimeCount = 0;
         session.lastPacketRateViolationNanos = Long.MIN_VALUE;
     }
 
     private void inspectPacket(Session session, Object packet, PacketAccessors accessors, long now) {
-        long generation = session.resetGeneration.get();
-        if (session.appliedResetGeneration != generation || (session.lastInspectionMode != 0 && session.lastInspectionMode != 1)) {
-            applyNettyReset(session);
-            session.appliedResetGeneration = generation;
-        }
-        session.lastInspectionMode = 1;
-
-        if (clearExpiredGrace(session.graceState, now)) {
-            session.lastPacketAtNanos = Long.MIN_VALUE;
-            resetFlightSamples(session);
-        }
         Snapshot snapshot = session.snapshot;
-        boolean underGrace = isGraceActive(session.graceState.get(), now)
-                || (snapshot != null && snapshot.hasTeleportGrace() && now - snapshot.teleportGraceUntilNanos() < 0L);
+        if (NlacUtils.clearExpiredGrace(session.graceState, now)) {
+            resetMovementState(session);
+        }
+        boolean underGrace = NlacUtils.isGraceActive(session.graceState.get(), now)
+                || (snapshot != null && snapshot.teleportGraceUntilNanos() != Long.MIN_VALUE
+                && now - snapshot.teleportGraceUntilNanos() < 0L);
         if (snapshot == null || !snapshot.active() || !snapshot.environmentKnown()
                 || now - snapshot.capturedAtNanos() > SNAPSHOT_MAX_AGE_NANOS
                 || underGrace) {
             if (snapshot != null && snapshot.active() && now - snapshot.capturedAtNanos() > SNAPSHOT_MAX_AGE_NANOS) {
                 requestSnapshotRefresh(session, now);
             }
-            return;
-        }
-
-        if (!accessors.supported()) {
             return;
         }
 
@@ -753,6 +784,8 @@ public final class BoatFlyCheck implements Listener {
                 y = (double) accessors.vectorY().invokeExact(position);
                 z = (double) accessors.vectorZ().invokeExact(position);
             }
+        } catch (Error error) {
+            throw error;
         } catch (Throwable throwable) {
             return;
         }
@@ -760,70 +793,74 @@ public final class BoatFlyCheck implements Listener {
         if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
                 || Math.abs(x) > 3.0E7D || Math.abs(y) > 3.0E7D || Math.abs(z) > 3.0E7D) return;
 
-        if (session.lastPacketAtNanos == Long.MIN_VALUE) {
+        synchronized (session.moveLock) {
+            if (!session.active || !isEnabled()) return;
+            long generation = session.resetGeneration.get();
+            if (session.appliedResetGeneration != generation
+                    || (session.lastInspectionMode != 0 && session.lastInspectionMode != 1)) {
+                applyNettyReset(session);
+                session.appliedResetGeneration = generation;
+            }
+            session.lastInspectionMode = 1;
+
+            if (session.lastPacketAtNanos == Long.MIN_VALUE) {
+                setPreviousPosition(session, x, y, z, now);
+                return;
+            }
+
+            long elapsedNanos = Math.max(1L, now - session.lastPacketAtNanos);
+            double deltaX = x - session.lastX;
+            double deltaY = y - session.lastY;
+            double deltaZ = z - session.lastZ;
+            double distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
+            double pingAllowance = Math.min(4.0D, snapshot.ping() * 0.02D);
+            double maximumDistance = MAX_BOAT_SPEED_PER_SECOND * Math.max(0.05D, elapsedNanos / (double) SECOND)
+                    + 1.0D + pingAllowance;
+
+            if (distance > maximumDistance) {
+                registerViolation(session, "VehicleDesync", now);
+                setPreviousPosition(session, x, y, z, now);
+                resetFlightSamples(session);
+                return;
+            }
+
+            checkPacketRate(session, snapshot.ping(), now);
             setPreviousPosition(session, x, y, z, now);
-            return;
-        }
 
-        long elapsedNanos = Math.max(1L, now - session.lastPacketAtNanos);
-        double deltaX = x - session.lastX;
-        double deltaY = y - session.lastY;
-        double deltaZ = z - session.lastZ;
-        double distance = Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
-        double pingAllowance = Math.min(4.0D, snapshot.ping() * 0.02D);
-        double maximumDistance = MAX_BOAT_SPEED_PER_SECOND * Math.max(0.05D, elapsedNanos / (double) SECOND)
-                + 1.0D + pingAllowance;
+            boolean unsupported = !snapshot.solidOrLiquid() && !snapshot.waterOrBubble();
+            if (!unsupported) {
+                resetFlightSamples(session);
+                session.pendingElapsedNanos = 0L;
+                session.pendingDeltaY = 0.0D;
+                session.lastVerticalVelocity = 0.0D;
+                session.hasVerticalVelocity = false;
+                return;
+            }
 
-        if (distance > maximumDistance) {
-            registerViolation(session, "VehicleDesync", now);
-            setPreviousPosition(session, x, y, z, now);
-            resetFlightSamples(session);
-            return;
-        }
+            session.pendingElapsedNanos += elapsedNanos;
+            session.pendingDeltaY += deltaY;
+            if (session.pendingElapsedNanos < MIN_VERTICAL_WINDOW_NANOS) {
+                return;
+            }
 
-        checkPacketRate(session, snapshot.ping(), now);
-        setPreviousPosition(session, x, y, z, now);
-
-        boolean unsupported = !snapshot.solidOrLiquid() && !snapshot.waterOrBubble();
-        if (!unsupported) {
-            resetFlightSamples(session);
+            double windowTicks = Math.max(0.90D, Math.min(8.0D, session.pendingElapsedNanos / TICK_NANOS));
+            double windowDeltaY = session.pendingDeltaY;
             session.pendingElapsedNanos = 0L;
             session.pendingDeltaY = 0.0D;
-            session.lastVerticalVelocity = 0.0D;
-            session.hasVerticalVelocity = false;
-            return;
+
+            evaluateUnsupportedVertical(session, snapshot.ping(), windowDeltaY, windowTicks, now);
         }
-
-        session.pendingElapsedNanos += elapsedNanos;
-        session.pendingDeltaY += deltaY;
-        if (session.pendingElapsedNanos < MIN_VERTICAL_WINDOW_NANOS) {
-            return;
-        }
-
-        double windowTicks = Math.max(0.90D, Math.min(4.0D, session.pendingElapsedNanos / TICK_NANOS));
-        double windowDeltaY = session.pendingDeltaY;
-        session.pendingElapsedNanos = 0L;
-        session.pendingDeltaY = 0.0D;
-
-        evaluateUnsupportedVertical(session, snapshot.ping(), windowDeltaY, windowTicks, now);
     }
 
     private void inspectBukkitMove(Session session, Location from, Location to, long now) {
-        if (!current(session) || from == null || to == null) return;
-        long generation = session.resetGeneration.get();
-        if (session.appliedResetGeneration != generation || (session.lastInspectionMode != 0 && session.lastInspectionMode != 2)) {
-            applyNettyReset(session);
-            session.appliedResetGeneration = generation;
-        }
-        session.lastInspectionMode = 2;
-
-        if (clearExpiredGrace(session.graceState, now)) {
-            session.lastBukkitMoveNanos = Long.MIN_VALUE;
-            resetFlightSamples(session);
+        if (!current(session)) return;
+        if (NlacUtils.clearExpiredGrace(session.graceState, now)) {
+            resetMovementState(session);
         }
         Snapshot snapshot = session.snapshot;
-        boolean underGrace = isGraceActive(session.graceState.get(), now)
-                || (snapshot != null && snapshot.hasTeleportGrace() && now - snapshot.teleportGraceUntilNanos() < 0L);
+        boolean underGrace = NlacUtils.isGraceActive(session.graceState.get(), now)
+                || (snapshot != null && snapshot.teleportGraceUntilNanos() != Long.MIN_VALUE
+                && now - snapshot.teleportGraceUntilNanos() < 0L);
         if (snapshot == null || !snapshot.active() || !snapshot.environmentKnown()
                 || now - snapshot.capturedAtNanos() > SNAPSHOT_MAX_AGE_NANOS || underGrace) {
             if (snapshot != null && snapshot.active()
@@ -834,29 +871,41 @@ public final class BoatFlyCheck implements Listener {
         }
         if (from.getWorld() != to.getWorld()) return;
 
-        long elapsedNanos = session.lastBukkitMoveNanos == Long.MIN_VALUE
-                ? (long) TICK_NANOS
-                : Math.max((long) TICK_NANOS, Math.min(TimeUnit.MILLISECONDS.toNanos(500L), now - session.lastBukkitMoveNanos));
-        session.lastBukkitMoveNanos = now;
-        double elapsedSeconds = elapsedNanos / (double) SECOND;
-        double elapsedTicks = Math.max(1.0D, Math.min(4.0D, elapsedNanos / TICK_NANOS));
+        synchronized (session.moveLock) {
+            if (!current(session)) return;
+            long generation = session.resetGeneration.get();
+            if (session.appliedResetGeneration != generation
+                    || (session.lastInspectionMode != 0 && session.lastInspectionMode != 2)) {
+                applyNettyReset(session);
+                session.appliedResetGeneration = generation;
+            }
+            session.lastInspectionMode = 2;
 
-        double deltaY = to.getY() - from.getY();
-        double distance = from.distance(to);
-        double pingAllowance = Math.min(4.0D, snapshot.ping() * 0.02D);
-        double maximumDistance = MAX_BOAT_SPEED_PER_SECOND * elapsedSeconds + 1.0D + pingAllowance;
-        if (distance > maximumDistance) {
-            registerViolation(session, "VehicleDesync", now);
-            resetFlightSamples(session);
-            return;
-        }
+            long elapsedNanos = session.lastBukkitMoveNanos == Long.MIN_VALUE
+                    ? (long) TICK_NANOS
+                    : Math.max((long) TICK_NANOS,
+                    Math.min(TimeUnit.MILLISECONDS.toNanos(500L), now - session.lastBukkitMoveNanos));
+            session.lastBukkitMoveNanos = now;
+            double elapsedSeconds = elapsedNanos / (double) SECOND;
+            double elapsedTicks = Math.max(1.0D, Math.min(8.0D, elapsedNanos / TICK_NANOS));
 
-        boolean unsupported = !snapshot.solidOrLiquid() && !snapshot.waterOrBubble();
-        if (!unsupported) {
-            resetFlightSamples(session);
-            return;
+            double deltaY = to.getY() - from.getY();
+            double distance = from.distance(to);
+            double pingAllowance = Math.min(4.0D, snapshot.ping() * 0.02D);
+            double maximumDistance = MAX_BOAT_SPEED_PER_SECOND * elapsedSeconds + 1.0D + pingAllowance;
+            if (distance > maximumDistance) {
+                registerViolation(session, "VehicleDesync", now);
+                resetFlightSamples(session);
+                return;
+            }
+
+            boolean unsupported = !snapshot.solidOrLiquid() && !snapshot.waterOrBubble();
+            if (!unsupported) {
+                resetFlightSamples(session);
+                return;
+            }
+            evaluateUnsupportedVertical(session, snapshot.ping(), deltaY, elapsedTicks, now);
         }
-        evaluateUnsupportedVertical(session, snapshot.ping(), deltaY, elapsedTicks, now);
     }
 
     private void evaluateUnsupportedVertical(Session session, int ping, double deltaY, double ticks, long now) {
@@ -950,13 +999,20 @@ public final class BoatFlyCheck implements Listener {
     }
 
     private void checkPacketRate(Session session, int ping, long now) {
-        ArrayDeque<Long> packetTimes = session.packetTimes;
         long cutoff = now - SECOND;
-        while (!packetTimes.isEmpty() && packetTimes.peekFirst() - cutoff < 0L) packetTimes.removeFirst();
+        long[] times = session.packetTimes;
+        while (session.packetTimeCount > 0 && times[session.packetTimeHead] - cutoff < 0L) {
+            session.packetTimeHead = (session.packetTimeHead + 1) & (PACKET_RING_CAPACITY - 1);
+            session.packetTimeCount--;
+        }
         int limit = 35 + Math.min(15, ping / 25);
-        if (packetTimes.size() <= limit) packetTimes.addLast(now);
+        if (session.packetTimeCount <= limit && session.packetTimeCount < PACKET_RING_CAPACITY) {
+            int tail = (session.packetTimeHead + session.packetTimeCount) & (PACKET_RING_CAPACITY - 1);
+            times[tail] = now;
+            session.packetTimeCount++;
+        }
 
-        if (packetTimes.size() > limit
+        if (session.packetTimeCount > limit
                 && (session.lastPacketRateViolationNanos == Long.MIN_VALUE
                 || now - session.lastPacketRateViolationNanos >= SECOND)) {
             session.lastPacketRateViolationNanos = now;
@@ -1072,17 +1128,23 @@ public final class BoatFlyCheck implements Listener {
         return false;
     }
 
-    private static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
-        return NlacUtils.unreflectMethod(method);
+    private static boolean isLegacyObfuscatedVehiclePacket(Class<?> type) {
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            if (current.getSimpleName().equals("PacketPlayInVehicleMove")) {
+                return true;
+            }
+        }
+        return !type.isRecord();
     }
 
-    private static MethodHandle findObjectAccessor(Class<?> type, String[] methodNames, String[] fieldNames)
+    private static ObjectAccessor findObjectAccessor(Class<?> type, String[] methodNames, String[] fieldNames)
             throws IllegalAccessException {
         for (String name : methodNames) {
             try {
                 Method method = type.getMethod(name);
                 if (method.getReturnType().isPrimitive()) continue;
-                return unreflectMethod(method).asType(OBJECT_ACCESSOR_TYPE);
+                return new ObjectAccessor(NlacUtils.unreflectMethod(method).asType(OBJECT_ACCESSOR_TYPE),
+                        method.getReturnType());
             } catch (NoSuchMethodException ignored) {
             }
             for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
@@ -1090,7 +1152,8 @@ public final class BoatFlyCheck implements Listener {
                     Method method = current.getDeclaredMethod(name);
                     if (method.getReturnType().isPrimitive()) continue;
                     if (method.trySetAccessible() || java.lang.reflect.Modifier.isPublic(method.getModifiers())) {
-                        return unreflectMethod(method).asType(OBJECT_ACCESSOR_TYPE);
+                        return new ObjectAccessor(NlacUtils.unreflectMethod(method).asType(OBJECT_ACCESSOR_TYPE),
+                                method.getReturnType());
                     }
                 } catch (NoSuchMethodException | RuntimeException | LinkageError ignored) {
                 }
@@ -1106,7 +1169,9 @@ public final class BoatFlyCheck implements Listener {
                         continue;
                     }
                     if (field.trySetAccessible()) {
-                        return MethodHandles.lookup().unreflectGetter(field).asType(OBJECT_ACCESSOR_TYPE);
+                        return new ObjectAccessor(
+                                MethodHandles.lookup().unreflectGetter(field).asType(OBJECT_ACCESSOR_TYPE),
+                                field.getType());
                     }
                 } catch (NoSuchFieldException | RuntimeException | LinkageError ignored) {
                 }
@@ -1122,7 +1187,7 @@ public final class BoatFlyCheck implements Listener {
             try {
                 Method method = type.getMethod(name);
                 if (method.getReturnType() != double.class && method.getReturnType() != Double.class) continue;
-                return unreflectMethod(method).asType(DOUBLE_ACCESSOR_TYPE);
+                return NlacUtils.unreflectMethod(method).asType(DOUBLE_ACCESSOR_TYPE);
             } catch (NoSuchMethodException ignored) {
             }
             for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
@@ -1130,7 +1195,7 @@ public final class BoatFlyCheck implements Listener {
                     Method method = current.getDeclaredMethod(name);
                     if (method.getReturnType() != double.class && method.getReturnType() != Double.class) continue;
                     if (method.trySetAccessible() || java.lang.reflect.Modifier.isPublic(method.getModifiers())) {
-                        return unreflectMethod(method).asType(DOUBLE_ACCESSOR_TYPE);
+                        return NlacUtils.unreflectMethod(method).asType(DOUBLE_ACCESSOR_TYPE);
                     }
                 } catch (NoSuchMethodException | RuntimeException | LinkageError ignored) {
                 }
@@ -1156,10 +1221,6 @@ public final class BoatFlyCheck implements Listener {
         return null;
     }
 
-    private static int floor(double value) {
-        return NlacUtils.floor(value);
-    }
-
     private static double distance(double x1, double y1, double z1, double x2, double y2, double z2) {
         double x = x2 - x1;
         double y = y2 - y1;
@@ -1171,37 +1232,42 @@ public final class BoatFlyCheck implements Listener {
         private final UUID id;
         private final Player player;
         private final String name;
+        private final Object moveLock = new Object();
         private final Object violationLock = new Object();
         private final AtomicBoolean kickScheduled = new AtomicBoolean();
         private final AtomicLong resetGeneration = new AtomicLong();
         private final AtomicLong lastSnapshotRefreshRequestNanos = new AtomicLong(Long.MIN_VALUE);
         private final AtomicInteger violationLevel = new AtomicInteger();
-        private final ArrayDeque<Long> packetTimes = new ArrayDeque<>();
+        private final long[] packetTimes = new long[PACKET_RING_CAPACITY];
+        private int packetTimeHead;
+        private int packetTimeCount;
         private final AtomicReference<NlacUtils.GraceState> graceState = new AtomicReference<>(NlacUtils.GraceState.NONE);
         private volatile boolean active = true;
         private volatile boolean inBoat;
+        private volatile boolean bypass;
+        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
         private volatile Snapshot snapshot;
-        private volatile long appliedResetGeneration;
-        private volatile int lastInspectionMode;
+        private long appliedResetGeneration;
+        private int lastInspectionMode;
         private volatile long lastViolationAtNanos = Long.MIN_VALUE;
-        private volatile long lastPacketAtNanos = Long.MIN_VALUE;
-        private volatile long lastBukkitMoveNanos = Long.MIN_VALUE;
-        private volatile long lastPacketRateViolationNanos = Long.MIN_VALUE;
-        private volatile long airtimeStartNanos = Long.MIN_VALUE;
-        private volatile long lastAirTimeViolationNanos = Long.MIN_VALUE;
-        private volatile long lastHoverViolationNanos = Long.MIN_VALUE;
-        private volatile long lastGravityViolationNanos = Long.MIN_VALUE;
-        private volatile long lastUpwardViolationNanos = Long.MIN_VALUE;
-        private volatile double lastX;
-        private volatile double lastY;
-        private volatile double lastZ;
-        private volatile long pendingElapsedNanos;
-        private volatile double pendingDeltaY;
-        private volatile double lastVerticalVelocity;
-        private volatile boolean hasVerticalVelocity;
-        private volatile int hoverPackets;
-        private volatile int lowGravitySamples;
-        private volatile int upwardSamples;
+        private long lastPacketAtNanos = Long.MIN_VALUE;
+        private long lastBukkitMoveNanos = Long.MIN_VALUE;
+        private long lastPacketRateViolationNanos = Long.MIN_VALUE;
+        private long airtimeStartNanos = Long.MIN_VALUE;
+        private long lastAirTimeViolationNanos = Long.MIN_VALUE;
+        private long lastHoverViolationNanos = Long.MIN_VALUE;
+        private long lastGravityViolationNanos = Long.MIN_VALUE;
+        private long lastUpwardViolationNanos = Long.MIN_VALUE;
+        private double lastX;
+        private double lastY;
+        private double lastZ;
+        private long pendingElapsedNanos;
+        private double pendingDeltaY;
+        private double lastVerticalVelocity;
+        private boolean hasVerticalVelocity;
+        private int hoverPackets;
+        private int lowGravitySamples;
+        private int upwardSamples;
 
         private Session(Player player) {
             this.id = player.getUniqueId();
@@ -1212,13 +1278,16 @@ public final class BoatFlyCheck implements Listener {
 
     private record Snapshot(boolean active, UUID boatId, UUID worldId, double x, double y, double z,
                             int ping, boolean waterOrBubble, boolean solidOrLiquid, boolean environmentKnown,
-                            long capturedAtNanos, long teleportGraceUntilNanos, boolean hasTeleportGrace) {
-        private static Snapshot inactive(long now, long graceUntil, boolean hasGrace) {
-            return new Snapshot(false, null, null, 0.0D, 0.0D, 0.0D, 0, false, false, false, now, graceUntil, hasGrace);
+                            long capturedAtNanos, long teleportGraceUntilNanos) {
+        private static Snapshot inactive(long now, long graceUntil) {
+            return new Snapshot(false, null, null, 0.0D, 0.0D, 0.0D, 0, false, false, false, now, graceUntil);
         }
     }
 
     private record Environment(boolean waterOrBubble, boolean solidOrLiquid, boolean slimeBounce, boolean known) {
+    }
+
+    private record ObjectAccessor(MethodHandle handle, Class<?> valueType) {
     }
 
     private record PacketAccessors(MethodHandle x, MethodHandle y, MethodHandle z, MethodHandle position,
@@ -1238,8 +1307,8 @@ public final class BoatFlyCheck implements Listener {
             String root = "anticheat.boat-fly.";
             boolean checkEnabled = pluginEnabled && config.getBoolean(root + "enabled", true);
             boolean kickEnabled = config.getBoolean(root + "kick.enabled", false);
-            int alertViolationLevel = clampInt(config.getInt(root + "alert-vl", 5), 1, 100);
-            int kickViolationLevel = clampInt(config.getInt(root + "kick.vl", 10), 2, 100);
+            int alertViolationLevel = NlacUtils.clampInt(config.getInt(root + "alert-vl", 5), 1, 100);
+            int kickViolationLevel = NlacUtils.clampInt(config.getInt(root + "kick.vl", 10), 2, 100);
             String alertMessage = config.getString(root + "messages.alert",
                     "&8[&cNLAC&8] &e{player} &7failed BoatFly check &8(&c{type}&8) &7| &eVL: {vl}");
             String kickMessage = config.getString(root + "messages.kick",

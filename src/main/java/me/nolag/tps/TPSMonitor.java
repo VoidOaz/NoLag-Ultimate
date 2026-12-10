@@ -44,7 +44,6 @@ public final class TPSMonitor {
     private volatile double tpsThreshold = 16.0;
     private volatile String lowTpsWarningTemplate = LOW_TPS_DEFAULT_MESSAGE;
     private volatile boolean running;
-    private boolean fallbackTpsInitialized;
 
     private TaskHandle trackerTask;
 
@@ -77,8 +76,6 @@ public final class TPSMonitor {
                     + "TPS/MSPT values stay unavailable instead of reporting a running monitor.");
             return;
         }
-        // Lag spikes are detected from the tick-time samples in updateMetrics; a separate 1-tick
-        // task doubled the scheduler load for the same data.
         running = true;
     }
 
@@ -115,7 +112,6 @@ public final class TPSMonitor {
         currentTPS = Double.NaN;
         currentMSPT = Double.NaN;
         worstRecentTickMs = Double.NaN;
-        fallbackTpsInitialized = false;
     }
 
     private void updateMetrics() {
@@ -125,7 +121,6 @@ public final class TPSMonitor {
         try {
             updateMetricsUnsafe();
         } catch (RuntimeException | LinkageError failure) {
-            // A repeating task must never die on a metric or message failure.
             plugin.getLogger().warning("[NoLag] TPS monitor update failed: " + failure);
         }
     }
@@ -142,7 +137,6 @@ public final class TPSMonitor {
             double[] tpsArray = Bukkit.getTPS();
             if (tpsArray != null && tpsArray.length > 0 && Double.isFinite(tpsArray[0]) && tpsArray[0] > 0.0) {
                 currentTPS = Math.min(NOMINAL_TPS, Math.max(0.0, tpsArray[0]));
-                fallbackTpsInitialized = true;
                 updatedTPS = true;
             }
         } catch (RuntimeException | LinkageError failure) {
@@ -161,12 +155,9 @@ public final class TPSMonitor {
 
         if (!updatedTPS && diffMillis > 0.0) {
             double calculatedTPS = Math.min(NOMINAL_TPS, Math.max(0.0, 20_000.0 / diffMillis));
-            if (!fallbackTpsInitialized) {
-                currentTPS = calculatedTPS;
-                fallbackTpsInitialized = true;
-            } else {
-                currentTPS = currentTPS * (1.0D - FALLBACK_TPS_ALPHA) + calculatedTPS * FALLBACK_TPS_ALPHA;
-            }
+            currentTPS = Double.isFinite(currentTPS)
+                    ? currentTPS * (1.0D - FALLBACK_TPS_ALPHA) + calculatedTPS * FALLBACK_TPS_ALPHA
+                    : calculatedTPS;
         }
 
         if (!updatedMSPT) {
@@ -206,10 +197,6 @@ public final class TPSMonitor {
         }
     }
 
-    /**
-     * Logs a spike when the worst tick since the last sample overran its 50 ms budget. The monitor
-     * already reads {@code Bukkit.getTickTimes()}, so this needs no extra task.
-     */
     private void checkLagSpike(long now) {
         double threshold = lagSpikeOverrunMs;
         double worstTick = worstRecentTickMs;
@@ -249,21 +236,17 @@ public final class TPSMonitor {
             SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
             boolean folia = scheduler != null && scheduler.isFolia();
             for (Player player : Bukkit.getOnlinePlayers()) {
-                if (player == null) {
-                    continue;
-                }
                 Runnable notifyPlayer = () -> {
                     if (player.isOnline() && (player.isOp() || player.hasPermission("nolag.admin"))) {
                         player.sendMessage(message);
                     }
                 };
-                if (folia && scheduler != null) {
+                if (folia) {
                     scheduler.runEntity(player, notifyPlayer);
                 } else {
                     notifyPlayer.run();
                 }
             }
-            // The cooldown is consumed only after the warning was built and sent.
             lastLowTpsWarningNanos.compareAndSet(prevWarning, now);
         } catch (RuntimeException | LinkageError failure) {
             plugin.getLogger().warning("[NoLag] Low TPS warning could not be sent: " + failure);
@@ -291,9 +274,6 @@ public final class TPSMonitor {
                 overrunMs, intervalMs));
     }
 
-    /**
-     * Reads a world entity count. Main or region thread only; the Bukkit API is not thread-safe.
-     */
     public static int getEntityCountSafe(World world) {
         if (world == null) return 0;
         try {
@@ -307,9 +287,6 @@ public final class TPSMonitor {
         }
     }
 
-    /**
-     * Reads a world chunk count. Main or region thread only; the Bukkit API is not thread-safe.
-     */
     public static int getLoadedChunkCount(World world) {
         if (world == null) return 0;
         try {
@@ -331,10 +308,6 @@ public final class TPSMonitor {
         return this.currentMSPT;
     }
 
-    /**
-     * Highest single-tick duration in the last {@value #WORST_TICK_SAMPLES} ticks, in ms.
-     * Returns {@code NaN} when the server API is unavailable.
-     */
     public double getMaxRecentTickMs() {
         return this.worstRecentTickMs;
     }

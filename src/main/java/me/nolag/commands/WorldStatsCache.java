@@ -21,9 +21,6 @@ public final class WorldStatsCache {
         long chunks = 0L;
         try {
             for (World world : Bukkit.getWorlds()) {
-                if (world == null) {
-                    continue;
-                }
                 entities += entityCount(world);
                 chunks += chunkCount(world);
             }

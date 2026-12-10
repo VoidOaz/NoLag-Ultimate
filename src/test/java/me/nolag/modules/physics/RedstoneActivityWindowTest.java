@@ -19,10 +19,8 @@ class RedstoneActivityWindowTest {
         }
         assertEquals(5, last);
 
-        // A fixed window reset here; the sliding window keeps the previous bucket.
         assertEquals(6, window.record(1_010L, WINDOW, 8));
 
-        // The running sum saturates at maximumUpdates + 1, so callers never overflow.
         int saturated = 0;
         for (int i = 0; i < 20; i++) {
             saturated = window.record(1_020L, WINDOW, 8);

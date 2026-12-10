@@ -97,22 +97,19 @@ public final class CommandSecurityModule implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onPlayerCommandSend(PlayerCommandSendEvent event) {
-        if (!commandFilterEnabled || event == null) {
+        if (!commandFilterEnabled) {
             return;
         }
         Player player = event.getPlayer();
-        if (player == null || hasCommandFilterBypass(player)) {
+        if (hasCommandFilterBypass(player)) {
             return;
         }
-        Collection<String> commands = event.getCommands();
-        if (commands != null && !commands.isEmpty()) {
-            commands.removeIf(this::isCommandBlocked);
-        }
+        event.getCommands().removeIf(this::isCommandBlocked);
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onTabComplete(TabCompleteEvent event) {
-        if (!commandFilterEnabled || event == null) {
+        if (!commandFilterEnabled) {
             return;
         }
         CommandSender sender = event.getSender();
@@ -134,18 +131,12 @@ public final class CommandSecurityModule implements Listener {
         if (hasArgumentWhitespace(trimmedLeading)) {
             if (!cmdToken.isEmpty() && isCommandBlocked(cmdToken)) {
                 event.setCancelled(true);
-                List<String> completions = event.getCompletions();
-                if (completions != null) {
-                    completions.clear();
-                }
+                event.getCompletions().clear();
             }
             return;
         }
 
-        List<String> completions = event.getCompletions();
-        if (completions != null && !completions.isEmpty()) {
-            completions.removeIf(this::isCommandBlocked);
-        }
+        event.getCompletions().removeIf(this::isCommandBlocked);
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -177,11 +168,11 @@ public final class CommandSecurityModule implements Listener {
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onServerCommand(ServerCommandEvent event) {
-        if (!commandFilterEnabled || event == null) {
+        if (!commandFilterEnabled) {
             return;
         }
         CommandSender sender = event.getSender();
-        if (sender == null || sender instanceof ConsoleCommandSender
+        if (sender instanceof ConsoleCommandSender
                 || sender instanceof RemoteConsoleCommandSender
                 || sender instanceof BlockCommandSender) {
             return;
@@ -205,9 +196,7 @@ public final class CommandSecurityModule implements Listener {
     private void notifyBlockedCommand(Player player, String cmdOnly) {
         long now = System.currentTimeMillis();
         Long lastWarn = lastCommandWarningTime.get(player.getUniqueId());
-        boolean sendWarning = (lastWarn == null || (now - lastWarn) > 1500L);
-
-        if (!sendWarning) {
+        if (lastWarn != null && (now - lastWarn) <= 1500L) {
             return;
         }
 
@@ -232,7 +221,6 @@ public final class CommandSecurityModule implements Listener {
         boolean folia = scheduler != null && scheduler.isFolia();
         Runnable notifyOnlineAdmins = () -> {
             for (Player online : Bukkit.getOnlinePlayers()) {
-                if (online == null) continue;
                 Runnable notifyPlayer = () -> {
                     if (online.isOnline() && online.hasPermission("nolag.commandfilter.notify")) {
                         online.sendMessage(formatted);
@@ -257,7 +245,7 @@ public final class CommandSecurityModule implements Listener {
         if (blocked.isEmpty() || rawCommand == null) {
             return false;
         }
-        String cmdOnly = normalizeCommandToken(rawCommand);
+        String cmdOnly = extractCommandToken(rawCommand);
         if (cmdOnly.isEmpty()) {
             return false;
         }
@@ -273,7 +261,7 @@ public final class CommandSecurityModule implements Listener {
         if (target == null) {
             return false;
         }
-        String pluginNamespace = (target instanceof PluginCommand pluginCmd && pluginCmd.getPlugin() != null)
+        String pluginNamespace = target instanceof PluginCommand pluginCmd
                 ? pluginCmd.getPlugin().getName()
                 : null;
         return matchesBlockedTarget(cmdOnly, target.getName(), target.getAliases(), pluginNamespace, blocked);
@@ -317,7 +305,11 @@ public final class CommandSecurityModule implements Listener {
         }
         Player player = event.getPlayer();
         if (player.isGliding()) {
-            enforceElytraProtection(player, null);
+            enforceElytraProtection(player, cancel -> {
+                if (Boolean.TRUE.equals(cancel)) {
+                    player.setGliding(false);
+                }
+            });
         }
     }
 
@@ -378,14 +370,6 @@ public final class CommandSecurityModule implements Listener {
         return trimmed.substring(start, end);
     }
 
-    static String normalizeCommandToken(String rawToken) {
-        if (rawToken == null || rawToken.isBlank()) {
-            return "";
-        }
-        String token = extractCommandToken(rawToken);
-        return token;
-    }
-
     static boolean hasArgumentWhitespace(String trimmedLeadingBuffer) {
         if (trimmedLeadingBuffer == null || trimmedLeadingBuffer.isEmpty()) {
             return false;
@@ -427,7 +411,7 @@ public final class CommandSecurityModule implements Listener {
     }
 
     private static void addCommandCandidates(Set<String> candidates, String raw, String pluginNamespace) {
-        String normalized = normalizeCommandToken(raw);
+        String normalized = extractCommandToken(raw);
         if (normalized.isEmpty()) {
             return;
         }

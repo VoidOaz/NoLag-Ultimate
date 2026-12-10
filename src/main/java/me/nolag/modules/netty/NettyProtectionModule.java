@@ -1,5 +1,6 @@
 package me.nolag.modules.netty;
 
+import com.google.common.net.InetAddresses;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.util.concurrent.Future;
@@ -18,15 +19,13 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 
-import com.google.common.net.InetAddresses;
-
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -34,9 +33,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Logger;
 
@@ -46,6 +45,7 @@ public final class NettyProtectionModule implements Listener {
             "&c[NoLag] Server is under high connection load. Please try again shortly.");
     private static final Component KICK_THROTTLE_COMPONENT = AdventureText.deserialize(
             "&c[NoLag] Too many connection attempts from your network. Please wait a moment.");
+    private static final long WARNING_LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5);
 
     private final NoLag plugin;
     private final NettyServerAdapter serverAdapter;
@@ -100,7 +100,7 @@ public final class NettyProtectionModule implements Listener {
     private static final int MAX_EVICT_PROBES = 16;
     private static final int TARGET_EVICTIONS = 4;
     private static final int MAX_FORCE_CLEANUP_SCAN_BUDGET = 1024;
-    private static final int MAX_QUEUE_DRAIN_PER_PASS = 2048;
+    private static final int MAX_QUEUE_DRAIN_PER_PASS = 512;
     private static final long IP_BUCKET_CLEANUP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30);
 
     private final Map<String, IpConnectionBucket> ipBuckets = new ConcurrentHashMap<>();
@@ -226,10 +226,11 @@ public final class NettyProtectionModule implements Listener {
             }
             if (injector.isInitialized()) {
                 Runnable reinjectTask = () -> {
+                    SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+                    boolean folia = scheduler != null && scheduler.isFolia();
                     for (Player player : Bukkit.getOnlinePlayers()) {
-                        if (player == null) continue;
-                        if (plugin.getSchedulerAdapter() != null && plugin.getSchedulerAdapter().isFolia()) {
-                            plugin.getSchedulerAdapter().runEntity(player, () -> injectIfAllowed(player));
+                        if (folia) {
+                            scheduler.runEntity(player, () -> injectIfAllowed(player));
                         } else {
                             injectIfAllowed(player);
                         }
@@ -341,8 +342,10 @@ public final class NettyProtectionModule implements Listener {
             event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, capacityExceeded[0]
                     ? KICK_CAPACITY_COMPONENT
                     : KICK_THROTTLE_COMPONENT);
-            logWarning(capacityExceeded[0] ? "IP tracking table at capacity; rejecting new IP: " + hostAddress
-                    : "Throttled connection flood attempt from IP: " + hostAddress);
+            if (isWarningLogDue(now)) {
+                logWarning(capacityExceeded[0] ? "IP tracking table at capacity; rejecting new IP: " + hostAddress
+                        : "Throttled connection flood attempt from IP: " + hostAddress);
+            }
         }
     }
 
@@ -359,7 +362,6 @@ public final class NettyProtectionModule implements Listener {
         }
         SocketAddress remote = channel.remoteAddress();
         if (!(remote instanceof InetSocketAddress inetRemote)) {
-
             return true;
         }
         InetAddress address = inetRemote.getAddress();
@@ -389,8 +391,11 @@ public final class NettyProtectionModule implements Listener {
         }
         if (!acquired[0]) {
             totalConnectionFloodsBlocked.increment();
-            logWarning("Rejected connection from " + host + ": concurrent-connection limit ("
-                    + maxConcurrentConnectionsPerIp + ") reached.");
+            long now = System.nanoTime();
+            if (isWarningLogDue(now)) {
+                logWarning("Rejected connection from " + host + ": concurrent-connection limit ("
+                        + maxConcurrentConnectionsPerIp + ") reached.");
+            }
             return false;
         }
         AtomicBoolean released = new AtomicBoolean();
@@ -452,7 +457,7 @@ public final class NettyProtectionModule implements Listener {
         cancelChannelRetry(uuid);
         channelLookupWarnings.remove(uuid);
         PendingInjection pending = pendingInjections.remove(uuid);
-        if (pending != null && pending.channel() != null) {
+        if (pending != null) {
             injector.uninjectChannel(pending.channel(), pending.handler());
         }
         Channel bypassed = injector.getChannel(player);
@@ -468,11 +473,7 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void injectPlayer(Player player) {
-        if (!enabled || !plugin.isEnabled() || player == null || !player.isOnline()) return;
-
-        if (!injector.isInitialized()) {
-            return;
-        }
+        if (!enabled || !plugin.isEnabled() || !player.isOnline() || !injector.isInitialized()) return;
 
         UUID uuid = player.getUniqueId();
         String name = player.getName();
@@ -617,7 +618,7 @@ public final class NettyProtectionModule implements Listener {
 
     private boolean scheduleChannelRetry(Player player, boolean logExhausted) {
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (!enabled || !plugin.isEnabled() || scheduler == null || player == null || !player.isOnline()) return false;
+        if (!enabled || !plugin.isEnabled() || scheduler == null || !player.isOnline()) return false;
         UUID uuid = player.getUniqueId();
         long expectedGeneration = injectionGeneration.get();
 
@@ -674,7 +675,6 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void cancelPendingRetryTask(UUID uuid) {
-        if (uuid == null) return;
         synchronized (channelRetryTasks) {
             SchedulerAdapter.TaskHandle task = channelRetryTasks.remove(uuid);
             if (task != null) task.cancel();
@@ -682,7 +682,6 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void cancelChannelRetry(UUID uuid) {
-        if (uuid == null) return;
         synchronized (channelRetryTasks) {
             SchedulerAdapter.TaskHandle task = channelRetryTasks.remove(uuid);
             if (task != null) task.cancel();
@@ -701,7 +700,7 @@ public final class NettyProtectionModule implements Listener {
 
     private void closeUnprotectedChannel(Player player, Channel channel) {
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && plugin.isEnabled() && player != null && player.isOnline()) {
+        if (scheduler != null && plugin.isEnabled() && player.isOnline()) {
             scheduler.runEntity(player, () -> {
                 if (player.isOnline()) {
                     player.kick(AdventureText.deserialize("&c[NoLag] Connection security initialization failed."));
@@ -744,14 +743,8 @@ public final class NettyProtectionModule implements Listener {
         return Math.max(min, Math.min(max, value));
     }
 
-    /**
-     * The eviction queue holds at most one entry per tracked bucket, so it is already bounded by
-     * {@code maxTrackedIps}. The explicit guard keeps that invariant even if the tracking rules
-     * change later: at the limit the oldest queued IP is dropped (its bucket is still reached by
-     * the force-cleanup scan), so the queue can never grow without a bound.
-     */
     private void enqueueIpEviction(String ip) {
-        if (ip != null && trackedIpBucketCount.get() >= maxTrackedIps) {
+        if (trackedIpBucketCount.get() >= maxTrackedIps) {
             ipEvictionQueue.poll();
         }
         ipEvictionQueue.offer(ip);
@@ -770,7 +763,8 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void cleanupIpBucketsIfDue(long now) {
-        if (ipBucketCleanupCursor == null
+        Iterator<Map.Entry<String, IpConnectionBucket>> existingCursor = ipBucketCleanupCursor;
+        if (existingCursor == null
                 && now - lastBucketCleanupTime.get() < IP_BUCKET_CLEANUP_INTERVAL_NANOS) {
             return;
         }
@@ -798,15 +792,19 @@ public final class NettyProtectionModule implements Listener {
             int inspected = 0;
             while (inspected++ < 128 && cursor.hasNext() && resetGen == ipBucketResetGeneration.get()) {
                 Map.Entry<String, IpConnectionBucket> entry = cursor.next();
-                ipBuckets.computeIfPresent(entry.getKey(), (key, bucket) -> {
+                IpConnectionBucket bucket = entry.getValue();
+                if (bucket == null || !bucket.isLikelyExpired(now, IP_BUCKET_TTL_NANOS)) {
+                    continue;
+                }
+                ipBuckets.computeIfPresent(entry.getKey(), (key, currentBucket) -> {
                     if (resetGen != ipBucketResetGeneration.get()) {
-                        return bucket;
+                        return currentBucket;
                     }
-                    if (bucket.isExpired(now, IP_BUCKET_TTL_NANOS)) {
+                    if (currentBucket.isExpired(now, IP_BUCKET_TTL_NANOS)) {
                         decrementTrackedIpBucketSlot();
                         return null;
                     }
-                    return bucket;
+                    return currentBucket;
                 });
             }
 
@@ -815,7 +813,7 @@ public final class NettyProtectionModule implements Listener {
                 return;
             }
 
-            boolean moreQueueToDrain = drainExpiredEvictionQueuePass(
+            drainExpiredEvictionQueuePass(
                     ipBuckets,
                     ipEvictionQueue,
                     trackedIpBucketCount,
@@ -826,10 +824,8 @@ public final class NettyProtectionModule implements Listener {
                     MAX_QUEUE_DRAIN_PER_PASS
             );
 
-            if (resetGen != ipBucketResetGeneration.get()) {
+            if (resetGen != ipBucketResetGeneration.get() || !cursor.hasNext()) {
                 ipBucketCleanupCursor = null;
-            } else if (!cursor.hasNext()) {
-                ipBucketCleanupCursor = moreQueueToDrain ? java.util.Collections.emptyIterator() : null;
             }
         } finally {
             ipBucketCleanupRunning.set(false);
@@ -848,12 +844,29 @@ public final class NettyProtectionModule implements Listener {
     ) {
         String firstRequeued = null;
         int polls = 0;
+        int consecutiveActive = 0;
         while (polls < maxDrainPolls && expectedResetGen == resetGeneration.get()) {
             String candidate = evictionQueue.poll();
             if (candidate == null) {
                 return false;
             }
             polls++;
+            IpConnectionBucket peek = buckets.get(candidate);
+            if (peek != null && !peek.isLikelyExpired(now, ttlNanos)) {
+                if (expectedResetGen == resetGeneration.get()) {
+                    evictionQueue.offer(candidate);
+                }
+                if (firstRequeued == null) {
+                    firstRequeued = candidate;
+                } else if (firstRequeued.equals(candidate)) {
+                    return false;
+                }
+                if (++consecutiveActive >= 64) {
+                    return !evictionQueue.isEmpty();
+                }
+                continue;
+            }
+            consecutiveActive = 0;
             final boolean[] requeue = {false};
             buckets.computeIfPresent(candidate, (key, bucket) -> {
                 if (expectedResetGen != resetGeneration.get()) {
@@ -944,6 +957,15 @@ public final class NettyProtectionModule implements Listener {
             if (candidate == null) {
                 break;
             }
+            IpConnectionBucket peek = buckets.get(candidate);
+            if (peek != null && !peek.isLikelyExpired(now, ttlNanos)
+                    && peek.isLikelyRecentlyActive(now, recentActivityNanos)) {
+                probes++;
+                if (expectedResetGen == resetGeneration.get()) {
+                    evictionQueue.offer(candidate);
+                }
+                continue;
+            }
             final boolean[] removed = {false};
             final boolean[] requeue = {false};
             buckets.computeIfPresent(candidate, (key, bucket) -> {
@@ -1009,6 +1031,10 @@ public final class NettyProtectionModule implements Listener {
             }
             inspected++;
             Map.Entry<String, IpConnectionBucket> entry = cursor.next();
+            IpConnectionBucket entryBucket = entry.getValue();
+            if (entryBucket != null && !entryBucket.isLikelyExpired(now, ttlNanos)) {
+                continue;
+            }
             buckets.computeIfPresent(entry.getKey(), (key, bucket) -> {
                 if (expectedResetGen != resetGeneration.get()) {
                     return bucket;
@@ -1050,11 +1076,19 @@ public final class NettyProtectionModule implements Listener {
         totalConnectionFloodsBlocked.increment();
     }
 
+    boolean isWarningLogDue(long nowNanos) {
+        if (logBlockedPackets) {
+            return true;
+        }
+        long last = lastWarningNanos.get();
+        return last == Long.MIN_VALUE || (nowNanos - last) >= WARNING_LOG_INTERVAL_NANOS;
+    }
+
     public void logWarning(String message) {
         long now = System.nanoTime();
         long last = lastWarningNanos.get();
 
-        if (last == Long.MIN_VALUE || now - last >= TimeUnit.SECONDS.toNanos(5)) {
+        if (last == Long.MIN_VALUE || (now - last) >= WARNING_LOG_INTERVAL_NANOS) {
             if (lastWarningNanos.compareAndSet(last, now)) {
                 plugin.getLogger().warning("[NoLag-Netty] " + message);
                 return;
@@ -1175,7 +1209,7 @@ public final class NettyProtectionModule implements Listener {
         }
         int unprotected = 0;
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player == null || player.hasPermission("nolag.netty.bypass")) {
+            if (player.hasPermission("nolag.netty.bypass")) {
                 continue;
             }
             GuardRegistration registration = activeChannels.get(player.getUniqueId());
@@ -1218,7 +1252,7 @@ public final class NettyProtectionModule implements Listener {
 
     static final class IpConnectionBucket {
         private double tokens;
-        private long lastUpdate;
+        private volatile long lastUpdate;
 
         IpConnectionBucket(int burstCapacity, long now) {
             this.tokens = burstCapacity;
@@ -1229,7 +1263,7 @@ public final class NettyProtectionModule implements Listener {
             long deltaNanos = Math.max(0L, now - lastUpdate);
             lastUpdate = now;
 
-            double refill = (deltaNanos / (double) TimeUnit.SECONDS.toNanos(1)) * ratePerSecond;
+            double refill = (deltaNanos / 1_000_000_000.0D) * ratePerSecond;
             tokens = Math.min(burstCapacity, tokens + refill);
 
             if (tokens >= 1.0) {
@@ -1239,8 +1273,17 @@ public final class NettyProtectionModule implements Listener {
             return false;
         }
 
+        boolean isLikelyExpired(long now, long ttlNanos) {
+            return (now - lastUpdate) > ttlNanos;
+        }
+
+        boolean isLikelyRecentlyActive(long now, long windowNanos) {
+            long elapsed = now - lastUpdate;
+            return elapsed >= 0L && elapsed <= windowNanos;
+        }
+
         synchronized boolean isExpired(long now, long ttlNanos) {
-            return now - lastUpdate > ttlNanos;
+            return (now - lastUpdate) > ttlNanos;
         }
 
         synchronized boolean isRecentlyActive(long now, long windowNanos) {

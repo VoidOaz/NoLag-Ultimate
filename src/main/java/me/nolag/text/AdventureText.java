@@ -160,10 +160,6 @@ public final class AdventureText {
         return input == null || input.isEmpty() ? "" : MINI_MESSAGE.escapeTags(input);
     }
 
-    /**
-     * Neutralizes legacy {@code &} codes in untrusted text so the result can be passed to
-     * {@link #deserialize(String)} without enabling colors or formatting.
-     */
     public static String escapeLegacy(String input) {
         if (input == null || input.isEmpty()) {
             return "";
@@ -180,10 +176,6 @@ public final class AdventureText {
         return out.toString();
     }
 
-    /**
-     * Wraps untrusted text as a literal component. Use this instead of escaping when the text
-     * must never be parsed as MiniMessage or legacy formatting.
-     */
     public static Component literal(String input) {
         return input == null ? Component.empty() : Component.text(input);
     }

@@ -35,22 +35,15 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Per-chunk Armor Stand limit.
- *
- * <p>Counts stay close to reality in three ways: world events keep the index current, a bounded
- * background re-sync repairs drift caused by missed events or entity removal by other plugins, and
- * {@link #trimCaches()} caps the index size so force-loaded chunks cannot grow it forever.</p>
- */
 public final class ArmorStandModule implements Listener {
 
     private static final long BYPASS_TTL_NANOS = TimeUnit.SECONDS.toNanos(10L);
@@ -68,7 +61,7 @@ public final class ArmorStandModule implements Listener {
     private final LongAdder resyncedChunks = new LongAdder();
 
     private volatile boolean enabled = true;
-    private volatile boolean folia = false;
+    private volatile boolean folia;
     private volatile int limitPerChunk = 15;
     private volatile Component formattedLimitMessage = Component.empty();
 
@@ -76,7 +69,7 @@ public final class ArmorStandModule implements Listener {
     private TaskHandle maintenanceTask;
     private final Deque<ArmorStandChunkIndex.ChunkKey> bootstrapCoords = new ArrayDeque<>();
     private final Deque<ArmorStandChunkIndex.ChunkKey> resyncQueue = new ArrayDeque<>();
-    private volatile boolean fallbackWarned;
+    private final AtomicBoolean fallbackWarned = new AtomicBoolean();
 
     public ArmorStandModule(NoLag plugin) {
         this.plugin = plugin;
@@ -131,9 +124,6 @@ public final class ArmorStandModule implements Listener {
         bootstrapCoords.clear();
         Set<ArmorStandChunkIndex.ChunkKey> seen = new HashSet<>();
         for (World world : Bukkit.getWorlds()) {
-            if (world == null) {
-                continue;
-            }
             UUID worldId = world.getUID();
             Location spawn = world.getSpawnLocation();
             int scx = spawn.getBlockX() >> 4;
@@ -160,7 +150,7 @@ public final class ArmorStandModule implements Listener {
             int budget = 16;
             while (budget-- > 0 && enabled && !bootstrapCoords.isEmpty()) {
                 ArmorStandChunkIndex.ChunkKey key = bootstrapCoords.pollFirst();
-                if (key == null || index.isInitialized(key)) {
+                if (index.isInitialized(key)) {
                     continue;
                 }
                 World world = Bukkit.getWorld(key.worldId());
@@ -176,10 +166,6 @@ public final class ArmorStandModule implements Listener {
         }
     }
 
-    /**
-     * Bounded repair pass: re-reads a few tracked chunks so a missed event, another plugin
-     * removing entities, or a failed placement check cannot leave a wrong count until unload.
-     */
     private synchronized void maintenanceTick() {
         try {
             pruneBypass(System.nanoTime());
@@ -200,9 +186,6 @@ public final class ArmorStandModule implements Listener {
         int remaining = Math.max(1, budget);
         while (remaining-- > 0 && !resyncQueue.isEmpty()) {
             ArmorStandChunkIndex.ChunkKey key = resyncQueue.pollFirst();
-            if (key == null) {
-                continue;
-            }
             World world = Bukkit.getWorld(key.worldId());
             if (world == null || !world.isChunkLoaded(key.x(), key.z())) {
                 continue;
@@ -236,7 +219,7 @@ public final class ArmorStandModule implements Listener {
     }
 
     private void seedChunk(Chunk chunk) {
-        if (chunk == null || !chunk.isEntitiesLoaded()) {
+        if (!chunk.isEntitiesLoaded()) {
             return;
         }
         ArmorStandChunkIndex.ChunkKey key = keyOf(chunk);
@@ -299,13 +282,8 @@ public final class ArmorStandModule implements Listener {
     }
 
     private void rememberBypass(UUID entityId) {
-        if (entityId == null) {
-            return;
-        }
         long now = System.nanoTime();
         if (bypassedSpawns.size() >= BYPASS_CAPACITY) {
-            // Evict the oldest record instead of dropping the new one. Dropping the new record made
-            // the bypass fail for a player whose stand then hit the limit.
             UUID oldest = null;
             long oldestStamp = Long.MAX_VALUE;
             for (Map.Entry<UUID, Long> entry : bypassedSpawns.entrySet()) {
@@ -324,9 +302,6 @@ public final class ArmorStandModule implements Listener {
     }
 
     private void pruneBypass(long now) {
-        if (bypassedSpawns.isEmpty()) {
-            return;
-        }
         bypassedSpawns.entrySet().removeIf(entry -> now - entry.getValue() > BYPASS_TTL_NANOS);
     }
 
@@ -356,7 +331,7 @@ public final class ArmorStandModule implements Listener {
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onArmorStandSpawn(EntitySpawnEvent event) {
-        if (!enabled || event.isCancelled() || !(event.getEntity() instanceof ArmorStand stand)) {
+        if (!enabled || !(event.getEntity() instanceof ArmorStand stand)) {
             return;
         }
         Long bypassRecordedAt = bypassedSpawns.remove(stand.getUniqueId());
@@ -372,9 +347,6 @@ public final class ArmorStandModule implements Listener {
         }
     }
 
-    /**
-     * @return true when the target chunk already holds the configured number of stands
-     */
     private boolean isChunkAtLimit(World world, int chunkX, int chunkZ) {
         if (world == null) {
             return false;
@@ -382,8 +354,6 @@ public final class ArmorStandModule implements Listener {
         ArmorStandChunkIndex.ChunkKey key = new ArmorStandChunkIndex.ChunkKey(world.getUID(), chunkX, chunkZ);
         int count;
         if (folia) {
-            // On Folia the target chunk may belong to another region; reading it here would trip
-            // the thread check. The event-driven index is authoritative.
             count = index.count(key);
         } else if (world.isChunkLoaded(chunkX, chunkZ) && !index.isInitialized(key)) {
             Chunk chunk = world.getChunkAt(chunkX, chunkZ);
@@ -451,12 +421,10 @@ public final class ArmorStandModule implements Listener {
     }
 
     private void warnFallbackOnce() {
-        if (fallbackWarned) {
-            return;
+        if (fallbackWarned.compareAndSet(false, true)) {
+            plugin.getLogger().warning("Folia entity scheduler is unavailable; Armor Stand teleport"
+                    + " tracking falls back to the event location.");
         }
-        fallbackWarned = true;
-        plugin.getLogger().warning("Folia entity scheduler is unavailable; Armor Stand teleport"
-                + " tracking falls back to the event location.");
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -470,15 +438,13 @@ public final class ArmorStandModule implements Listener {
     }
 
     private void registerAtLocation(ArmorStand stand, Location location, World world) {
-        if (!enabled || stand == null || location == null || world == null
+        if (!enabled || location == null || world == null
                 || !stand.isValid() || stand.isDead()) {
             return;
         }
         int chunkX = location.getBlockX() >> 4;
         int chunkZ = location.getBlockZ() >> 4;
         if (!world.isChunkLoaded(chunkX, chunkZ)) {
-            // The new chunk is not available: drop the old record so the previous chunk does not
-            // keep counting a stand that left it.
             index.unregister(stand.getUniqueId());
             return;
         }
@@ -486,7 +452,7 @@ public final class ArmorStandModule implements Listener {
     }
 
     private Collection<UUID> collectArmorStandIds(Chunk chunk) {
-        if (chunk == null || !chunk.isEntitiesLoaded()) {
+        if (!chunk.isEntitiesLoaded()) {
             return List.of();
         }
         List<UUID> ids = null;
@@ -505,11 +471,6 @@ public final class ArmorStandModule implements Listener {
         return new ArmorStandChunkIndex.ChunkKey(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
     }
 
-    /**
-     * Drops stale bypass records, compacts empty chunk counters, and (on the primary thread only)
-     * re-syncs a few loaded chunks. RamFixer can call this from an async task, so chunk access is
-     * guarded.
-     */
     public int trimCaches() {
         pruneBypass(System.nanoTime());
         int removed = index.trimToSize(MAX_TRACKED_CHUNKS);

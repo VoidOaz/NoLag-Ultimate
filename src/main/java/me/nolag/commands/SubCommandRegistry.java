@@ -77,11 +77,6 @@ public final class SubCommandRegistry {
         return snapshot;
     }
 
-    /**
-     * Drops expired snapshots first and then the oldest samples. The cache is never cleared as a
-     * whole: that would force a fresh {@code hasPermission} pass for every player and throw away
-     * the remaining TTL.
-     */
     private void prunePermissionCache(long now) {
         if (permissionCache.size() <= MAX_PERMISSION_CACHE_ENTRIES) {
             return;

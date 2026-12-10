@@ -2,15 +2,6 @@ package me.nolag.modules.redstone;
 
 import org.bukkit.Material;
 
-/**
- * Shared redstone material classification.
- *
- * <p>Weights rank how much a component can drive other updates: pistons and observers dominate,
- * simple power sources are light. Components that trigger on player or entity interaction
- * (levers, buttons, pressure plates, tripwire hooks, daylight detectors, sculk sensors, lecterns)
- * are included because they are common in player-made clock loops; the previous list skipped them
- * entirely, so those clocks scored zero.</p>
- */
 public final class RedstoneMaterials {
 
     private RedstoneMaterials() {
@@ -43,10 +34,6 @@ public final class RedstoneMaterials {
         };
     }
 
-    /**
-     * Materials whose power change can be reverted by cancelling the event or resetting the new
-     * current. Pistons are handled by cancelling their own event instead.
-     */
     public static boolean isSuppressible(Material material) {
         if (material == null) {
             return false;

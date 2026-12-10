@@ -5,10 +5,6 @@ import me.nolag.modules.armorstand.ArmorStandModule;
 
 import java.util.List;
 
-/**
- * Reports the Armor Stand limiter state. The module had no counters and no cache trimming before
- * this command, so drift in the chunk index was invisible.
- */
 public final class ArmorStandCommand implements SubCommand {
 
     private final NoLag plugin;

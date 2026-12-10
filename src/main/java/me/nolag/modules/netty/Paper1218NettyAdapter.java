@@ -5,8 +5,10 @@ import io.netty.channel.ChannelFuture;
 import me.nolag.NoLag;
 import org.bukkit.entity.Player;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
@@ -22,6 +24,9 @@ import java.util.logging.Logger;
 
 final class Paper1218NettyAdapter implements NettyServerAdapter {
     private static final long RETRY_INTERVAL_NANOS = 30_000_000_000L;
+    private static final MethodHandles.Lookup PUBLIC_LOOKUP = MethodHandles.publicLookup();
+    private static final MethodHandles.Lookup PRIVATE_LOOKUP = MethodHandles.lookup();
+    private static final MethodType OBJECT_TO_OBJECT = MethodType.methodType(Object.class, Object.class);
 
     private final NoLag plugin;
     private final Logger logger;
@@ -30,13 +35,13 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
     private volatile long lastInitializationAttemptNanos = Long.MIN_VALUE;
 
     private record ResolvedBindings(
-            Method craftServerGetServer,
-            Method minecraftServerGetConnection,
-            Method craftPlayerGetHandle,
-            Field playerConnectionField,
-            Field networkManagerField,
-            Field channelField,
-            List<Field> listenerListFields
+            MethodHandle craftServerGetServer,
+            MethodHandle minecraftServerGetConnection,
+            MethodHandle craftPlayerGetHandle,
+            MethodHandle playerConnectionGetter,
+            MethodHandle networkManagerGetter,
+            MethodHandle channelGetter,
+            List<MethodHandle> listenerListGetters
     ) {
     }
 
@@ -57,31 +62,30 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
         }
 
         try {
-            Object serverPlayer = current.craftPlayerGetHandle().invoke(player);
+            Object serverPlayer = current.craftPlayerGetHandle().invokeExact((Object) player);
             if (serverPlayer == null) {
                 return null;
             }
 
-            Object connection = current.playerConnectionField().get(serverPlayer);
+            Object connection = current.playerConnectionGetter().invokeExact(serverPlayer);
             if (connection == null) {
                 return null;
             }
 
-            Object networkManager = current.networkManagerField() == null
+            Object networkManager = current.networkManagerGetter() == null
                     ? connection
-                    : current.networkManagerField().get(connection);
+                    : current.networkManagerGetter().invokeExact(connection);
             if (networkManager == null) {
                 return null;
             }
 
-            Object channel = current.channelField().get(networkManager);
+            Object channel = current.channelGetter().invokeExact(networkManager);
             return channel instanceof Channel nettyChannel ? nettyChannel : null;
-        } catch (InvocationTargetException exception) {
-            rethrowFatal(exception.getCause());
-            logger.log(Level.FINE, "[NoLag-Netty] Player channel lookup failed for " + player.getName(), exception.getCause());
-            return null;
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
-            logger.log(Level.FINE, "[NoLag-Netty] Player channel lookup failed for " + player.getName(), exception);
+        } catch (Throwable throwable) {
+            if (throwable instanceof Error error) {
+                throw error;
+            }
+            logger.log(Level.FINE, "[NoLag-Netty] Player channel lookup failed for " + player.getName(), throwable);
             return null;
         }
     }
@@ -95,28 +99,31 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
         if (current == null
                 || current.craftServerGetServer() == null
                 || current.minecraftServerGetConnection() == null
-                || current.listenerListFields().isEmpty()) {
+                || current.listenerListGetters().isEmpty()) {
             return List.of();
         }
 
         try {
-            Object minecraftServer = current.craftServerGetServer().invoke(plugin.getServer());
+            Object minecraftServer = current.craftServerGetServer().invokeExact((Object) plugin.getServer());
             if (minecraftServer == null) {
                 return List.of();
             }
 
-            Object connection = current.minecraftServerGetConnection().invoke(minecraftServer);
+            Object connection = current.minecraftServerGetConnection().invokeExact(minecraftServer);
             if (connection == null) {
                 return List.of();
             }
 
             List<ChannelFuture> result = new ArrayList<>();
-            for (Field field : current.listenerListFields()) {
+            for (MethodHandle getter : current.listenerListGetters()) {
                 Object value;
                 try {
-                    value = field.get(connection);
-                } catch (ReflectiveOperationException | RuntimeException exception) {
-                    logger.log(Level.FINEST, "[NoLag-Netty] Skipping an inaccessible listener field", exception);
+                    value = getter.invokeExact(connection);
+                } catch (Throwable throwable) {
+                    if (throwable instanceof Error error) {
+                        throw error;
+                    }
+                    logger.log(Level.FINEST, "[NoLag-Netty] Skipping an inaccessible listener field", throwable);
                     continue;
                 }
 
@@ -142,12 +149,11 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
                 }
             }
             return result;
-        } catch (InvocationTargetException exception) {
-            rethrowFatal(exception.getCause());
-            logger.log(Level.FINE, "[NoLag-Netty] Listener channel discovery failed", exception.getCause());
-            return List.of();
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
-            logger.log(Level.FINE, "[NoLag-Netty] Listener channel discovery failed", exception);
+        } catch (Throwable throwable) {
+            if (throwable instanceof Error error) {
+                throw error;
+            }
+            logger.log(Level.FINE, "[NoLag-Netty] Listener channel discovery failed", throwable);
             return List.of();
         }
     }
@@ -184,43 +190,59 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
         bindings = null;
         try {
             Class<?> serverClass = plugin.getServer().getClass();
-            Method craftServerGetServer = findMethod(serverClass, "getServer");
-            Method minecraftServerGetConnection = null;
-            List<Field> listenerListFields = List.of();
-            if (craftServerGetServer == null) {
+            Method craftServerGetServerMethod = findMethod(serverClass, "getServer");
+            MethodHandle craftServerGetServer = null;
+            MethodHandle minecraftServerGetConnection = null;
+            List<MethodHandle> listenerListGetters = List.of();
+            if (craftServerGetServerMethod == null) {
                 logger.fine("[NoLag-Netty] CraftServer#getServer was not found; early listener guard is unavailable.");
             } else {
-                Class<?> minecraftServerClass = craftServerGetServer.getReturnType();
-                minecraftServerGetConnection = findMethod(minecraftServerClass, "getConnection");
-                if (minecraftServerGetConnection == null) {
+                craftServerGetServer = unreflectMethod(craftServerGetServerMethod).asType(OBJECT_TO_OBJECT);
+                Class<?> minecraftServerClass = craftServerGetServerMethod.getReturnType();
+                Method getConnectionMethod = findMethod(minecraftServerClass, "getConnection");
+                if (getConnectionMethod == null) {
                     logger.fine("[NoLag-Netty] MinecraftServer#getConnection was not found; early listener guard is unavailable.");
                 } else {
-                    Class<?> serverConnectionClass = minecraftServerGetConnection.getReturnType();
-                    listenerListFields = findListFields(serverConnectionClass);
+                    minecraftServerGetConnection = unreflectMethod(getConnectionMethod).asType(OBJECT_TO_OBJECT);
+                    Class<?> serverConnectionClass = getConnectionMethod.getReturnType();
+                    List<Field> listenerListFields = findListFields(serverConnectionClass);
                     if (listenerListFields.isEmpty()) {
                         logger.fine("[NoLag-Netty] Server connection listener lists were not found; early listener guard is unavailable.");
+                    } else {
+                        List<MethodHandle> getters = new ArrayList<>(listenerListFields.size());
+                        for (Field field : listenerListFields) {
+                            getters.add(PRIVATE_LOOKUP.unreflectGetter(field).asType(OBJECT_TO_OBJECT));
+                        }
+                        listenerListGetters = List.copyOf(getters);
                     }
                 }
             }
 
             Class<?> craftPlayerClass = findCraftPlayerClass(serverClass);
-            Method craftPlayerGetHandle = findMethod(craftPlayerClass, "getHandle");
-            if (craftPlayerGetHandle == null) {
+            Method craftPlayerGetHandleMethod = findMethod(craftPlayerClass, "getHandle");
+            if (craftPlayerGetHandleMethod == null) {
                 throw new NoSuchMethodException("CraftPlayer#getHandle");
             }
+            MethodHandle craftPlayerGetHandle = unreflectMethod(craftPlayerGetHandleMethod).asType(OBJECT_TO_OBJECT);
 
-            Class<?> serverPlayerClass = craftPlayerGetHandle.getReturnType();
+            Class<?> serverPlayerClass = craftPlayerGetHandleMethod.getReturnType();
             Field playerConnectionField = findField(serverPlayerClass,
                     field -> containsConnectionType(field.getType()),
                     "connection", "b", "c");
             if (playerConnectionField == null) {
                 throw new NoSuchFieldException("Server player connection");
             }
+            MethodHandle playerConnectionGetter = PRIVATE_LOOKUP.unreflectGetter(playerConnectionField)
+                    .asType(OBJECT_TO_OBJECT);
 
             Class<?> packetListenerClass = playerConnectionField.getType();
             Field networkManagerField = findField(packetListenerClass,
                     field -> containsNetworkManagerType(field.getType()),
                     "connection", "networkManager", "a", "c", "e", "h");
+            MethodHandle networkManagerGetter = networkManagerField == null
+                    ? null
+                    : PRIVATE_LOOKUP.unreflectGetter(networkManagerField).asType(OBJECT_TO_OBJECT);
+
             Class<?> channelOwnerClass = networkManagerField == null
                     ? packetListenerClass
                     : networkManagerField.getType();
@@ -230,15 +252,16 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             if (channelField == null) {
                 throw new NoSuchFieldException("Netty channel");
             }
+            MethodHandle channelGetter = PRIVATE_LOOKUP.unreflectGetter(channelField).asType(OBJECT_TO_OBJECT);
 
             this.bindings = new ResolvedBindings(
                     craftServerGetServer,
                     minecraftServerGetConnection,
                     craftPlayerGetHandle,
-                    playerConnectionField,
-                    networkManagerField,
-                    channelField,
-                    listenerListFields
+                    playerConnectionGetter,
+                    networkManagerGetter,
+                    channelGetter,
+                    listenerListGetters
             );
             logger.fine("[NoLag-Netty] Paper 1.21.x / 26.x Netty adapter initialized.");
         } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
@@ -247,14 +270,22 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
         }
     }
 
+    private static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
+        if (Modifier.isPublic(method.getModifiers()) && Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
+            return PUBLIC_LOOKUP.unreflect(method);
+        }
+        if (method.trySetAccessible()) {
+            return PRIVATE_LOOKUP.unreflect(method);
+        }
+        return PUBLIC_LOOKUP.unreflect(method);
+    }
+
     private static Class<?> findCraftPlayerClass(Class<?> serverClass) throws ClassNotFoundException {
-        if (serverClass != null) {
-            String serverPkg = serverClass.getPackageName();
-            if (!serverPkg.isEmpty()) {
-                try {
-                    return Class.forName(serverPkg + ".entity.CraftPlayer");
-                } catch (ClassNotFoundException ignored) {
-                }
+        String serverPkg = serverClass.getPackageName();
+        if (!serverPkg.isEmpty()) {
+            try {
+                return Class.forName(serverPkg + ".entity.CraftPlayer");
+            } catch (ClassNotFoundException ignored) {
             }
         }
         try {
@@ -275,9 +306,6 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
     }
 
     private static Method findMethod(Class<?> type, String name) {
-        if (type == null) {
-            return null;
-        }
         for (Class<?> current = type; current != null; current = current.getSuperclass()) {
             try {
                 Method method = current.getDeclaredMethod(name);
@@ -354,7 +382,7 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
     }
 
     private static boolean containsConnectionType(Class<?> type) {
-        if (type == null || type.isPrimitive() || type.isEnum() || type.isArray()
+        if (type.isPrimitive() || type.isEnum() || type.isArray()
                 || Collection.class.isAssignableFrom(type) || Map.class.isAssignableFrom(type)) {
             return false;
         }
@@ -363,17 +391,11 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
     }
 
     private static boolean containsNetworkManagerType(Class<?> type) {
-        if (type == null || type.isPrimitive() || type.isEnum() || type.isArray()
+        if (type.isPrimitive() || type.isEnum() || type.isArray()
                 || Collection.class.isAssignableFrom(type) || Map.class.isAssignableFrom(type)) {
             return false;
         }
         String name = type.getName();
         return name.contains("NetworkManager") || name.contains("Connection");
-    }
-
-    private static void rethrowFatal(Throwable cause) {
-        if (cause instanceof Error error) {
-            throw error;
-        }
     }
 }

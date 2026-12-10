@@ -23,14 +23,11 @@ class PhysicsOptimizationModuleTest {
 
     @Test
     void throttleWindowUsesHysteresis() {
-        // Enter only below the entry threshold or on a violent recent tick.
         assertFalse(PhysicsOptimizationModule.nextThrottleState(false, 19.9, 20.0, 15.0, 18.0));
         assertTrue(PhysicsOptimizationModule.nextThrottleState(false, 14.5, 20.0, 15.0, 18.0));
         assertTrue(PhysicsOptimizationModule.nextThrottleState(false, 20.0, 150.0, 15.0, 18.0));
-        // Stay active until the higher exit threshold is reached.
         assertTrue(PhysicsOptimizationModule.nextThrottleState(true, 16.0, 20.0, 15.0, 18.0));
         assertFalse(PhysicsOptimizationModule.nextThrottleState(true, 18.5, 20.0, 15.0, 18.0));
-        // Unknown metrics never open or close the window on their own.
         assertFalse(PhysicsOptimizationModule.nextThrottleState(false, Double.NaN, Double.NaN, 15.0, 18.0));
     }
 }

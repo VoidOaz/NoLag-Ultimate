@@ -138,11 +138,7 @@ public final class VersionChecker {
     }
 
     public static boolean isVersionSupported(String version) {
-        if (version == null || version.isBlank()) {
-            return false;
-        }
-
-        int[] parsed = parseVersion(version.trim());
+        int[] parsed = parseVersion(version);
         return checkSupported(parsed[0], parsed[1], parsed[2]);
     }
 

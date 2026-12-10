@@ -38,17 +38,6 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Per-chunk primed-TNT cap, optional chain reaction blocking and optional drop suppression.
- *
- * <p>Bookkeeping is bounded: a global entity cap keeps the UUID map finite, entities above the cap
- * are counted per chunk without a UUID, and the periodic check only validates a slice of the map
- * instead of copying it.</p>
- *
- * <p>The {@code drop-suppression-*} settings only change the item drop yield of an explosion.
- * They do not protect blocks; terrain damage is controlled by Bukkit's block list and is not
- * changed here.</p>
- */
 public final class TNTProtectionModule implements Listener {
     private static final long MOVEMENT_TRACK_INTERVAL_TICKS = 4L;
     private static final int SWEEP_BUDGET = 256;
@@ -113,15 +102,10 @@ public final class TNTProtectionModule implements Listener {
     public void stop() {
         stopMovementTracking();
         clearTracking();
-        // The module is inert after stop(); do not report an active guard.
         tntProtectionEnabled = false;
         antiTntChainEnabled = false;
     }
 
-    /**
-     * The module is doing something as long as either the cap or the chain guard is active, so a
-     * status page does not report "disabled" while chain reactions are still cancelled.
-     */
     public boolean isEnabled() {
         return tntProtectionEnabled || antiTntChainEnabled;
     }
@@ -134,7 +118,6 @@ public final class TNTProtectionModule implements Listener {
         return antiTntChainEnabled;
     }
 
-    /** True when the periodic validation task could not be scheduled. */
     public boolean isTrackingDegraded() {
         return trackingDegraded;
     }
@@ -172,11 +155,6 @@ public final class TNTProtectionModule implements Listener {
         }
     }
 
-    /**
-     * Validates one bounded slice of the tracked entities per run. No map copy and no
-     * {@code Location} allocation: primed TNT keeps its chunk for its whole fuse, so only
-     * explosive minecarts are re-located, and only from the movement events.
-     */
     private void sweepTrackedEntities() {
         long now = System.nanoTime();
         List<UUID> candidates = new ArrayList<>(SWEEP_BUDGET);
@@ -287,8 +265,6 @@ public final class TNTProtectionModule implements Listener {
             if (!tntProtectionEnabled || trackedEntities.containsKey(entityId)) {
                 return;
             }
-            // A reservation made by the prime event owns the slot; the spawn must not be rejected
-            // after the block was already consumed.
             reserved = consumeReservationLocked(key, System.nanoTime());
             needScan = !reserved && !chunkCounts.containsKey(key);
         }
@@ -300,7 +276,7 @@ public final class TNTProtectionModule implements Listener {
                 return;
             }
             TNTChunkState state = chunkCounts.computeIfAbsent(key, ignored -> new TNTChunkState());
-            if (scanned != null && !scanned.isEmpty()) {
+            if (scanned != null) {
                 populateScannedExplosivesLocked(scanned, key, state);
             }
 
@@ -324,7 +300,7 @@ public final class TNTProtectionModule implements Listener {
         List<Entity> explosives = null;
         for (Entity candidate : chunk.getEntities()) {
             UUID candidateId = candidate.getUniqueId();
-            if ((excludedEntityId != null && candidateId.equals(excludedEntityId))
+            if (candidateId.equals(excludedEntityId)
                     || !isTrackedExplosive(candidate)
                     || !candidate.isValid()
                     || candidate.isDead()) {
@@ -351,8 +327,6 @@ public final class TNTProtectionModule implements Listener {
         ChunkKey existingKey = trackedEntities.get(entityId);
         if (existingKey != null) {
             if (!existingKey.equals(key)) {
-                // The entity changed chunk but its entry still pointed at the old one; keeping it
-                // there would under-count the new chunk and over-count the old one.
                 moveTrackedEntityLocked(entityId, existingKey, key, state);
                 return;
             }
@@ -376,9 +350,8 @@ public final class TNTProtectionModule implements Listener {
     }
 
     private void updateTrackedEntityChunk(Entity entity, Location location) {
-        // Primed TNT keeps its chunk for its 80-tick fuse; only minecarts move between chunks.
         if (!(entity instanceof ExplosiveMinecart)
-                || !tntProtectionEnabled || !entity.isValid() || entity.isDead() || location == null) {
+                || !tntProtectionEnabled || !entity.isValid() || entity.isDead()) {
             return;
         }
 
@@ -447,7 +420,7 @@ public final class TNTProtectionModule implements Listener {
             }
 
             TNTChunkState nextState = chunkCounts.computeIfAbsent(nextKey, ignored -> new TNTChunkState());
-            if (scanned != null && !scanned.isEmpty()) {
+            if (scanned != null) {
                 populateScannedExplosivesLocked(scanned, nextKey, nextState);
             }
 
@@ -514,10 +487,6 @@ public final class TNTProtectionModule implements Listener {
         nextState.register(entityId);
     }
 
-    /**
-     * Resolves a bypass permission through the primer chain: a player who lights TNT, or whose TNT
-     * ignites more TNT, keeps the bypass. The chain is bounded to avoid loops.
-     */
     private boolean hasBypass(Entity primingEntity) {
         Entity current = primingEntity;
         for (int depth = 0; depth < 8 && current != null; depth++) {
@@ -547,8 +516,6 @@ public final class TNTProtectionModule implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onVehicleMove(VehicleMoveEvent event) {
         Entity entity = event.getVehicle();
-        // Minecarts are the only explosives that change chunk. The Folia branch of
-        // updateTrackedEntityChunk only touches the locked maps and schedules a region scan.
         if (tntProtectionEnabled && entity instanceof ExplosiveMinecart) {
             updateTrackedEntityChunk(entity, event.getTo());
         }
@@ -658,7 +625,7 @@ public final class TNTProtectionModule implements Listener {
             }
             expireReservationLocked(key, now);
             TNTChunkState state = chunkCounts.get(key);
-            if (state == null && scanned != null && !scanned.isEmpty()) {
+            if (state == null && scanned != null) {
                 state = new TNTChunkState();
                 chunkCounts.put(key, state);
                 populateScannedExplosivesLocked(scanned, key, state);
@@ -759,7 +726,6 @@ public final class TNTProtectionModule implements Listener {
         return removed;
     }
 
-    /** Drops expired reservations and dangling chunk scans. */
     public int trimCaches() {
         long now = System.nanoTime();
         synchronized (trackingLock) {

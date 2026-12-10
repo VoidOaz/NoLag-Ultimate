@@ -23,6 +23,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemFlag;
@@ -83,12 +84,10 @@ public final class DashboardGUI implements Listener {
     }
 
     public void closeAll() {
+        lastRefreshNanos.clear();
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player == null) {
-                continue;
-            }
             if (folia) {
                 scheduler.runEntity(player, () -> closeIfDashboard(player));
             } else {
@@ -98,12 +97,11 @@ public final class DashboardGUI implements Listener {
     }
 
     private void closeIfDashboard(Player player) {
-        if (player == null || !player.isOnline()) {
+        if (!player.isOnline()) {
             return;
         }
-        var openView = player.getOpenInventory();
-        Inventory topInventory = openView != null ? openView.getTopInventory() : null;
-        if (topInventory != null && topInventory.getHolder() instanceof DashboardHolder) {
+        Inventory topInventory = player.getOpenInventory().getTopInventory();
+        if (topInventory.getHolder() instanceof DashboardHolder) {
             player.closeInventory();
         }
     }
@@ -120,7 +118,6 @@ public final class DashboardGUI implements Listener {
             filler = createItem(Material.BLACK_STAINED_GLASS_PANE, " ", null);
             cachedFillerItem = filler;
         }
-        // Return a copy: a shared mutable ItemStack is fragile even where Bukkit copies it.
         return filler.clone();
     }
 
@@ -150,7 +147,6 @@ public final class DashboardGUI implements Listener {
             case SLOT_RELOAD -> populateReload(inv);
             case SLOT_DUPE -> populateDupe(inv);
             default -> {
-                // Not a refreshable slot.
             }
         }
     }
@@ -270,7 +266,6 @@ public final class DashboardGUI implements Listener {
         int totalChunks = 0;
         if (!folia) {
             for (World world : Bukkit.getWorlds()) {
-                if (world == null) continue;
                 totalEntities += TPSMonitor.getEntityCountSafe(world);
                 totalChunks += TPSMonitor.getLoadedChunkCount(world);
             }
@@ -407,8 +402,8 @@ public final class DashboardGUI implements Listener {
 
     @EventHandler
     public void onInventoryClick(InventoryClickEvent event) {
-        Inventory topInventory = event.getView() != null ? event.getView().getTopInventory() : null;
-        if (topInventory == null || !(topInventory.getHolder() instanceof DashboardHolder)) {
+        Inventory topInventory = event.getView().getTopInventory();
+        if (!(topInventory.getHolder() instanceof DashboardHolder)) {
             return;
         }
         event.setCancelled(true);
@@ -416,7 +411,6 @@ public final class DashboardGUI implements Listener {
         if (!(event.getWhoClicked() instanceof Player player)) {
             return;
         }
-        // NUMBER_KEY, drop keys and double-click must not trigger dashboard actions.
         ClickType click = event.getClick();
         if (click != ClickType.LEFT && click != ClickType.RIGHT) {
             return;
@@ -434,8 +428,7 @@ public final class DashboardGUI implements Listener {
         }
 
         var handle = scheduler.runEntityLater(player, () -> {
-            var currentView = player.getOpenInventory();
-            Inventory currentTop = currentView != null ? currentView.getTopInventory() : null;
+            Inventory currentTop = player.getOpenInventory().getTopInventory();
             if (!player.isOnline() || currentTop != topInventory
                     || !player.hasPermission("nolag.dashboard")) return;
 
@@ -493,13 +486,12 @@ public final class DashboardGUI implements Listener {
             String msg = success
                     ? plugin.getConfig().getString("messages.reload-success", "&aConfiguration successfully reloaded!")
                     : "&cConfiguration reload failed or is already in progress. Check server logs.";
-            // Adventure sendMessage is thread-safe; no entity scheduler round-trip needed here.
             player.sendMessage(AdventureText.prefixed(reloadedPrefix, msg));
         });
     }
 
     private void notifyDashboardUnavailable(Player player) {
-        if (player == null || !player.isOnline()) {
+        if (!player.isOnline()) {
             return;
         }
         String prefix = plugin.getConfig().getString("messages.prefix", "&8[&6NoLag&8] &r");
@@ -509,8 +501,8 @@ public final class DashboardGUI implements Listener {
 
     @EventHandler
     public void onInventoryDrag(InventoryDragEvent event) {
-        Inventory topInventory = event.getView() != null ? event.getView().getTopInventory() : null;
-        if (topInventory == null || !(topInventory.getHolder() instanceof DashboardHolder)) {
+        Inventory topInventory = event.getView().getTopInventory();
+        if (!(topInventory.getHolder() instanceof DashboardHolder)) {
             return;
         }
         for (int slot : event.getRawSlots()) {
@@ -519,6 +511,11 @@ public final class DashboardGUI implements Listener {
                 return;
             }
         }
+    }
+
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        lastRefreshNanos.remove(event.getPlayer().getUniqueId());
     }
 
     private static ItemStack createItem(Material material, String name, List<String> lore) {

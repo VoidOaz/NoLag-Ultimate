@@ -39,12 +39,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Detects fluid duplication machines and cancels their future block events.
- *
- * <p>All mutable state is confined to the primary server thread. Folia disables the module at
- * start-up because the correlation state is global, not region-owned.</p>
- */
 public final class FluidFloodProtectionModule implements Listener {
 
     private static final long MAINTENANCE_TICKS = 100L;
@@ -123,10 +117,6 @@ public final class FluidFloodProtectionModule implements Listener {
             Material.HEAVY_WEIGHTED_PRESSURE_PLATE
     );
 
-    static boolean isRedstoneComponent(Material type) {
-        return type != null && REDSTONE_COMPONENTS.contains(type);
-    }
-
     private final NoLag plugin;
     private final Map<UUID, PlayerState> players = new ConcurrentHashMap<>();
     private final Map<UUID, WorldState> worlds = new ConcurrentHashMap<>();
@@ -150,10 +140,6 @@ public final class FluidFloodProtectionModule implements Listener {
         reload();
     }
 
-    /**
-     * Applies the configured settings. Config parsing may run on any thread, but the state
-     * mutation is handed to the primary thread so it cannot race with the event handlers.
-     */
     public void reload() {
         Settings next = Settings.load(plugin);
         if (needsPrimaryThread()) {
@@ -164,7 +150,6 @@ public final class FluidFloodProtectionModule implements Listener {
                     return;
                 }
             }
-            // Plugin is shutting down: apply directly as a best effort.
         }
         applySettings(next);
     }
@@ -398,13 +383,12 @@ public final class FluidFloodProtectionModule implements Listener {
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onPistonRetract(BlockPistonRetractEvent event) {
         Block piston = event.getBlock();
-        BlockFace moveDir = event.getDirection();
-        BlockFace facing = resolvePistonFacing(piston, moveDir != null ? moveDir.getOppositeFace() : null);
+        BlockFace facing = resolvePistonFacing(piston, event.getDirection().getOppositeFace());
         handlePiston(piston, facing, event.getBlocks(), event);
     }
 
     private static BlockFace resolvePistonFacing(Block piston, BlockFace fallback) {
-        if (piston != null && piston.getBlockData() instanceof Directional directional) {
+        if (piston.getBlockData() instanceof Directional directional) {
             return directional.getFacing();
         }
         return fallback;
@@ -427,8 +411,6 @@ public final class FluidFloodProtectionModule implements Listener {
         long now = System.nanoTime();
         World world = piston.getWorld();
 
-        // Cheap pre-filter: a piston with no machine-like neighbour can never pass the
-        // confirmation gate, so no tracking state is created for it.
         MachineSignature signature = quickInspectMachine(piston, stickyPiston, carriage, movedBlocks);
         if (!hasMachineHint(signature)) {
             return;
@@ -463,11 +445,7 @@ public final class FluidFloodProtectionModule implements Listener {
             return;
         }
 
-        ItemStack item = event.getItem();
-        if (item == null) {
-            return;
-        }
-        Material type = item.getType();
+        Material type = event.getItem().getType();
         if (type != Material.WATER_BUCKET && type != Material.LAVA_BUCKET) {
             return;
         }
@@ -542,13 +520,8 @@ public final class FluidFloodProtectionModule implements Listener {
             return;
         }
 
-        Block target = event.getBlockClicked();
-        BlockFace face = event.getBlockFace();
-        if (target == null || face == null) {
-            return;
-        }
-        Block placement = target.getRelative(face);
-        if (!sameWorld(player.getWorld(), placement.getWorld())) {
+        Block placement = event.getBlockClicked().getRelative(event.getBlockFace());
+        if (!player.getWorld().getUID().equals(placement.getWorld().getUID())) {
             return;
         }
 
@@ -605,11 +578,7 @@ public final class FluidFloodProtectionModule implements Listener {
 
         Block block = event.getBlockPlaced();
         Material placedType = block.getType();
-        if (!ICE_MATERIALS.contains(placedType)) {
-            return;
-        }
         if (placedType != Material.ICE && placedType != Material.FROSTED_ICE) {
-            // Packed and blue ice never melt, so they cannot become a fluid source.
             return;
         }
 
@@ -679,8 +648,6 @@ public final class FluidFloodProtectionModule implements Listener {
         Settings cfg = settings;
         suppressedMachines.increment();
 
-        // The emergency square is extended only when the cooldown allows a new reaction, so the
-        // protection always leaves a real gap before the next machine pulse can re-arm it.
         if (isNotificationOnCooldown(machine.lastSuppressionNanos, now, cfg.machineNeutralizeCooldownNanos)) {
             return;
         }
@@ -772,20 +739,18 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        if (direction != null) {
-            int steps = Math.max(2, radius + 1);
-            int cx = pistonX;
-            int cy = pistonY;
-            int cz = pistonZ;
-            for (int i = 0; i < steps; i++) {
-                cx += direction.getModX();
-                cy += direction.getModY();
-                cz += direction.getModZ();
-                if (cy < minHeight || cy > maxHeight) {
-                    break;
-                }
-                acc.visitWorldBlock(world, cx, cy, cz);
+        int steps = Math.max(2, radius + 1);
+        int cx = pistonX;
+        int cy = pistonY;
+        int cz = pistonZ;
+        for (int i = 0; i < steps; i++) {
+            cx += direction.getModX();
+            cy += direction.getModY();
+            cz += direction.getModZ();
+            if (cy < minHeight || cy > maxHeight) {
+                break;
             }
+            acc.visitWorldBlock(world, cx, cy, cz);
         }
 
         for (Block moved : movedBlocks) {
@@ -979,7 +944,6 @@ public final class FluidFloodProtectionModule implements Listener {
                 }
             }
         } catch (RuntimeException failure) {
-            // A failing sweep must not stop the repeating task.
             if (maintenanceWarningLogged.compareAndSet(false, true)) {
                 plugin.getLogger().warning("[NoLag] Fluid flood maintenance sweep failed: "
                         + failure.getClass().getSimpleName() + ": " + failure.getMessage());
@@ -988,10 +952,9 @@ public final class FluidFloodProtectionModule implements Listener {
     }
 
     private void sendMessage(Player player, Settings cfg, Component message) {
-        if (player == null || !cfg.playerMessages) {
-            return;
+        if (cfg.playerMessages) {
+            player.sendMessage(message);
         }
-        player.sendMessage(message);
     }
 
     private void sendMessageByTrack(MachineTrack machine, Settings cfg, Component message) {
@@ -1002,10 +965,6 @@ public final class FluidFloodProtectionModule implements Listener {
         if (player != null) {
             sendMessage(player, cfg, message);
         }
-    }
-
-    private static boolean sameWorld(World a, World b) {
-        return a != null && b != null && a.getUID().equals(b.getUID());
     }
 
     private static long packChunk(int x, int z) {
@@ -1063,8 +1022,6 @@ public final class FluidFloodProtectionModule implements Listener {
 
         void recordPistonInspection(long packedCoord, long nowNanos, long cooldownNanos) {
             if (pistonInspectionTimestamps.size() >= MAX_PISTON_INSPECTIONS_PER_WORLD) {
-                // Full sweep every 32nd insert; the other inserts evict one entry, which keeps
-                // the amortised cost O(1) instead of O(n) per insert.
                 if ((++inspectionInserts & 31) == 0) {
                     pistonInspectionTimestamps.entrySet().removeIf(
                             entry -> nowNanos - entry.getValue() >= cooldownNanos);
@@ -1102,8 +1059,6 @@ public final class FluidFloodProtectionModule implements Listener {
                     exact = track;
                     break;
                 }
-                // A distance match is only valid for a machine that already moved: two separate
-                // stationary pistons near each other must not share a track.
                 if (!track.hasMoved()) {
                     continue;
                 }
@@ -1201,8 +1156,6 @@ public final class FluidFloodProtectionModule implements Listener {
 
         void trim(long now, Settings cfg) {
             if (cfg.maxFlowCellsPerWorld > flowCellLimit) {
-                // A reload raised the limit; the table was sized for the old value, so restart
-                // the cache with the new capacity instead of silently keeping the old cap.
                 flowCells = null;
                 flowCellLimit = cfg.maxFlowCellsPerWorld;
             }
@@ -1421,7 +1374,7 @@ public final class FluidFloodProtectionModule implements Listener {
         }
 
         void trim(long now, long ttlNanos) {
-            int limit = Math.max(1, points.size());
+            int limit = points.size();
             int removed = 0;
             while (!points.isEmpty() && removed < limit
                     && now - points.peekFirst().timeNanos > ttlNanos) {
@@ -1563,7 +1516,6 @@ public final class FluidFloodProtectionModule implements Listener {
             try {
                 return AdventureText.deserialize(raw);
             } catch (RuntimeException failure) {
-                // A broken MiniMessage string in a user config must not abort the reload.
                 return Component.text(raw == null ? "" : raw);
             }
         }

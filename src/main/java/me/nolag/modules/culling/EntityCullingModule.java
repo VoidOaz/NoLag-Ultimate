@@ -36,15 +36,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.LongAdder;
 
-/**
- * Hides living entities that are behind or far away from a player.
- *
- * <p>The previous version allocated on every inspected entity (passenger list, bounding box plus
- * centre vector, a fresh entity array per chunk per player) and could leave an entity permanently
- * invisible when {@code showEntity} failed after the tracking record had already been removed. Both
- * are fixed: the hot path is allocation free apart from the chunk snapshot it reuses per tick, and a
- * failed show keeps its record so the next pass retries.</p>
- */
 public final class EntityCullingModule implements Listener {
 
     private static final int MAX_INSPECTED_PER_PLAYER = 64;
@@ -94,7 +85,6 @@ public final class EntityCullingModule implements Listener {
         boolean wasRunning = cullingTask != null && !cullingTask.isCancelled();
         int previousInterval = tickInterval;
         loadConfiguration();
-        // Chunk grid geometry can change with max-distance, so every cursor is stale.
         inspectionCursors.clear();
         restoreOffsets.clear();
 
@@ -157,10 +147,6 @@ public final class EntityCullingModule implements Listener {
         return enabled && !folia;
     }
 
-    /**
-     * Number of successful hide operations. This is not an entity count; use
-     * {@link #getCulledEntityCount()} for the entities hidden right now.
-     */
     public long getTotalCulled() {
         return totalHideOperations.sum();
     }
@@ -185,7 +171,7 @@ public final class EntityCullingModule implements Listener {
         try {
             pruneToggleTimestamps(System.nanoTime());
             for (Player player : Bukkit.getOnlinePlayers()) {
-                if (player == null || !player.isOnline()) {
+                if (!player.isOnline()) {
                     continue;
                 }
                 processPlayer(player);
@@ -206,11 +192,7 @@ public final class EntityCullingModule implements Listener {
 
         Set<UUID> hidden = hiddenEntitiesByPlayer.get(playerId);
         World world = player.getWorld();
-        if (world == null) {
-            return;
-        }
 
-        // Derived without Location, Vector or BoundingBox allocations.
         double eyeX = player.getX();
         double eyeY = player.getY() + player.getEyeHeight();
         double eyeZ = player.getZ();
@@ -272,7 +254,7 @@ public final class EntityCullingModule implements Listener {
             while (entityIndex < entities.length && inspected < MAX_INSPECTED_PER_PLAYER) {
                 Entity entity = entities[entityIndex++];
                 inspected++;
-                if (entity == null || entity == player) {
+                if (entity == player) {
                     continue;
                 }
 
@@ -321,12 +303,6 @@ public final class EntityCullingModule implements Listener {
         }
     }
 
-    /**
-     * Snapshot of one chunk's entities, shared by every player that scans the same chunk in this
-     * tick. Without the cache each player copied the array again (24 chunks x N players per tick).
-     *
-     * @return the entity array, or null when the chunk or its entities are not loaded
-     */
     private Entity[] chunkEntities(World world, int chunkX, int chunkZ) {
         Map<Long, Entity[]> perWorld = tickChunkCache.computeIfAbsent(world, ignored -> new HashMap<>());
         long key = chunkKey(chunkX, chunkZ);
@@ -352,20 +328,13 @@ public final class EntityCullingModule implements Listener {
 
     private static int indexAfter(Entity[] entities, UUID entityId) {
         for (int i = 0; i < entities.length; i++) {
-            Entity entity = entities[i];
-            if (entity != null && entityId.equals(entity.getUniqueId())) {
+            if (entityId.equals(entities[i].getUniqueId())) {
                 return i + 1;
             }
         }
         return 0;
     }
 
-    /**
-     * Restores entities that became visible. Budgeted with a rotating offset so a player with many
-     * hidden entities does not walk the whole set on every tick. Show transitions are not gated by
-     * the toggle cooldown: showing earlier is harmless, while the hide side keeps the anti-flap
-     * protection.
-     */
     private void restoreEntitiesThatAreVisible(Player player, double eyeX, double eyeY, double eyeZ,
                                                double dirX, double dirY, double dirZ,
                                                World world, Set<UUID> hidden, long now) {
@@ -375,10 +344,6 @@ public final class EntityCullingModule implements Listener {
         double restoreMaxDistSq = restoreMaxDist * restoreMaxDist;
 
         int size = hidden.size();
-        if (size == 0) {
-            restoreOffsets.remove(playerId);
-            return;
-        }
         int start = Math.floorMod(restoreOffsets.getOrDefault(playerId, 0), size);
         int seen = 0;
         int processed = 0;
@@ -402,8 +367,7 @@ public final class EntityCullingModule implements Listener {
                 }
                 continue;
             }
-            if (!entity.isValid() || entity.isDead()
-                    || entity.getWorld() != world || isExcluded(entity)) {
+            if (!entity.isValid() || entity.isDead() || isExcluded(entity)) {
                 restoreForPlayer(player, entity, entityId, hidden, now);
                 continue;
             }
@@ -460,20 +424,17 @@ public final class EntityCullingModule implements Listener {
                 .put(entityId, now);
     }
 
-    /**
-     * Removes stale cooldown entries once per second instead of running an O(n) removeIf on every
-     * toggle once the per-player map passed 512 entries.
-     */
     private void pruneToggleTimestamps(long now) {
         if (now - lastTogglePrune < TOGGLE_PRUNE_INTERVAL_NANOS) {
             return;
         }
         lastTogglePrune = now;
         long staleCutoff = TOGGLE_COOLDOWN_NANOS * 2L;
-        for (Map.Entry<UUID, Map<UUID, Long>> entry : toggleTimestampsByPlayer.entrySet()) {
+        toggleTimestampsByPlayer.entrySet().removeIf(entry -> {
             entry.getValue().entrySet().removeIf(ts -> now >= ts.getValue()
                     && now - ts.getValue() > staleCutoff);
-        }
+            return entry.getValue().isEmpty();
+        });
         if (exclusionCache.size() > EXCLUSION_CACHE_LIMIT) {
             exclusionCache.clear();
         }
@@ -532,7 +493,6 @@ public final class EntityCullingModule implements Listener {
                 || entity.isGlowing() || entity.isPersistent() || entity.isInsideVehicle()) {
             return true;
         }
-        // Paper: no passenger list allocation.
         if (living.customName() != null || living.isLeashed() || !entity.isEmpty()) {
             return true;
         }
@@ -556,18 +516,12 @@ public final class EntityCullingModule implements Listener {
         } catch (RuntimeException | LinkageError failure) {
             hidden.remove(entityId);
             removeReverseWatcher(entityId, playerId);
-            // Record the failure so the same entity is not retried on every tick.
             recordToggleTimestamp(playerId, entityId, now);
             hideFailures.increment();
             noteFailure("hide", entityId, failure, hideFailures.sum());
         }
     }
 
-    /**
-     * Shows an entity and only drops the tracking record when the show succeeded. The previous
-     * version removed the record first and swallowed the exception, so a failed show left the
-     * entity invisible on the client until relog.
-     */
     private void restoreForPlayer(Player player, Entity entity, UUID entityId, Set<UUID> hidden, long now) {
         UUID playerId = player.getUniqueId();
         if (!hidden.contains(entityId)) {
@@ -595,15 +549,10 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void restoreForPlayer(Player player) {
-        if (player != null) {
-            restoreForPlayer(player, player.getWorld());
-        }
+        restoreForPlayer(player, player.getWorld());
     }
 
     private void restoreForPlayer(Player player, World world) {
-        if (player == null) {
-            return;
-        }
         UUID playerId = player.getUniqueId();
         Set<UUID> hidden = hiddenEntitiesByPlayer.get(playerId);
         inspectionCursors.remove(playerId);
@@ -613,15 +562,6 @@ public final class EntityCullingModule implements Listener {
             return;
         }
         long now = System.nanoTime();
-        if (world == null) {
-            for (UUID entityId : Set.copyOf(hidden)) {
-                removeReverseWatcher(entityId, playerId);
-            }
-            hidden.clear();
-            removeEmptyPlayerState(playerId, hidden);
-            toggleTimestampsByPlayer.remove(playerId);
-            return;
-        }
         for (UUID entityId : new LinkedHashSet<>(hidden)) {
             Entity entity = world.getEntity(entityId);
             if (entity == null) {
@@ -639,11 +579,6 @@ public final class EntityCullingModule implements Listener {
         removeEmptyPlayerState(playerId, hidden);
     }
 
-    /**
-     * Shows every hidden entity again. On Folia the module never hides anything, so no special
-     * branch is needed: the loop is empty there. That removes the old branch that cleared the maps
-     * without sending show packets and would have left entities permanently invisible.
-     */
     private void restoreAllEntities() {
         for (UUID playerId : Set.copyOf(hiddenEntitiesByPlayer.keySet())) {
             Player player = Bukkit.getPlayer(playerId);
@@ -711,17 +646,11 @@ public final class EntityCullingModule implements Listener {
 
     @EventHandler(priority = EventPriority.NORMAL)
     public void onEntityDeath(EntityDeathEvent event) {
-        if (playersByHiddenEntity.isEmpty()) {
-            return;
-        }
         releaseHiddenEntity(event.getEntity(), true);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
-        if (playersByHiddenEntity.isEmpty()) {
-            return;
-        }
         Entity entity = event.getEntity();
         if (entity instanceof LivingEntity && !(entity instanceof Player) && !(entity instanceof ArmorStand)) {
             releaseHiddenEntity(entity, false);
@@ -742,9 +671,6 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void releaseHiddenEntity(Entity entity, boolean sendShowPacket) {
-        if (playersByHiddenEntity.isEmpty()) {
-            return;
-        }
         UUID entityId = entity.getUniqueId();
         Set<UUID> watchers = playersByHiddenEntity.remove(entityId);
         if (watchers == null || watchers.isEmpty()) {
@@ -772,7 +698,6 @@ public final class EntityCullingModule implements Listener {
 
     public int trimCaches() {
         if (!Bukkit.isPrimaryThread()) {
-            // Showing entities touches the world and the connection; never do that async.
             return 0;
         }
         int before = hiddenEntitiesByPlayer.size() + playersByHiddenEntity.size()
@@ -830,10 +755,6 @@ public final class EntityCullingModule implements Listener {
         return Math.max(min, Math.min(max, value));
     }
 
-    /**
-     * Dashboard-safe snapshot. Cached for one second because opening the GUI rebuilds it on every
-     * click and the copy cost grows with players x hidden entities.
-     */
     public Map<UUID, Set<UUID>> getHiddenEntitiesSnapshot() {
         long now = System.nanoTime();
         Map<UUID, Set<UUID>> cached = snapshotCache;
@@ -842,7 +763,7 @@ public final class EntityCullingModule implements Listener {
         }
         Map<UUID, Set<UUID>> snapshot = new HashMap<>();
         for (Map.Entry<UUID, Set<UUID>> entry : hiddenEntitiesByPlayer.entrySet()) {
-            snapshot.put(entry.getKey(), Collections.unmodifiableSet(Set.copyOf(entry.getValue())));
+            snapshot.put(entry.getKey(), Set.copyOf(entry.getValue()));
         }
         Map<UUID, Set<UUID>> result = Collections.unmodifiableMap(snapshot);
         snapshotCache = result;

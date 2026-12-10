@@ -26,8 +26,8 @@ public final class PerformanceCommand implements SubCommand {
     }
 
     @Override
-    public java.util.List<String> aliases() {
-        return java.util.List.of("perf");
+    public List<String> aliases() {
+        return List.of("perf");
     }
 
     @Override
@@ -36,12 +36,30 @@ public final class PerformanceCommand implements SubCommand {
     }
 
     @Override
+    public int maxArgs() {
+        return 1;
+    }
+
+    @Override
+    public String usage(String label) {
+        return "/" + label + " performance [reset]";
+    }
+
+    @Override
+    public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length == 2 && ctx.has("nolag.admin")) {
+            return List.of("reset");
+        }
+        return List.of();
+    }
+
+    @Override
     public void execute(CommandContext ctx, String[] args) {
         if (!CommandCooldowns.allow(ctx.sender(), "performance", 1500L)) {
             ctx.prefixed("&ePlease wait a moment before running this command again.");
             return;
         }
-        if (args.length > 0 && args[0].equalsIgnoreCase("reset")) {
+        if (args.length > 1 && "reset".equalsIgnoreCase(args[1])) {
             if (!ctx.has("nolag.admin")) {
                 ctx.prefixed("&cYou do not have permission to reset performance statistics!");
                 return;

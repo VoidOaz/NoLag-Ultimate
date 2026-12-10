@@ -254,9 +254,6 @@ public final class RamFixerModule implements Listener {
     }
 
     private void enqueueWorldSeedCoords(World world, Set<ChunkKey> seen) {
-        if (world == null) {
-            return;
-        }
         UUID worldId = world.getUID();
         SpawnChunk spawn = worldSpawnChunks.get(worldId);
         int spawnRadius = Math.max(4, Math.min(16, spawnProtectionRadiusChunks + 2));
@@ -386,19 +383,11 @@ public final class RamFixerModule implements Listener {
         trackedChunks.keySet().removeIf(key -> key.worldId.equals(worldId));
         pendingUnloadSweeps.keySet().removeIf(key -> key.worldId.equals(worldId));
         worldSpawnChunks.remove(worldId);
-
     }
 
     private void expireOldPendingUnloadMarkers() {
-        if (pendingUnloadSweeps.isEmpty()) {
-            return;
-        }
         long now = System.nanoTime();
-        pendingUnloadSweeps.forEach((key, pending) -> {
-            if (now - pending.requestedAtNanos >= 120_000_000_000L) {
-                pendingUnloadSweeps.remove(key, pending);
-            }
-        });
+        pendingUnloadSweeps.entrySet().removeIf(entry -> now - entry.getValue().requestedAtNanos >= 120_000_000_000L);
     }
 
     private void heartbeatAsync() {
@@ -427,8 +416,8 @@ public final class RamFixerModule implements Listener {
         startBackgroundMaintenance(cacheMaintenanceDue, chunkInspectionDue, snapshot);
     }
 
-    private boolean startBackgroundMaintenance(boolean trimCaches, boolean inspectChunks, MemorySnapshot before) {
-        if (!enabled || shutdown || !sweepRunning.compareAndSet(false, true)) return false;
+    private void startBackgroundMaintenance(boolean trimCaches, boolean inspectChunks, MemorySnapshot before) {
+        if (!enabled || shutdown || !sweepRunning.compareAndSet(false, true)) return;
 
         Sweep sweep = new Sweep(trimCaches, inspectChunks, before);
         activeSweep = sweep;
@@ -442,9 +431,7 @@ public final class RamFixerModule implements Listener {
             }
             activeSweep = null;
             sweepRunning.set(false);
-            return false;
         }
-        return true;
     }
 
     private void timeoutSweep(Sweep sweep) {
@@ -572,7 +559,7 @@ public final class RamFixerModule implements Listener {
             if (trackedChunks.get(key) != tracked) continue;
             if (now - tracked.loadedAtNanos < minChunkIdleNanos) continue;
 
-            if (tracked.world == null || Bukkit.getWorld(tracked.worldId) != tracked.world) {
+            if (Bukkit.getWorld(tracked.worldId) != tracked.world) {
                 trackedChunks.remove(key, tracked);
                 continue;
             }

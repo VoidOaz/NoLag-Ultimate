@@ -75,7 +75,6 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
                 sender.sendMessage(Chat.color(
                         "&cInternal error while running this command. Check the console."));
             } catch (RuntimeException ignored) {
-                // The sender may be gone; the console log above still records the failure.
             }
         }
         return true;
@@ -126,8 +125,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
             if (version != null && !version.isBlank()) {
                 return version;
             }
-        } catch (RuntimeException | LinkageError exception) {
-            // Fall through to the legacy description API.
+        } catch (RuntimeException | LinkageError ignored) {
         }
         try {
             return plugin.getDescription().getVersion();

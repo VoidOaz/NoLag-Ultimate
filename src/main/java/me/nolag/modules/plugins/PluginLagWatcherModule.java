@@ -27,14 +27,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 
-/**
- * Estimates per-plugin tick cost from Paper {@link TimedRegisteredListener} deltas and listener
- * counts.
- *
- * <p>The estimates are diagnostic hints, not causal proof. When the server has no timed listeners
- * the MSPT estimates are unavailable; the module then reports {@code timingsAvailable == false} so
- * callers can label the numbers as "n/a" instead of showing a false {@code 0.00 ms / CLEAN}.</p>
- */
 public final class PluginLagWatcherModule {
 
     private static final int MIN_SAMPLING_INTERVAL_TICKS = 20;
@@ -65,10 +57,6 @@ public final class PluginLagWatcherModule {
     private final ConcurrentMap<String, Long> lastAlertTimestamps = new ConcurrentHashMap<>();
     private final Set<String> warnedKeys = ConcurrentHashMap.newKeySet();
 
-    /**
-     * Listener bookkeeping. One lock replaces the previous per-call synchronized map, and the
-     * identity maps remove the boxing and hashing cost of the {@code RegisteredListener} keys.
-     */
     private final Object listenerIndexLock = new Object();
     private final IdentityHashMap<RegisteredListener, Long> lastTimedListenerNanos = new IdentityHashMap<>();
     private List<HandlerList> handlerListCache;
@@ -242,8 +230,6 @@ public final class PluginLagWatcherModule {
                 return;
             }
 
-            // Measure the real wall-clock window instead of assuming the configured interval, so
-            // a spike cannot push activityPercent to 100% for every plugin.
             long elapsedNanos = nowNanos - previousSampleNanos;
             double windowMillis = elapsedNanos > 0L
                     ? elapsedNanos / 1_000_000.0 : samplingIntervalTicks * 50.0;
@@ -282,8 +268,6 @@ public final class PluginLagWatcherModule {
                         triggerAlert(other, "Lag Spike Contributor", msptImpact, currentTps, currentMspt, reason);
                         continue;
                     }
-                    // Growth must be sustained: a plugin that registers listeners while a world
-                    // loads is not a leak, three cycles of continuous growth is a strong hint.
                     int growthStreak = metrics.updateListenerGrowthStreak(LISTENER_GROWTH_ALERT);
                     if (growthStreak >= LISTENER_GROWTH_STREAK_ALERT && listenerCount > LISTENER_COUNT_ALERT) {
                         String reason = String.format(Locale.ROOT,
@@ -324,10 +308,6 @@ public final class PluginLagWatcherModule {
         return fresh;
     }
 
-    /**
-     * Walks every registered listener once, under a single lock. Per-plugin listener counts are
-     * kept in {@code int[1]} cells so the pass does not allocate boxed counters.
-     */
     private boolean inspectRegisteredListeners(Plugin[] plugins) {
         IdentityHashMap<Plugin, int[]> listenerCounts = new IdentityHashMap<>();
         Set<RegisteredListener> seenListeners = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -360,12 +340,7 @@ public final class PluginLagWatcherModule {
                             continue;
                         }
                         totalListeners++;
-                        int[] counter = listenerCounts.get(owner);
-                        if (counter == null) {
-                            counter = new int[1];
-                            listenerCounts.put(owner, counter);
-                        }
-                        counter[0]++;
+                        listenerCounts.computeIfAbsent(owner, ignored -> new int[1])[0]++;
                         seenListeners.add(listener);
                         if (listener instanceof TimedRegisteredListener timedListener) {
                             timedListeners++;
@@ -414,7 +389,6 @@ public final class PluginLagWatcherModule {
         return stayActive;
     }
 
-    /** Must be called while holding {@link #listenerIndexLock}. */
     private long timedDelta(RegisteredListener listener, TimedRegisteredListener timedListener, Plugin owner) {
         long currentNanos;
         try {
@@ -531,7 +505,6 @@ public final class PluginLagWatcherModule {
         Component line6 = prefix
                 .append(AdventureText.deserialize("&7• Inspect: "))
                 .append(Component.text(inspectCommand, NamedTextColor.AQUA));
-        // One packet per player instead of eight.
         Component message = separator.append(Component.newline())
                 .append(line1).append(Component.newline())
                 .append(line2).append(Component.newline())
@@ -541,9 +514,6 @@ public final class PluginLagWatcherModule {
                 .append(line6).append(Component.newline())
                 .append(separator);
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player == null) {
-                continue;
-            }
             if (player.isOp() || player.hasPermission("nolag.admin") || player.hasPermission("nolag.plugins")) {
                 player.sendMessage(message);
             }
@@ -554,10 +524,6 @@ public final class PluginLagWatcherModule {
         return previousSampleNanos == 0L || nowNanos - previousSampleNanos <= 0L;
     }
 
-    /**
-     * Reads a plugin version without assuming Paper: {@code getPluginMeta()} is Paper-only and
-     * throws {@link NoSuchMethodError} (a {@link LinkageError}) on Spigot.
-     */
     private static String safeVersion(Plugin target) {
         try {
             String version = target.getPluginMeta().getVersion();
@@ -565,7 +531,6 @@ public final class PluginLagWatcherModule {
                 return version;
             }
         } catch (RuntimeException | LinkageError ignored) {
-            // Fall through to the universal Bukkit API.
         }
         try {
             String version = target.getDescription().getVersion();
@@ -580,14 +545,12 @@ public final class PluginLagWatcherModule {
         List<PluginProfile> profiles = new ArrayList<>(metricsMap.size());
         for (PluginMetrics metrics : metricsMap.values()) {
             Plugin target = metrics.plugin;
-            if (target == null || target == plugin || !target.isEnabled()) {
+            if (target == plugin || !target.isEnabled()) {
                 continue;
             }
             double msptImpact = metrics.getEstimatedMspt();
             int listenerCount = metrics.getListenerCount();
             if (msptImpact <= 0.0D && listenerCount <= 0) {
-                // An idle plugin with no listeners and no timing data is not a lag candidate;
-                // listing it only filled the top-10 with CLEAN zero rows.
                 continue;
             }
             profiles.add(new PluginProfile(
@@ -695,10 +658,6 @@ public final class PluginLagWatcherModule {
             timedNanos.set(0L);
         }
 
-        /**
-         * @param windowTicks  real ticks covered by the sample, from the elapsed wall clock
-         * @param windowMillis real wall-clock duration of the sample, used as the activity basis
-         */
         private void rollWindow(double windowTicks, double windowMillis) {
             long nanos = timedNanos.getAndSet(0L);
             double ticks = Math.max(1.0D, windowTicks);

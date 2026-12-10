@@ -52,8 +52,7 @@ public final class VersionCommand implements SubCommand {
             if (version != null && !version.isBlank()) {
                 return version;
             }
-        } catch (RuntimeException | LinkageError exception) {
-            // Fall through to the legacy description API.
+        } catch (RuntimeException | LinkageError ignored) {
         }
         try {
             return plugin.getDescription().getVersion();

@@ -52,14 +52,14 @@ public final class NlacLagGuard {
         }
     }
 
-    void configure(Config config) {
+    synchronized void configure(Config config) {
         this.config = config == null ? Config.defaults() : config;
         if (!this.config.enabled()) {
             clear();
         }
     }
 
-    public void sampleServer(long nowNanos, double tps, double mspt) {
+    public synchronized void sampleServer(long nowNanos, double tps, double mspt) {
         Config current = config;
         if (!current.enabled()) {
             return;
@@ -88,7 +88,8 @@ public final class NlacLagGuard {
                 reanchor(hasTps, safeTps, hasMspt, safeMspt);
                 return;
             }
-            long until = Math.min(nowNanos + current.holdNanos(), episodeStartNanos + current.maxSuppressNanos());
+            long until = NlacUtils.minNanos(nowNanos + current.holdNanos(),
+                    episodeStartNanos + current.maxSuppressNanos());
             extendUnstableWindow(until);
             return;
         }
@@ -102,12 +103,7 @@ public final class NlacLagGuard {
         }
     }
 
-    /**
-     * Marks the stability window unstable when a recent single tick ran far beyond the budget.
-     * This bypasses the 1-minute TPS average and the 100-tick MSPT average, so short freezes
-     * are visible. Baselines are not touched.
-     */
-    public void sampleStall(long nowNanos, double worstTickMillis) {
+    public synchronized void sampleStall(long nowNanos, double worstTickMillis) {
         Config current = config;
         if (!current.enabled()) {
             return;
@@ -126,7 +122,8 @@ public final class NlacLagGuard {
             endEpisode(nowNanos);
             return;
         }
-        long until = Math.min(nowNanos + current.holdNanos(), episodeStartNanos + current.maxSuppressNanos());
+        long until = NlacUtils.minNanos(nowNanos + current.holdNanos(),
+                episodeStartNanos + current.maxSuppressNanos());
         extendUnstableWindow(until);
     }
 
@@ -180,7 +177,7 @@ public final class NlacLagGuard {
             return false;
         }
         long sinceLastSample = nowNanos - last;
-        if (sinceLastSample <= current.overdueNanos()) {
+        if (sinceLastSample < 0L || sinceLastSample <= current.overdueNanos()) {
             return false;
         }
         return sinceLastSample <= current.maxSuppressNanos();

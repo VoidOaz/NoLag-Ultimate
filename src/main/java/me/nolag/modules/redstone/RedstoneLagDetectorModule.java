@@ -53,11 +53,6 @@ public final class RedstoneLagDetectorModule implements Listener {
     private static final long HEAT_DECAY_MIN_STEP_NANOS = 20_000_000L;
 
     private static final int DEFAULT_CHUNK_WARN_SCORE = 60;
-    /**
-     * Area-assisted ("whole chunk is a clock farm") evidence needs this much weighted chunk heat.
-     * 250 was reached by two ordinary observer clocks in one chunk, so the default is far higher
-     * and the hard-confirm path also requires the TPS gate and machine context.
-     */
     private static final int DEFAULT_CHUNK_BLOCK_SCORE = 2_000;
     private static final long DEFAULT_HALF_LIFE_MILLIS = 20_000L;
     private static final long DEFAULT_CLOCK_WINDOW_MILLIS = 1_000L;
@@ -69,11 +64,6 @@ public final class RedstoneLagDetectorModule implements Listener {
     private static final int MAX_TRACKED_CHUNKS_PER_WORLD = 8_000;
     private static final int LAZY_PRUNE_BLOCKS_THRESHOLD = (MAX_TRACKED_BLOCKS_PER_WORLD * 4) / 5;
     private static final int LAZY_PRUNE_CHUNKS_THRESHOLD = (MAX_TRACKED_CHUNKS_PER_WORLD * 4) / 5;
-    /**
-     * Minimum prune budget per pass. 192 blocks per 5 s cleared a full 50k table in ~5 minutes,
-     * while the quiet TTL is 8 s, so the table stayed full and new machines were never tracked.
-     * Callers raise the budget to a slice of the current size.
-     */
     private static final int MIN_PRUNE_BUDGET = 768;
 
     private volatile int chunkWarnScore;
@@ -130,10 +120,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         this(owner, schedulerAdapter, DetectorConfig.defaults());
     }
 
-    /**
-     * Explicit thresholds for tests and integrations. Config keys still decide whether detection is
-     * enabled at all.
-     */
     public RedstoneLagDetectorModule(Plugin owner, SchedulerAdapter schedulerAdapter, DetectorConfig config) {
         if (owner == null) {
             throw new IllegalArgumentException("owner cannot be null");
@@ -158,11 +144,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
-    /**
-     * Detection thresholds grouped in one record. The previous constructors took seven positional
-     * numbers, so {@code clockWindowMillis} and {@code clockTriggerCount} could be swapped without
-     * a compile error.
-     */
     public record DetectorConfig(int chunkWarnScore,
                                  int chunkBlockScore,
                                  long halfLifeMillis,
@@ -181,20 +162,14 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
-    /**
-     * Single gate for this module. It used to require {@code features.anti-lag-machine} as well,
-     * so a server that enabled only the detector never ran it (and vice versa). The detector now
-     * has one switch; {@code features.anti-lag-machine} no longer controls it.
-     */
     private boolean configAllowsDetection(org.bukkit.configuration.file.FileConfiguration cfg) {
         if (cfg == null || this.foliaServer) {
             return false;
         }
         String key = FeatureFlags.REDSTONE_LAG_DETECTOR;
-        boolean configured = cfg.isConfigurationSection(key)
+        return cfg.isConfigurationSection(key)
                 ? cfg.getBoolean(key + ".enabled", false)
                 : cfg.getBoolean(key, false);
-        return configured;
     }
 
     private void applyThresholdValues(DetectorConfig config) {
@@ -238,16 +213,14 @@ public final class RedstoneLagDetectorModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
-        if (event != null && event.getWorld() != null) {
-            UUID worldId = event.getWorld().getUID();
-            worlds.remove(worldId);
-            exemptBlocks.remove(worldId);
-        }
+        UUID worldId = event.getWorld().getUID();
+        worlds.remove(worldId);
+        exemptBlocks.remove(worldId);
     }
 
     @EventHandler(priority = EventPriority.HIGH)
     public void onRedstone(BlockRedstoneEvent event) {
-        if (!enabled || shutdown.get() || event == null || event.isAsynchronous()) {
+        if (!enabled || shutdown.get() || event.isAsynchronous()) {
             return;
         }
 
@@ -261,7 +234,7 @@ public final class RedstoneLagDetectorModule implements Listener {
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
     public void onPistonExtend(BlockPistonExtendEvent event) {
-        if (!enabled || shutdown.get() || event == null) {
+        if (!enabled || shutdown.get()) {
             return;
         }
         try {
@@ -274,7 +247,7 @@ public final class RedstoneLagDetectorModule implements Listener {
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
     public void onPistonRetract(BlockPistonRetractEvent event) {
-        if (!enabled || shutdown.get() || event == null) {
+        if (!enabled || shutdown.get()) {
             return;
         }
         try {
@@ -287,9 +260,6 @@ public final class RedstoneLagDetectorModule implements Listener {
 
     private void handleRedstone(BlockRedstoneEvent event) {
         final Block block = event.getBlock();
-        if (block == null) {
-            return;
-        }
 
         final int oldCurrent = event.getOldCurrent();
         final int newCurrent = event.getNewCurrent();
@@ -315,10 +285,6 @@ public final class RedstoneLagDetectorModule implements Listener {
     }
 
     private void handlePistonAction(Block block, boolean extending, Cancellable event) {
-        if (block == null) {
-            return;
-        }
-
         final Material type = block.getType();
         if (type != Material.PISTON && type != Material.STICKY_PISTON) {
             return;
@@ -378,12 +344,8 @@ public final class RedstoneLagDetectorModule implements Listener {
             }
             return;
         }
-        // The freeze ended: confirmation strikes go back to zero, so every further freeze has to
-        // be earned again from fresh evidence instead of escalating into a permanent loop.
         blockHeat.clearExpiredFreeze(now);
 
-        // Serialised per block: an admin unfreeze must not clear the window while an event is
-        // halfway through it. The monitor is uncontended in normal play.
         synchronized (blockHeat) {
             blockHeat.observe(now, activeEdge, largeEvent, this.clockWindowNanos);
             evaluateAndSuppress(block, worldState, blockHeat, chunkHeat, blockKey, now,
@@ -410,8 +372,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
         blockHeat.nextEvaluationNanos = now + 50_000_000L;
 
-        // Only evaluated blocks mark the chunk hot, so the per-event HashSet.add and the Long
-        // boxing happen at most every 50 ms per block instead of on every redstone event.
         double quickRatePerSecond = blockHeat.sampleCount * (1_000_000_000.0D / this.clockWindowNanos);
         if (quickRatePerSecond >= areaAssistedRateThreshold) {
             chunkHeat.markHotBlock(now, blockKey);
@@ -420,8 +380,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         final DetectionResult result = evaluate(block, blockHeat, chunkHeat, now, machineWeight);
         if (result.confidence >= 100.0D) {
             if (!isTpsGateOpen()) {
-                // A healthy or spiking server must not have legitimate redstone frozen; the
-                // evidence stays in the counters for later inspection.
                 tpsGateSkips.increment();
                 blockHeat.confidence = Math.min(99.0D, result.confidence);
                 return;
@@ -479,13 +437,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return worldState.blocks.computeIfAbsent(blockKey, ignored -> new BlockHeat(this.blockWindowCapacity));
     }
 
-    /**
-     * Scores one block from bounded evidence. Weights, in order: block rate 32/18, rapid intervals
-     * 18, binary alternations 18, large steps 8, local machine weight 8 (+12 at weight 8), block
-     * material weight 5, chunk heat 8/24, sustained heat 5/10, chunk volume 5, area-assisted 25,
-     * compact machine 20. A score below 100 never suppresses; 100 needs clock shape, machine
-     * context (local weight AND chunk heat), the TPS gate and a hard-confirm signal.
-     */
     private DetectionResult evaluate(Block block,
                                      BlockHeat blockHeat,
                                      ChunkHeat chunkHeat,
@@ -588,9 +539,6 @@ public final class RedstoneLagDetectorModule implements Listener {
                 clockTriggerCount,
                 areaAssisted
         );
-        // Both signals are required: a dense chunk alone is normal (sorting systems, lamps), and
-        // a local machine alone is a normal clock. Requiring both stops the false positives that
-        // four comparator clocks produced with the old OR.
         final boolean hasMachineContext = localWeight >= 8 && weightedChunkEvents >= chunkBlockScore;
 
         if (!hasClockShape || !hasMachineContext) {
@@ -626,11 +574,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return hasSingleClockShape || hasAreaClockShape;
     }
 
-    /**
-     * Freeze length grows with repeated confirmations but is capped by {@code max-freeze-ms}
-     * (15 s by default). Strikes reset when the block goes quiet, and the old 30 s ceiling that
-     * turned into a permanent freeze loop is gone.
-     */
     private long calculateFreezeNanos(BlockHeat state, boolean areaAssisted) {
         final int strike = Math.min(MAX_FREEZE_STRIKES, Math.max(0, state.confirmationStrikes));
         long duration = baseFreezeNanos * (1L << strike);
@@ -640,11 +583,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return Math.min(maxFreezeNanos, duration);
     }
 
-    /**
-     * Suppression is gated on server health. TPS is read from the server API (the module only has
-     * a {@link Plugin} reference) and cached for 500 ms so the 20k-event/s path does not poll it.
-     * Unknown TPS fails closed: nothing is frozen when the value cannot be read.
-     */
     private boolean isTpsGateOpen() {
         final double gate = this.tpsGate;
         if (gate <= 0.0D) {
@@ -677,11 +615,6 @@ public final class RedstoneLagDetectorModule implements Listener {
             {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
     };
 
-    /**
-     * Reads the neighbouring materials through the coordinate overload. {@code getRelative()} built
-     * 26 {@code Block} objects per probe; at ~100 probes/s per chunk that was thousands of objects
-     * per second.
-     */
     private int inspectLocalMachine(Block block) {
         int total = 0;
         int machineryCount = 0;
@@ -699,7 +632,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             }
         }
 
-        if (machineryCount == 0 && total == 0) {
+        if (total == 0) {
             return 0;
         }
 
@@ -763,7 +696,6 @@ public final class RedstoneLagDetectorModule implements Listener {
                 }
             }
         } catch (RuntimeException | LinkageError ex) {
-            // A repeating task must survive one bad world state.
             detectorErrors.increment();
             logDetectorError(ex);
         }
@@ -831,16 +763,7 @@ public final class RedstoneLagDetectorModule implements Listener {
 
         final long chunkKey = RedstoneBlockKey.packChunk(block.getX() >> 4, block.getZ() >> 4);
         state.chunks.remove(chunkKey);
-
-        List<Long> keysToRemove = new ArrayList<>();
-        for (Long packed : state.blocks.keySet()) {
-            if (RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey) {
-                keysToRemove.add(packed);
-            }
-        }
-        for (Long key : keysToRemove) {
-            state.blocks.remove(key);
-        }
+        state.blocks.keySet().removeIf(packed -> RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey);
     }
 
     public void unfreeze(Block block) {
@@ -855,7 +778,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
-    /** Exempts a world by UUID, so a world rename does not silently drop the exemption. */
     public void exemptWorld(String worldName) {
         if (worldName == null || worldName.isEmpty()) {
             return;
@@ -892,7 +814,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return Set.copyOf(exemptWorlds);
     }
 
-    /** Drops expired tracked state now; also used by the periodic cache trim. */
     public int trimCaches() {
         if (!enabled) {
             return 0;
@@ -954,7 +875,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return detectorErrors.sum();
     }
 
-    /** Confirmations that were skipped because the server TPS was above the gate. */
     public long getTpsGateSkips() {
         return tpsGateSkips.sum();
     }
@@ -1006,9 +926,8 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
         lastErrorLogNanos = now;
         final String message = "[NoLag][Redstone] detector failed open: "
-                + ex.getClass().getSimpleName() + ": " + String.valueOf(ex.getMessage());
+                + ex.getClass().getSimpleName() + ": " + ex.getMessage();
         if (!stackTraceLogged) {
-            // The first error carries the stack; later ones stay single-line to avoid log spam.
             stackTraceLogged = true;
             owner.getLogger().log(java.util.logging.Level.WARNING, message, ex);
             return;
@@ -1081,14 +1000,12 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (shutdown.get()) {
             return;
         }
-        if (owner != null && owner.getConfig() != null) {
+        if (owner.getConfig() != null) {
             final int previousCapacity = this.blockWindowCapacity;
             if (useConfigThresholds) {
                 loadThresholdsFromConfig(owner.getConfig());
             }
             if (previousCapacity != this.blockWindowCapacity) {
-                // Existing windows keep the old capacity; they would under-count new samples
-                // until they expired, so the tracked block state is rebuilt instead.
                 for (WorldState state : worlds.values()) {
                     state.blocks.clear();
                 }
@@ -1158,10 +1075,6 @@ public final class RedstoneLagDetectorModule implements Listener {
             return blocks.size() + chunks.size();
         }
 
-        /**
-         * Prunes a slice of the table per pass: at least {@link #MIN_PRUNE_BUDGET} entries and an
-         * eighth of the current size, so a full 50k table drains in seconds instead of minutes.
-         */
         synchronized void pruneLimited(long now) {
             int blockBudget = Math.min(Math.max(MIN_PRUNE_BUDGET, blocks.size() / 8), blocks.size());
             for (int i = 0; i < blockBudget; i++) {
@@ -1229,10 +1142,6 @@ public final class RedstoneLagDetectorModule implements Listener {
             this.lastSeenNanos = now;
         }
 
-        /**
-         * Lifts a freeze and clears the evidence, so the next confirmation starts from zero. Must
-         * be called while holding this block's monitor.
-         */
         void clearFreeze() {
             freezeUntilNanos = Long.MIN_VALUE;
             confirmationStrikes = 0;
@@ -1252,11 +1161,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
-    /**
-     * Ring buffer of recent transitions. It starts at {@value #INITIAL_BLOCK_SAMPLES} slots and
-     * doubles up to the configured window capacity, so only blocks that really fire often allocate
-     * the full window.
-     */
     private static final class SlidingWindow {
         long[] timestamps;
         byte[] states;
@@ -1311,14 +1215,6 @@ public final class RedstoneLagDetectorModule implements Listener {
             states = grownStates;
             amplitudes = grownAmplitudes;
             head = 0;
-        }
-
-        boolean lastState() {
-            if (size == 0) {
-                return false;
-            }
-            int tail = (head + size - 1) % timestamps.length;
-            return states[tail] != 0;
         }
 
         void expire(long now, long windowNanos) {
@@ -1470,8 +1366,6 @@ public final class RedstoneLagDetectorModule implements Listener {
                 return;
             }
             long elapsed = now - lastHeatUpdateNanos;
-            // Decay is skipped for ticks shorter than 20 ms and folded into the next sample, so the
-            // expensive pow runs tens of times per second per chunk, not once per redstone event.
             if (elapsed >= HEAT_DECAY_MIN_STEP_NANOS) {
                 double factor = Math.exp(-0.6931471805599453D * elapsed / (double) halfLifeNanos);
                 heatScore *= factor;

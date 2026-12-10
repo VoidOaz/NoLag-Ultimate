@@ -4,7 +4,6 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.DyeColor;
-import org.bukkit.Registry;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.attribute.AttributeModifier;
@@ -175,29 +174,15 @@ final class MobSnapshot {
         target.customName(deserializeName(originalName));
         target.setCustomNameVisible(originalName != null && originalNameVisible);
 
-        if (attributes != null) {
-            for (Map.Entry<Attribute, AttributeSnapshot> entry : attributes.entrySet()) {
-                AttributeInstance instance = target.getAttribute(entry.getKey());
-                if (instance == null) continue;
-                AttributeSnapshot state = entry.getValue();
-                applyAttributeState(instance, state.baseValue(), state.modifiers());
-            }
+        for (Map.Entry<Attribute, AttributeSnapshot> entry : attributes.entrySet()) {
+            AttributeInstance instance = target.getAttribute(entry.getKey());
+            if (instance == null) continue;
+            AttributeSnapshot state = entry.getValue();
+            applyAttributeState(instance, state.baseValue(), state.modifiers());
         }
         double maxHealth = resolveMaxHealth(target);
         double restoredHealth = (Double.isFinite(stackHealth) && stackHealth > 0.0D) ? stackHealth : maxHealth;
         target.setHealth(Math.max(0.1D, Math.min(restoredHealth, maxHealth)));
-    }
-
-    static void copyAttributes(LivingEntity source, LivingEntity target) {
-        for (Attribute attribute : Registry.ATTRIBUTE) {
-            AttributeInstance sourceAttribute = source.getAttribute(attribute);
-            AttributeInstance targetAttribute = target.getAttribute(attribute);
-            if (sourceAttribute == null || targetAttribute == null) {
-                continue;
-            }
-            applyAttributeState(targetAttribute, sourceAttribute.getBaseValue(),
-                    Set.copyOf(sourceAttribute.getModifiers()));
-        }
     }
 
     private static void applyAttributeState(AttributeInstance targetAttribute, double baseValue,
@@ -222,7 +207,7 @@ final class MobSnapshot {
     }
 
     static String serializeName(Component component) {
-        return component == null ? null : GsonComponentSerializer.gson().serialize(component);
+        return GsonComponentSerializer.gson().serialize(component);
     }
 
     static Component deserializeName(String serialized) {

@@ -2,12 +2,6 @@ package me.nolag.config;
 
 import org.bukkit.configuration.file.FileConfiguration;
 
-/**
- * Single access point for module on/off switches.
- *
- * <p>Each key supports both layouts: a section with an {@code enabled} child, and a bare boolean.
- * Callers must not read module switches from the raw config, so a schema change stays local.</p>
- */
 public final class FeatureFlags {
 
     public static final String ITEM_STACKER = "features.item-stacker";
@@ -42,9 +36,6 @@ public final class FeatureFlags {
         return config != null && config.getBoolean(ANTI_LAG_MACHINE, false);
     }
 
-    /**
-     * Reads {@code key.enabled} when the key is a section, else the bare {@code key} boolean.
-     */
     public static boolean flagEnabled(FileConfiguration config, String key) {
         if (config == null || key == null) {
             return true;

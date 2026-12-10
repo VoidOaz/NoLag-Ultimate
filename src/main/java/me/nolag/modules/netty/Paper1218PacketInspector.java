@@ -6,8 +6,8 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
-import java.lang.reflect.Modifier;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -19,8 +19,8 @@ final class Paper1218PacketInspector {
     private static final int MAX_CRASH_STRING_LENGTH = 32_767;
     private static final int MAX_CRASH_BYTE_ARRAY_LENGTH = 2 * 1024 * 1024;
     private static final int MAX_CRASH_COLLECTION_SIZE = 4_096;
-    private static final int MAX_NESTED_DEPTH = 5;
-    private static final int MAX_INSPECTED_NODES = 128;
+    private static final int MAX_NESTED_DEPTH = 10;
+    private static final int MAX_INSPECTED_NODES = 192;
     private static final float MAX_SAFE_PITCH_DEGREES = 360.0f;
     private static final float MAX_SAFE_YAW_DEGREES = 1.0e9f;
     private static final MethodHandle[] NO_GETTERS = new MethodHandle[0];
@@ -56,8 +56,8 @@ final class Paper1218PacketInspector {
                     || simpleName.contains("Command")
                     || simpleName.contains("Jigsaw") || simpleName.contains("StructureBlock")
                     || simpleName.contains("RenameItem") || simpleName.contains("ItemName")
-                    || simpleName.contains("SelectBundleItem")
-                    || simpleName.contains("ResourcePack")
+                    || simpleName.contains("SelectBundleItem") || simpleName.contains("Bundle")
+                    || simpleName.contains("ResourcePack") || simpleName.contains("Cookie")
                     || simpleName.contains("ClientInformation") || simpleName.contains("Settings")
                     || simpleName.contains("Chat") || tabComplete;
             MethodHandle[] getters = crashProne ? resolveCrashCheckGetters(type) : NO_GETTERS;
@@ -173,7 +173,7 @@ final class Paper1218PacketInspector {
     }
 
     private boolean inspectCrashFields(Object target, MethodHandle[] getters, int depth, InspectionBudget budget) {
-        if (target == null || getters.length == 0 || depth > MAX_NESTED_DEPTH || !budget.visit(target)) {
+        if (depth > MAX_NESTED_DEPTH || !budget.visit(target)) {
             return false;
         }
         for (MethodHandle getter : getters) {
@@ -354,7 +354,7 @@ final class Paper1218PacketInspector {
     }
 
     private static boolean isNestedPayloadCandidate(Class<?> fieldType) {
-        if (fieldType == null || fieldType.isPrimitive() || fieldType.isEnum() || fieldType.isArray()) {
+        if (fieldType.isPrimitive() || fieldType.isEnum() || fieldType.isArray()) {
             return false;
         }
         if (fieldType == Class.class || fieldType == Thread.class || fieldType == ClassLoader.class
@@ -400,7 +400,7 @@ final class Paper1218PacketInspector {
     }
 
     private static boolean isDataFixerPair(Class<?> type) {
-        return type != null && DFU_PAIR_NAME.equals(type.getName());
+        return DFU_PAIR_NAME.equals(type.getName());
     }
 
     private static boolean isDataFixerEither(Class<?> type) {
@@ -462,26 +462,19 @@ final class Paper1218PacketInspector {
         try {
             boolean invalid = false;
             if (accessors.vehicle() || accessors.hasPosition() == null || invokeBoolean(accessors.hasPosition(), packet)) {
-                double x;
-                double y;
-                double z;
                 if (accessors.position() != null) {
                     Object position = accessors.position().invokeExact(packet);
                     if (position != null) {
-                        x = invokeDouble(accessors.vectorX(), position);
-                        y = invokeDouble(accessors.vectorY(), position);
-                        z = invokeDouble(accessors.vectorZ(), position);
-                        invalid = !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
-                                || Math.abs(x) > 32_000_000.0d || Math.abs(z) > 32_000_000.0d
-                                || Math.abs(y) > 20_000_000.0d;
+                        invalid = isInvalidCoordinates(
+                                invokeDouble(accessors.vectorX(), position),
+                                invokeDouble(accessors.vectorY(), position),
+                                invokeDouble(accessors.vectorZ(), position));
                     }
                 } else {
-                    x = invokeDouble(accessors.x(), packet);
-                    y = invokeDouble(accessors.y(), packet);
-                    z = invokeDouble(accessors.z(), packet);
-                    invalid = !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
-                            || Math.abs(x) > 32_000_000.0d || Math.abs(z) > 32_000_000.0d
-                            || Math.abs(y) > 20_000_000.0d;
+                    invalid = isInvalidCoordinates(
+                            invokeDouble(accessors.x(), packet),
+                            invokeDouble(accessors.y(), packet),
+                            invokeDouble(accessors.z(), packet));
                 }
             }
             if (accessors.yaw() != null && accessors.pitch() != null
@@ -497,6 +490,12 @@ final class Paper1218PacketInspector {
             if (failure instanceof Error error) throw error;
             return false;
         }
+    }
+
+    private static boolean isInvalidCoordinates(double x, double y, double z) {
+        return !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)
+                || Math.abs(x) > 32_000_000.0d || Math.abs(z) > 32_000_000.0d
+                || Math.abs(y) > 20_000_000.0d;
     }
 
     private static MethodHandle booleanGetter(Class<?> type, String[] methodNames, String[] fieldNames)
@@ -656,5 +655,4 @@ final class Paper1218PacketInspector {
             return (direct || vector) && yaw != null && pitch != null;
         }
     }
-
 }

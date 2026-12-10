@@ -2,18 +2,23 @@ package me.nolag.modules.anticheat;
 
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
-import org.bukkit.Bukkit;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
+import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.attribute.AttributeModifier;
 import org.bukkit.block.Block;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Slab;
+import org.bukkit.block.data.type.Snow;
+import org.bukkit.block.data.type.Stairs;
+import org.bukkit.block.data.type.TrapDoor;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Player;
@@ -23,6 +28,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockPistonExtendEvent;
 import org.bukkit.event.block.BlockPistonRetractEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityToggleGlideEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
@@ -40,10 +46,12 @@ import org.bukkit.potion.PotionEffectType;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Locale;
+import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -57,9 +65,8 @@ import java.util.logging.Logger;
 
 public final class SpeedCheck implements Listener {
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
+    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
-    private static final long COALESCED_PACKET_MAX_NANOS = TimeUnit.MILLISECONDS.toNanos(38L);
-    private static final long DELAYED_PACKET_MIN_NANOS = TimeUnit.MILLISECONDS.toNanos(60L);
     private static final long SNAPSHOT_MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(900L);
     private static final long SNAPSHOT_REFRESH_THRESHOLD_NANOS = TimeUnit.MILLISECONDS.toNanos(450L);
     private static final long SNAPSHOT_REFRESH_INTERVAL_TICKS = 10L;
@@ -74,6 +81,9 @@ public final class SpeedCheck implements Listener {
     private static final double STREAK_LIMIT = 2.0D;
     private static final double STREAK_LEAK_PER_CLEAN_PACKET = 0.25D;
     private static final long SNAPSHOT_REUSE_NANOS = TimeUnit.MILLISECONDS.toNanos(200L);
+    private static final long COMPRESSED_PACKET_NANOS = TimeUnit.MILLISECONDS.toNanos(48L);
+    private static final long SLIDING_WINDOW_MAX_SPAN_NANOS = TimeUnit.MILLISECONDS.toNanos(350L);
+    private static final int SLIDING_WINDOW_CAPACITY = 3;
     private static final long IDLE_REFRESH_SKIP_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final int ALERT_LEVEL_STEP = 5;
     private static final AtomicBoolean ACCESSOR_FAILURE_LOGGED = new AtomicBoolean();
@@ -86,6 +96,31 @@ public final class SpeedCheck implements Listener {
     private static final Attribute MOVEMENT_SPEED_ATTRIBUTE = resolveMovementSpeedAttribute();
     private static final MethodType POSITION_FLAG_TYPE = MethodType.methodType(boolean.class, Object.class);
     private static final MethodType COORDINATE_ACCESSOR_TYPE = MethodType.methodType(double.class, Object.class, double.class);
+
+    private static final Set<Material> SPECIAL_GEOMETRY_MATERIALS = buildSpecialGeometryMaterials();
+    private static final Set<Material> CLIMBABLE_MATERIALS = buildClimbableMaterials();
+    private static final Set<Material> SPECIAL_MOVEMENT_MATERIALS = EnumSet.of(
+            Material.COBWEB,
+            Material.POWDER_SNOW,
+            Material.BUBBLE_COLUMN,
+            Material.WATER,
+            Material.LAVA
+    );
+
+    private static Set<Material> buildSpecialGeometryMaterials() {
+        EnumSet<Material> materials = EnumSet.noneOf(Material.class);
+        materials.addAll(Tag.CARPETS.getValues());
+        materials.addAll(Tag.SLABS.getValues());
+        materials.addAll(Tag.STAIRS.getValues());
+        materials.addAll(Tag.TRAPDOORS.getValues());
+        return materials;
+    }
+
+    private static Set<Material> buildClimbableMaterials() {
+        EnumSet<Material> materials = EnumSet.of(Material.SCAFFOLDING);
+        materials.addAll(Tag.CLIMBABLE.getValues());
+        return materials;
+    }
 
     private static final ClassValue<PacketAccessors> PACKET_ACCESSORS = new ClassValue<>() {
         @Override
@@ -100,11 +135,11 @@ public final class SpeedCheck implements Listener {
                     warnAccessorFailure(type);
                     return PacketAccessors.UNSUPPORTED;
                 }
-                MethodHandle hasPosition = unreflectMethod(hasPositionMethod).asType(POSITION_FLAG_TYPE);
+                MethodHandle hasPosition = NlacUtils.unreflectMethod(hasPositionMethod).asType(POSITION_FLAG_TYPE);
                 MethodHandle isOnGround = resolveOnGroundHandle(type);
-                MethodHandle x = unreflectMethod(xMethod).asType(COORDINATE_ACCESSOR_TYPE);
-                MethodHandle y = unreflectMethod(yMethod).asType(COORDINATE_ACCESSOR_TYPE);
-                MethodHandle z = unreflectMethod(zMethod).asType(COORDINATE_ACCESSOR_TYPE);
+                MethodHandle x = NlacUtils.unreflectMethod(xMethod).asType(COORDINATE_ACCESSOR_TYPE);
+                MethodHandle y = NlacUtils.unreflectMethod(yMethod).asType(COORDINATE_ACCESSOR_TYPE);
+                MethodHandle z = NlacUtils.unreflectMethod(zMethod).asType(COORDINATE_ACCESSOR_TYPE);
                 return new PacketAccessors(hasPosition, isOnGround, x, y, z, true);
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
                 warnAccessorFailure(type);
@@ -176,7 +211,7 @@ public final class SpeedCheck implements Listener {
             if (lastMove != Long.MIN_VALUE && now - lastMove > IDLE_REFRESH_SKIP_NANOS) {
                 continue;
             }
-            if (folia && scheduler != null) {
+            if (folia) {
                 scheduler.runEntity(session.player, () -> updateSnapshot(session));
             } else {
                 updateSnapshot(session);
@@ -204,9 +239,13 @@ public final class SpeedCheck implements Listener {
     }
 
     public long getPacketProtectedCount() {
-        return sessions.values().stream()
-                .filter(session -> session.active && nettyBridge.isInstalled(session.id))
-                .count();
+        long count = 0L;
+        for (Session session : sessions.values()) {
+            if (session.active && nettyBridge.isInstalled(session.id)) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public long getDetectionCount() {
@@ -273,7 +312,7 @@ public final class SpeedCheck implements Listener {
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onToggleGlide(org.bukkit.event.entity.EntityToggleGlideEvent event) {
+    public void onToggleGlide(EntityToggleGlideEvent event) {
         if (event.getEntity() instanceof Player player) {
             markGrace(player, VELOCITY_GRACE_NANOS, GRACE_BUDGET_NANOS);
         }
@@ -307,11 +346,12 @@ public final class SpeedCheck implements Listener {
         Player player = event.getPlayer();
         Session session = sessions.get(player.getUniqueId());
         if (session == null) return;
-        session.lastMoveEventNanos = System.nanoTime();
+        long now = System.nanoTime();
+        session.lastMoveEventNanos = now;
         updateSnapshot(session);
-        if (nettyBridge.isBukkitFallbackActive(player.getUniqueId()) && event.getTo() != null) {
-            inspectBukkitMove(session, event.getTo().getX(), event.getTo().getY(), event.getTo().getZ(),
-                    System.nanoTime());
+        if (nettyBridge.isBukkitFallbackActive(player.getUniqueId())) {
+            Location to = event.getTo();
+            inspectBukkitMove(session, to.getX(), to.getY(), to.getZ(), now);
         }
     }
 
@@ -325,7 +365,7 @@ public final class SpeedCheck implements Listener {
     }
 
     private void track(Player player) {
-        if (!isEnabled() || player == null || !player.isOnline()) return;
+        if (!isEnabled() || !player.isOnline()) return;
         UUID uuid = player.getUniqueId();
         Session existing = sessions.get(uuid);
         if (existing != null && existing.active && existing.player == player) return;
@@ -334,6 +374,15 @@ public final class SpeedCheck implements Listener {
         if (previous != null) retire(previous);
         updateSnapshot(session);
         nettyBridge.registerSpeed(player, this, session);
+    }
+
+    private static boolean isBypassed(Player player, Session session, long now) {
+        long checkedAt = session.bypassCheckedAtNanos;
+        if (checkedAt == Long.MIN_VALUE || now - checkedAt > BYPASS_CACHE_NANOS) {
+            session.bypass = player.hasPermission(BYPASS_PERMISSION);
+            session.bypassCheckedAtNanos = now;
+        }
+        return session.bypass;
     }
 
     private void updateSnapshot(Session session) {
@@ -347,46 +396,36 @@ public final class SpeedCheck implements Listener {
 
         long now = System.nanoTime();
         Snapshot previous = session.snapshot;
-        NlacUtils.GraceState currentGrace = session.graceState.get();
-        boolean graceActive = isGraceActive(currentGrace, now);
-        if (player.hasPermission(BYPASS_PERMISSION)
+        long activeGraceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+        if (isBypassed(player, session, now)
                 || player.getGameMode() == GameMode.CREATIVE
                 || player.getGameMode() == GameMode.SPECTATOR) {
             session.lastSnapshotPosition = null;
             session.lastBlockWorld = null;
-            session.snapshot = Snapshot.inactive(now, currentGrace.untilNanos(), graceActive);
+            session.lastBlockScanValid = false;
+            session.snapshot = Snapshot.inactive(now, activeGraceUntil);
             return;
         }
 
         Location location = player.getLocation();
-        World world = player.getWorld();
+        World world = location.getWorld();
+        if (world == null) return;
         double locX = location.getX();
         double locY = location.getY();
         double locZ = location.getZ();
-        int blockX = floor(locX);
-        int blockY = floor(locY);
-        int blockZ = floor(locZ);
+        int blockX = NlacUtils.floor(locX);
+        int blockY = NlacUtils.floor(locY);
+        int blockZ = NlacUtils.floor(locZ);
         if (!world.isChunkLoaded(blockX >> 4, blockZ >> 4)) {
             session.lastSnapshotPosition = null;
             session.lastBlockWorld = null;
-            session.snapshot = Snapshot.inactive(now, currentGrace.untilNanos(), graceActive);
+            session.lastBlockScanValid = false;
+            session.snapshot = Snapshot.inactive(now, activeGraceUntil);
             return;
         }
 
         UUID worldId = world.getUID();
         boolean sprinting = player.isSprinting();
-        if (previous != null && previous.active()
-                && now - previous.capturedAtNanos() < SNAPSHOT_REUSE_NANOS
-                && worldId.equals(session.lastBlockWorld)
-                && session.lastBlockX == blockX && session.lastBlockY == blockY
-                && session.lastBlockZ == blockZ
-                && previous.sprinting() == sprinting) {
-            return;
-        }
-        session.lastBlockWorld = worldId;
-        session.lastBlockX = blockX;
-        session.lastBlockY = blockY;
-        session.lastBlockZ = blockZ;
         boolean gliding = player.isGliding();
         boolean riptiding = player.isRiptiding();
         boolean flying = player.isFlying();
@@ -394,6 +433,7 @@ public final class SpeedCheck implements Listener {
         boolean levitating = player.hasPotionEffect(PotionEffectType.LEVITATION);
         boolean stateExempt = flying || gliding || riptiding || inVehicle || levitating;
         MovementProfile movement = readMovementSpeed(player);
+        int soulSpeedLevel = getBootEnchantmentLevel(player, Enchantment.SOUL_SPEED);
 
         boolean solidSupport = false;
         boolean specialGeometry = false;
@@ -404,95 +444,132 @@ public final class SpeedCheck implements Listener {
         double friction = 0.6D;
         double surfaceSpeedMultiplier = 1.0D;
         boolean lowCeiling = false;
-        Material surfaceMaterial = Material.AIR;
 
         if (!stateExempt) {
             int minHeight = world.getMinHeight();
             int maxHeight = world.getMaxHeight() - 1;
-            int surfaceY = Math.max(minHeight, Math.min(maxHeight, floor(locY - 0.05D)));
-            int bodyY = Math.max(minHeight, Math.min(maxHeight, blockY));
-            int lowerCeilingY = Math.max(minHeight, Math.min(maxHeight, floor(locY + 1.85D)));
-            int upperCeilingY = Math.max(minHeight, Math.min(maxHeight, floor(locY + 2.05D)));
-            Block surfaceBlock = world.getBlockAt(blockX, surfaceY, blockZ);
-            Block bodyBlock = bodyY == surfaceY ? surfaceBlock : world.getBlockAt(blockX, bodyY, blockZ);
-            surfaceMaterial = surfaceBlock.getType();
-            Material bodyMaterial = bodyBlock.getType();
-            BlockData blockData = surfaceBlock.getBlockData();
-            specialGeometry = isSpecialGeometry(surfaceMaterial, blockData);
-            climbing = climbing || isClimbingMaterial(bodyMaterial) || isClimbingMaterial(surfaceMaterial);
-            inSpecialBlock = isSpecialMovementBlock(bodyMaterial) || isSpecialMovementBlock(surfaceMaterial);
-            inWater = inWater || bodyMaterial == Material.WATER;
-            inLava = inLava || bodyMaterial == Material.LAVA;
-            int soulSpeedLevel = getBootEnchantmentLevel(player, Enchantment.SOUL_SPEED);
-            solidSupport = isGroundSupport(surfaceMaterial, blockData);
-            friction = getFriction(surfaceMaterial);
-            surfaceSpeedMultiplier = getSurfaceSpeedMultiplier(surfaceMaterial, soulSpeedLevel,
-                    movement.soulSpeedModifier());
-            lowCeiling = world.getBlockAt(blockX, lowerCeilingY, blockZ).getType().isSolid()
-                    || (upperCeilingY != lowerCeilingY
-                    && world.getBlockAt(blockX, upperCeilingY, blockZ).getType().isSolid());
+            int surfaceY = Math.max(minHeight, Math.min(maxHeight, NlacUtils.floor(locY - 0.05D)));
+            boolean canReuseBlockScan = session.lastBlockScanValid
+                    && previous != null && previous.active()
+                    && now - session.lastBlockScanNanos < SNAPSHOT_REUSE_NANOS
+                    && worldId.equals(session.lastBlockWorld)
+                    && session.lastBlockX == blockX && session.lastBlockY == blockY
+                    && session.lastBlockZ == blockZ
+                    && session.lastBlockSurfaceY == surfaceY
+                    && session.lastBlockSoulSpeedLevel == soulSpeedLevel
+                    && session.lastBlockSoulSpeedModifier == movement.soulSpeedModifier();
+            if (canReuseBlockScan) {
+                solidSupport = session.cachedSolidSupport;
+                specialGeometry = session.cachedSpecialGeometry;
+                climbing |= session.cachedBlockClimbing;
+                inSpecialBlock = session.cachedInSpecialBlock;
+                inWater |= session.cachedBlockInWater;
+                inLava |= session.cachedBlockInLava;
+                friction = session.cachedFriction;
+                surfaceSpeedMultiplier = session.cachedSurfaceSpeedMultiplier;
+                lowCeiling = session.cachedLowCeiling;
+            } else {
+                int bodyY = Math.max(minHeight, Math.min(maxHeight, blockY));
+                int lowerCeilingY = Math.max(minHeight, Math.min(maxHeight, NlacUtils.floor(locY + 1.85D)));
+                int upperCeilingY = Math.max(minHeight, Math.min(maxHeight, NlacUtils.floor(locY + 2.05D)));
+                Block surfaceBlock = world.getBlockAt(blockX, surfaceY, blockZ);
+                Block bodyBlock = bodyY == surfaceY ? surfaceBlock : world.getBlockAt(blockX, bodyY, blockZ);
+                Material surfaceMaterial = surfaceBlock.getType();
+                Material bodyMaterial = bodyY == surfaceY ? surfaceMaterial : bodyBlock.getType();
+                BlockData blockData = surfaceBlock.getBlockData();
+                specialGeometry = isSpecialGeometry(surfaceMaterial, blockData);
+                boolean blockClimbing = isClimbingMaterial(bodyMaterial) || isClimbingMaterial(surfaceMaterial);
+                inSpecialBlock = isSpecialMovementBlock(bodyMaterial) || isSpecialMovementBlock(surfaceMaterial);
+                boolean blockInWater = bodyMaterial == Material.WATER;
+                boolean blockInLava = bodyMaterial == Material.LAVA;
+                solidSupport = isGroundSupport(surfaceMaterial, blockData);
+                friction = getFriction(surfaceMaterial);
+                surfaceSpeedMultiplier = getSurfaceSpeedMultiplier(surfaceMaterial, soulSpeedLevel,
+                        movement.soulSpeedModifier());
+                lowCeiling = world.getBlockAt(blockX, lowerCeilingY, blockZ).getType().isSolid()
+                        || (upperCeilingY != lowerCeilingY
+                        && world.getBlockAt(blockX, upperCeilingY, blockZ).getType().isSolid());
 
-            int prevSampleX = Integer.MIN_VALUE;
-            for (double ox : FOOTPRINT_OFFSETS) {
-                int sx = floor(locX + ox);
-                if (sx == prevSampleX) {
-                    continue;
-                }
-                prevSampleX = sx;
-                int prevSampleZ = Integer.MIN_VALUE;
-                for (double oz : FOOTPRINT_OFFSETS) {
-                    int sz = floor(locZ + oz);
-                    if (sz == prevSampleZ || (sx == blockX && sz == blockZ)) {
+                int prevSampleX = Integer.MIN_VALUE;
+                for (double ox : FOOTPRINT_OFFSETS) {
+                    int sx = NlacUtils.floor(locX + ox);
+                    if (sx == prevSampleX) {
                         continue;
                     }
-                    prevSampleZ = sz;
-                    if (!world.isChunkLoaded(sx >> 4, sz >> 4)) continue;
-                    Block sampleSurface = world.getBlockAt(sx, surfaceY, sz);
-                    Block sampleBody = bodyY == surfaceY ? sampleSurface : world.getBlockAt(sx, bodyY, sz);
-                    Material sampleSurfaceType = sampleSurface.getType();
-                    Material sampleBodyType = bodyY == surfaceY ? sampleSurfaceType : sampleBody.getType();
-                    if (!specialGeometry) {
-                        specialGeometry = isSpecialGeometry(sampleSurfaceType, sampleSurface.getBlockData());
-                    }
-                    climbing |= isClimbingMaterial(sampleBodyType) || isClimbingMaterial(sampleSurfaceType);
-                    inSpecialBlock |= isSpecialMovementBlock(sampleBodyType) || isSpecialMovementBlock(sampleSurfaceType);
-                    inWater |= sampleBodyType == Material.WATER;
-                    inLava |= sampleBodyType == Material.LAVA;
-                    solidSupport |= isGroundSupport(sampleSurfaceType, sampleSurface.getBlockData());
-                    if (!lowCeiling) {
-                        lowCeiling = world.getBlockAt(sx, lowerCeilingY, sz).getType().isSolid()
-                                || (upperCeilingY != lowerCeilingY
-                                && world.getBlockAt(sx, upperCeilingY, sz).getType().isSolid());
+                    prevSampleX = sx;
+                    int prevSampleZ = Integer.MIN_VALUE;
+                    for (double oz : FOOTPRINT_OFFSETS) {
+                        int sz = NlacUtils.floor(locZ + oz);
+                        if (sz == prevSampleZ || (sx == blockX && sz == blockZ)) {
+                            continue;
+                        }
+                        prevSampleZ = sz;
+                        if (!world.isChunkLoaded(sx >> 4, sz >> 4)) continue;
+                        Block sampleSurface = world.getBlockAt(sx, surfaceY, sz);
+                        Block sampleBody = bodyY == surfaceY ? sampleSurface : world.getBlockAt(sx, bodyY, sz);
+                        Material sampleSurfaceType = sampleSurface.getType();
+                        Material sampleBodyType = bodyY == surfaceY ? sampleSurfaceType : sampleBody.getType();
+                        if (!specialGeometry) {
+                            specialGeometry = isSpecialGeometry(sampleSurfaceType, sampleSurface.getBlockData());
+                        }
+                        blockClimbing |= isClimbingMaterial(sampleBodyType) || isClimbingMaterial(sampleSurfaceType);
+                        inSpecialBlock |= isSpecialMovementBlock(sampleBodyType)
+                                || isSpecialMovementBlock(sampleSurfaceType);
+                        blockInWater |= sampleBodyType == Material.WATER;
+                        blockInLava |= sampleBodyType == Material.LAVA;
+                        solidSupport |= isGroundSupport(sampleSurfaceType, sampleSurface.getBlockData());
+                        if (!lowCeiling) {
+                            lowCeiling = world.getBlockAt(sx, lowerCeilingY, sz).getType().isSolid()
+                                    || (upperCeilingY != lowerCeilingY
+                                    && world.getBlockAt(sx, upperCeilingY, sz).getType().isSolid());
+                        }
                     }
                 }
+
+                session.lastBlockWorld = worldId;
+                session.lastBlockX = blockX;
+                session.lastBlockY = blockY;
+                session.lastBlockZ = blockZ;
+                session.lastBlockSurfaceY = surfaceY;
+                session.lastBlockSoulSpeedLevel = soulSpeedLevel;
+                session.lastBlockSoulSpeedModifier = movement.soulSpeedModifier();
+                session.lastBlockScanNanos = now;
+                session.cachedSolidSupport = solidSupport;
+                session.cachedSpecialGeometry = specialGeometry;
+                session.cachedBlockClimbing = blockClimbing;
+                session.cachedInSpecialBlock = inSpecialBlock;
+                session.cachedBlockInWater = blockInWater;
+                session.cachedBlockInLava = blockInLava;
+                session.cachedFriction = friction;
+                session.cachedSurfaceSpeedMultiplier = surfaceSpeedMultiplier;
+                session.cachedLowCeiling = lowCeiling;
+                session.lastBlockScanValid = true;
+
+                climbing |= blockClimbing;
+                inWater |= blockInWater;
+                inLava |= blockInLava;
             }
         }
 
         boolean exempt = stateExempt || inWater || inLava || climbing || inSpecialBlock;
+        NlacUtils.GraceState currentGrace = session.graceState.get();
         if (previous != null && previous.riptiding() && !riptiding) {
-            NlacUtils.GraceState updated = extendGrace(session.graceState, now, VELOCITY_GRACE_NANOS);
-            graceActive = true;
-            currentGrace = updated;
+            currentGrace = NlacUtils.extendGrace(session.graceState, now, VELOCITY_GRACE_NANOS);
         }
-        double walkSpeedScale = clamp(player.getWalkSpeed() / 0.2D, 0.05D, 3.0D);
+        double walkSpeedScale = NlacUtils.clamp(player.getWalkSpeed() / 0.2D, 0.05D, 3.0D);
         int jumpBoostAmplifier = getAmplifier(player, PotionEffectType.JUMP_BOOST);
         int ping = Math.max(0, player.getPing());
-        boolean hasGrace = graceActive;
-        long graceUntil = graceActive ? currentGrace.untilNanos() : Long.MIN_VALUE;
-        if (previous != null && previous.hasGrace() && now - previous.graceUntilNanos() < 0L
-                && (!hasGrace || previous.graceUntilNanos() - graceUntil > 0L)) {
-            hasGrace = true;
-            graceUntil = previous.graceUntilNanos();
-        }
+        long graceUntil = NlacUtils.activeGraceUntil(
+                currentGrace, previous != null ? previous.graceUntilNanos() : Long.MIN_VALUE, now);
 
         boolean onGround = player.isOnGround() && (solidSupport || stateExempt);
         Snapshot next = new Snapshot(true, worldId, ping, onGround, exempt, riptiding, specialGeometry,
                 lowCeiling, friction, surfaceSpeedMultiplier,
-                movement.speed(), sprinting, walkSpeedScale, jumpBoostAmplifier, now, graceUntil, hasGrace);
+                movement.speed(), sprinting, walkSpeedScale, jumpBoostAmplifier, now, graceUntil);
         session.snapshot = next;
         session.lastSnapshotPosition = new SnapshotPosition(worldId, locX, locY, locZ, now);
 
-        if (previous == null || !previous.active() || previous.worldId() == null
+        if (previous == null || !previous.active()
                 || !previous.worldId().equals(worldId) || previous.exempt() != exempt) {
             resetMovementState(session);
         }
@@ -501,7 +578,7 @@ public final class SpeedCheck implements Listener {
     private static Attribute resolveMovementSpeedAttribute() {
         for (String fieldName : new String[]{"MOVEMENT_SPEED", "GENERIC_MOVEMENT_SPEED"}) {
             try {
-                java.lang.reflect.Field field = Attribute.class.getField(fieldName);
+                Field field = Attribute.class.getField(fieldName);
                 Object value = field.get(null);
                 if (value instanceof Attribute attribute) return attribute;
             } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
@@ -524,7 +601,7 @@ public final class SpeedCheck implements Listener {
             double fallback = 0.1D;
             if (speed != null) fallback *= 1.0D + 0.2D * (speed.getAmplifier() + 1);
             if (slowness != null) fallback *= Math.max(0.05D, 1.0D - 0.15D * (slowness.getAmplifier() + 1));
-            return new MovementProfile(clamp(fallback, 0.01D, 2.0D), false);
+            return new MovementProfile(NlacUtils.clamp(fallback, 0.01D, 2.0D), false);
         }
         double value = attribute.getValue();
         if (!Double.isFinite(value) || value <= 0.0D) value = 0.1D;
@@ -533,14 +610,14 @@ public final class SpeedCheck implements Listener {
         boolean hasSprintingModifier = false;
         boolean hasSoulSpeedModifier = false;
         for (AttributeModifier modifier : attribute.getModifiers()) {
-            String key = modifier.getKey().getKey().toLowerCase(Locale.ROOT);
-            if (key.equals("effect.speed") || key.equals("speed")) {
+            String key = modifier.getKey().getKey();
+            if (key.equalsIgnoreCase("effect.speed") || key.equalsIgnoreCase("speed")) {
                 hasSpeedModifier = true;
-            } else if (key.equals("effect.slowness") || key.equals("slowness")) {
+            } else if (key.equalsIgnoreCase("effect.slowness") || key.equalsIgnoreCase("slowness")) {
                 hasSlownessModifier = true;
-            } else if (key.equals("sprinting")) {
+            } else if (key.equalsIgnoreCase("sprinting")) {
                 hasSprintingModifier = true;
-            } else if (key.equals("soul_speed") || key.equals("effect.soul_speed")) {
+            } else if (key.equalsIgnoreCase("soul_speed") || key.equalsIgnoreCase("effect.soul_speed")) {
                 hasSoulSpeedModifier = true;
             }
         }
@@ -553,7 +630,7 @@ public final class SpeedCheck implements Listener {
         if (slowness != null && !hasSlownessModifier) {
             value *= Math.max(0.05D, 1.0D - 0.15D * (slowness.getAmplifier() + 1));
         }
-        return new MovementProfile(clamp(value, 0.01D, 2.0D), hasSoulSpeedModifier);
+        return new MovementProfile(NlacUtils.clamp(value, 0.01D, 2.0D), hasSoulSpeedModifier);
     }
 
     private static void warnAccessorFailure(Class<?> type) {
@@ -565,21 +642,29 @@ public final class SpeedCheck implements Listener {
     }
 
     private boolean current(Session session) {
-        return session != null && session.active && isEnabled() && sessions.get(session.id) == session;
+        return session.active && isEnabled() && sessions.get(session.id) == session;
     }
 
     private void retire(Session session) {
         session.active = false;
+        session.lastSnapshotPosition = null;
+        session.lastBlockWorld = null;
+        session.lastBlockScanValid = false;
         nettyBridge.unregisterSpeed(session.id, session);
         session.graceState.set(NlacUtils.GraceState.NONE);
-        session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE, false);
+        session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
+        resetMovementState(session);
     }
 
     void handleChannelClosed(UUID playerId, Session session) {
         if (sessions.remove(playerId, session)) {
             session.active = false;
+            session.lastSnapshotPosition = null;
+            session.lastBlockWorld = null;
+            session.lastBlockScanValid = false;
             session.graceState.set(NlacUtils.GraceState.NONE);
-            session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE, false);
+            session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
+            resetMovementState(session);
         }
     }
 
@@ -600,7 +685,7 @@ public final class SpeedCheck implements Listener {
         if (session == null || !session.active) return;
         long now = System.nanoTime();
         if (budgetNanos > 0L && !consumeGraceBudget(session, now, durationNanos, budgetNanos)) return;
-        extendGrace(session.graceState, now, durationNanos);
+        NlacUtils.extendGrace(session.graceState, now, durationNanos);
         resetMovementState(session);
     }
 
@@ -619,31 +704,18 @@ public final class SpeedCheck implements Listener {
         }
     }
 
-    static NlacUtils.GraceState extendGrace(AtomicReference<NlacUtils.GraceState> stateRef, long now, long durationNanos) {
-        return NlacUtils.extendGrace(stateRef, now, durationNanos);
-    }
-
-    static boolean clearExpiredGrace(AtomicReference<NlacUtils.GraceState> stateRef, long now) {
-        return NlacUtils.clearExpiredGrace(stateRef, now);
-    }
-
-    static boolean isGraceActive(NlacUtils.GraceState state, long now) {
-        return NlacUtils.isGraceActive(state, now);
-    }
-
     private void resetMovementState(Session session) {
         session.resetGeneration.incrementAndGet();
     }
 
     private void applyNettyReset(Session session, long now) {
         session.lastPacketAtNanos = Long.MIN_VALUE;
-        session.lastElapsedNanos = 0L;
         session.lastInspectionMode = 0;
+        session.lastPacketRateUpdateNanos = Long.MIN_VALUE;
+        session.packetTokens = PACKET_RATE_BASE_BURST;
         session.lastX = 0.0D;
         session.lastY = 0.0D;
         session.lastZ = 0.0D;
-        session.lastDeltaX = 0.0D;
-        session.lastDeltaZ = 0.0D;
         session.lastVelocityX = 0.0D;
         session.lastVelocityZ = 0.0D;
         session.lastHorizontalSpeed = 0.0D;
@@ -653,17 +725,14 @@ public final class SpeedCheck implements Listener {
         session.airTicks = 0.0D;
         session.packetGroundTransitions = 0;
         session.violationPoints = 0.0D;
-        session.lastCleanDecayNanos = now;
+        session.windowHead = 0;
+        session.windowCount = 0;
+        synchronized (session.violationLock) {
+            session.lastCleanDecayNanos = now;
+        }
     }
 
     private void inspectPacket(Session session, Object packet, PacketAccessors accessors, long now) {
-        if (!session.active || !isEnabled()) return;
-        long generation = session.resetGeneration.get();
-        if (session.appliedResetGeneration != generation) {
-            applyNettyReset(session, now);
-            session.appliedResetGeneration = generation;
-        }
-        if (!accessors.supported()) return;
         Snapshot snapshot = session.snapshot;
         if (snapshot == null || !snapshot.active()) return;
         boolean staleSnapshot = now - snapshot.capturedAtNanos() > SNAPSHOT_MAX_AGE_NANOS;
@@ -671,8 +740,8 @@ public final class SpeedCheck implements Listener {
             requestSnapshotRefresh(session, now);
         }
 
-        if (clearExpiredGrace(session.graceState, now)) {
-            resetPacketBaseline(session);
+        if (NlacUtils.clearExpiredGrace(session.graceState, now)) {
+            resetMovementState(session);
         }
 
         boolean hasPosition;
@@ -688,69 +757,80 @@ public final class SpeedCheck implements Listener {
             return;
         }
 
-        NlacUtils.GraceState currentGrace = session.graceState.get();
-        boolean underGrace = (snapshot.hasGrace() && now - snapshot.graceUntilNanos() < 0L)
-                || isGraceActive(currentGrace, now);
+        boolean underGrace = (snapshot.graceUntilNanos() != Long.MIN_VALUE && now - snapshot.graceUntilNanos() < 0L)
+                || NlacUtils.isGraceActive(session.graceState.get(), now);
 
-        if (!hasPosition) {
-            if (underGrace) {
-                session.lastPacketRateUpdateNanos = Long.MIN_VALUE;
-                session.violationPoints = 0.0D;
-                decayViolationLevel(session, now);
+        synchronized (session.moveLock) {
+            if (!session.active || !isEnabled()) return;
+            long generation = session.resetGeneration.get();
+            if (session.appliedResetGeneration != generation) {
+                applyNettyReset(session, now);
+                session.appliedResetGeneration = generation;
+            }
+
+            if (!hasPosition) {
+                if (underGrace) {
+                    session.lastPacketRateUpdateNanos = Long.MIN_VALUE;
+                    session.violationPoints = 0.0D;
+                    decayViolationLevel(session, now);
+                    return;
+                }
+                if (checkPacketRate(session, snapshot.ping(), now)) {
+                    registerViolation(session, "Timer", now);
+                } else {
+                    decayViolationLevel(session, now);
+                }
                 return;
             }
-            if (checkPacketRate(session, snapshot.ping(), now)) {
-                registerViolation(session, "Timer", now);
-            } else {
-                decayViolationLevel(session, now);
-            }
-            return;
-        }
 
-        double x;
-        double y;
-        double z;
-        boolean packetOnGround = snapshot.onGround();
-        try {
-            x = (double) accessors.x().invokeExact(packet, session.lastX);
-            y = (double) accessors.y().invokeExact(packet, session.lastY);
-            z = (double) accessors.z().invokeExact(packet, session.lastZ);
-            if (accessors.isOnGround() != null) {
-                packetOnGround = (boolean) accessors.isOnGround().invokeExact(packet);
+            double x;
+            double y;
+            double z;
+            boolean packetOnGround = snapshot.onGround();
+            try {
+                x = (double) accessors.x().invokeExact(packet, session.lastX);
+                y = (double) accessors.y().invokeExact(packet, session.lastY);
+                z = (double) accessors.z().invokeExact(packet, session.lastZ);
+                if (accessors.isOnGround() != null) {
+                    packetOnGround = (boolean) accessors.isOnGround().invokeExact(packet);
+                }
+            } catch (Error error) {
+                throw error;
+            } catch (Throwable throwable) {
+                if (COORDINATE_FAILURE_LOGGED.compareAndSet(false, true)) {
+                    logger.log(Level.WARNING, "[NLAC] Speed packet coordinates could not be read from "
+                            + packet.getClass().getName() + "; movement checks are inactive.", throwable);
+                }
+                return;
             }
-        } catch (Error error) {
-            throw error;
-        } catch (Throwable throwable) {
-            if (COORDINATE_FAILURE_LOGGED.compareAndSet(false, true)) {
-                logger.log(Level.WARNING, "[NLAC] Speed packet coordinates could not be read from "
-                        + packet.getClass().getName() + "; movement checks are inactive.", throwable);
-            }
-            return;
-        }
 
-        evaluateCoordinates(session, snapshot, underGrace, staleSnapshot, x, y, z, packetOnGround, now, true);
+            evaluateCoordinates(session, snapshot, underGrace, staleSnapshot, x, y, z, packetOnGround, now, true);
+        }
     }
 
     private void inspectBukkitMove(Session session, double x, double y, double z, long now) {
         if (!session.active || !isEnabled()) return;
-        long generation = session.resetGeneration.get();
-        if (session.appliedResetGeneration != generation) {
-            applyNettyReset(session, now);
-            session.appliedResetGeneration = generation;
-        }
         Snapshot snapshot = session.snapshot;
         if (snapshot == null || !snapshot.active()) return;
         boolean staleSnapshot = now - snapshot.capturedAtNanos() > SNAPSHOT_MAX_AGE_NANOS;
         if (staleSnapshot) {
             requestSnapshotRefresh(session, now);
         }
-        if (clearExpiredGrace(session.graceState, now)) {
-            resetPacketBaseline(session);
+        if (NlacUtils.clearExpiredGrace(session.graceState, now)) {
+            resetMovementState(session);
         }
-        NlacUtils.GraceState currentGrace = session.graceState.get();
-        boolean underGrace = (snapshot.hasGrace() && now - snapshot.graceUntilNanos() < 0L)
-                || isGraceActive(currentGrace, now);
-        evaluateCoordinates(session, snapshot, underGrace, staleSnapshot, x, y, z, snapshot.onGround(), now, false);
+        boolean underGrace = (snapshot.graceUntilNanos() != Long.MIN_VALUE && now - snapshot.graceUntilNanos() < 0L)
+                || NlacUtils.isGraceActive(session.graceState.get(), now);
+
+        synchronized (session.moveLock) {
+            if (!session.active || !isEnabled()) return;
+            long generation = session.resetGeneration.get();
+            if (session.appliedResetGeneration != generation) {
+                applyNettyReset(session, now);
+                session.appliedResetGeneration = generation;
+            }
+            evaluateCoordinates(session, snapshot, underGrace, staleSnapshot, x, y, z, snapshot.onGround(), now, false);
+        }
     }
 
     private void evaluateCoordinates(Session session, Snapshot snapshot, boolean underGrace,
@@ -770,8 +850,10 @@ public final class SpeedCheck implements Listener {
         if (underGrace) {
             session.lastPacketRateUpdateNanos = Long.MIN_VALUE;
             session.violationPoints = 0.0D;
+            session.windowHead = 0;
+            session.windowCount = 0;
             decayViolationLevel(session, now);
-            setBaseline(session, snapshot, x, y, z, packetOnGround, 0L, now);
+            setBaseline(session, snapshot, x, y, z, packetOnGround, now, 0.0D, 0.0D, false);
             return;
         }
 
@@ -782,19 +864,23 @@ public final class SpeedCheck implements Listener {
             } else {
                 decayViolationLevel(session, now);
             }
-            setBaseline(session, snapshot, x, y, z, packetOnGround, 0L, now);
+            session.windowHead = 0;
+            session.windowCount = 0;
+            setBaseline(session, snapshot, x, y, z, packetOnGround, now, 0.0D, 0.0D, false);
             return;
         }
 
         long elapsedNanos = Math.max(0L, now - session.lastPacketAtNanos);
         if (elapsedNanos > TimeUnit.SECONDS.toNanos(3L)) {
             session.violationPoints = 0.0D;
+            session.windowHead = 0;
+            session.windowCount = 0;
             if (packetRateFailed) {
                 registerViolation(session, "Timer", now);
             } else {
                 decayViolationLevel(session, now);
             }
-            setBaseline(session, snapshot, x, y, z, packetOnGround, 0L, now);
+            setBaseline(session, snapshot, x, y, z, packetOnGround, now, 0.0D, 0.0D, false);
             return;
         }
         double elapsedTicks = getElapsedTicks(elapsedNanos);
@@ -808,8 +894,46 @@ public final class SpeedCheck implements Listener {
         double velocityZ = deltaZ / elapsedTicks;
         double horizontalSpeed = Math.hypot(velocityX, velocityZ);
         double pingTolerance = Math.min(0.14D, 0.035D + snapshot.ping() * 0.00022D);
-        boolean coalescedCatchUp = elapsedNanos < COALESCED_PACKET_MAX_NANOS
-                && session.lastElapsedNanos > DELAYED_PACKET_MIN_NANOS;
+
+        long sumElapsedNanos = elapsedNanos;
+        double sumDeltaX = deltaX;
+        double sumDeltaY = deltaY;
+        double sumDeltaZ = deltaZ;
+        int windowSamples = 1;
+        int priorLimit = Math.min(session.windowCount, SLIDING_WINDOW_CAPACITY - 1);
+        for (int i = 0; i < priorLimit; i++) {
+            int idx = (session.windowHead - 1 - i + SLIDING_WINDOW_CAPACITY) % SLIDING_WINDOW_CAPACITY;
+            long prevElapsed = session.windowElapsedNanos[idx];
+            if (sumElapsedNanos + prevElapsed > SLIDING_WINDOW_MAX_SPAN_NANOS) {
+                break;
+            }
+            sumElapsedNanos += prevElapsed;
+            sumDeltaX += session.windowDeltaX[idx];
+            sumDeltaY += session.windowDeltaY[idx];
+            sumDeltaZ += session.windowDeltaZ[idx];
+            windowSamples++;
+        }
+
+        session.windowElapsedNanos[session.windowHead] = elapsedNanos;
+        session.windowDeltaX[session.windowHead] = deltaX;
+        session.windowDeltaY[session.windowHead] = deltaY;
+        session.windowDeltaZ[session.windowHead] = deltaZ;
+        session.windowHead = (session.windowHead + 1) % SLIDING_WINDOW_CAPACITY;
+        if (session.windowCount < SLIDING_WINDOW_CAPACITY) {
+            session.windowCount++;
+        }
+
+        boolean compressedWindow = elapsedNanos < COMPRESSED_PACKET_NANOS && windowSamples >= 2;
+        double effectiveElapsedTicks = elapsedTicks;
+        double effectiveVelocityX = velocityX;
+        double effectiveVelocityZ = velocityZ;
+        double effectiveHorizontalSpeed = horizontalSpeed;
+        if (compressedWindow) {
+            effectiveElapsedTicks = getElapsedTicks(sumElapsedNanos);
+            effectiveVelocityX = sumDeltaX / effectiveElapsedTicks;
+            effectiveVelocityZ = sumDeltaZ / effectiveElapsedTicks;
+            effectiveHorizontalSpeed = Math.hypot(effectiveVelocityX, effectiveVelocityZ);
+        }
 
         String immediateFailure = null;
         String streakFailure = null;
@@ -820,22 +944,27 @@ public final class SpeedCheck implements Listener {
             immediateFailure = "TeleportDelta";
         } else if (packetRateFailed) {
             immediateFailure = "Timer";
-        } else if (!exempt && !staleSnapshot && coalescedCatchUp) {
-            double windowTicks = getElapsedTicks(elapsedNanos + session.lastElapsedNanos);
-            double windowDistance = Math.hypot(deltaX + session.lastDeltaX, deltaZ + session.lastDeltaZ);
-            if (checkHorizontalSpeed(session, windowDistance, deltaY, windowTicks, snapshot, pingTolerance)) {
-                streakFailure = "HorizontalSpeedWindow";
+        } else if (!exempt && !staleSnapshot) {
+            if (compressedWindow) {
+                double windowDistance = Math.hypot(sumDeltaX, sumDeltaZ);
+                if (checkHorizontalSpeed(session, windowDistance, sumDeltaY, effectiveElapsedTicks,
+                        snapshot, pingTolerance)) {
+                    streakFailure = "HorizontalSpeedWindow";
+                } else if (checkFrictionMomentum(session, effectiveVelocityX, effectiveVelocityZ, sumDeltaY,
+                        effectiveElapsedTicks, snapshot, pingTolerance)) {
+                    streakFailure = "FrictionMomentum";
+                } else if (checkAirConsistency(session, effectiveVelocityX, effectiveVelocityZ,
+                        effectiveHorizontalSpeed, effectiveElapsedTicks, snapshot, packetOnGround, pingTolerance)) {
+                    streakFailure = "AirSpeed";
+                }
+            } else if (checkHorizontalSpeed(session, horizontalDistance, deltaY, elapsedTicks, snapshot, pingTolerance)) {
+                streakFailure = "HorizontalSpeed";
+            } else if (checkFrictionMomentum(session, velocityX, velocityZ, deltaY, elapsedTicks, snapshot, pingTolerance)) {
+                streakFailure = "FrictionMomentum";
+            } else if (checkAirConsistency(session, velocityX, velocityZ, horizontalSpeed, elapsedTicks,
+                    snapshot, packetOnGround, pingTolerance)) {
+                streakFailure = "AirSpeed";
             }
-        } else if (!exempt && !staleSnapshot && !coalescedCatchUp
-                && checkHorizontalSpeed(session, horizontalDistance, deltaY, elapsedTicks, snapshot, pingTolerance)) {
-            streakFailure = "HorizontalSpeed";
-        } else if (!exempt && !staleSnapshot && !coalescedCatchUp
-                && checkFrictionMomentum(session, velocityX, velocityZ, deltaY, elapsedTicks, snapshot, pingTolerance)) {
-            streakFailure = "FrictionMomentum";
-        } else if (!exempt && !staleSnapshot && !coalescedCatchUp
-                && checkAirConsistency(session, velocityX, velocityZ, horizontalSpeed, elapsedTicks,
-                snapshot, packetOnGround, pingTolerance)) {
-            streakFailure = "AirSpeed";
         }
 
         if (immediateFailure != null) {
@@ -852,10 +981,11 @@ public final class SpeedCheck implements Listener {
             decayViolationLevel(session, now);
         }
         if (immediateFailure != null || streakFailure != null) {
-            violationSpeedCap = getMaximumHorizontalSpeed(snapshot, session, elapsedTicks, pingTolerance)
-                    / Math.max(1.0D, elapsedTicks);
+            violationSpeedCap = getMaximumHorizontalSpeed(snapshot, session, effectiveElapsedTicks, pingTolerance)
+                    / Math.max(1.0D, effectiveElapsedTicks);
         }
-        setBaseline(session, snapshot, x, y, z, packetOnGround, elapsedNanos, now);
+        setBaseline(session, snapshot, x, y, z, packetOnGround, now,
+                effectiveVelocityX, effectiveVelocityZ, compressedWindow);
         if (violationSpeedCap >= 0.0D) {
             clampBaselineSpeed(session, violationSpeedCap);
         }
@@ -899,7 +1029,7 @@ public final class SpeedCheck implements Listener {
         if (snapshot.lowCeiling()) basePerTick *= 1.25D;
         if (session.lastHorizontalSpeed > 0.0D) {
             if (snapshot.onGround()) {
-                double friction = clamp(session.lastFriction, 0.35D, 0.995D);
+                double friction = NlacUtils.clamp(session.lastFriction, 0.35D, 0.995D);
                 double retention = Math.pow(friction * 0.91D, elapsedTicks);
                 double acceleration = snapshot.movementSpeed() * 0.216D
                         / Math.pow(friction, 3.0D) * sprintMultiplier * elapsedTicks;
@@ -932,7 +1062,7 @@ public final class SpeedCheck implements Listener {
         double projectedVelocity = velocityX * previousDirectionX + velocityZ * previousDirectionZ;
         if (projectedVelocity <= 0.0D) return false;
 
-        double friction = clamp(session.lastFriction, 0.35D, 0.995D);
+        double friction = NlacUtils.clamp(session.lastFriction, 0.35D, 0.995D);
         double frictionRetention = Math.pow(friction * 0.91D, elapsedTicks);
         double sprintMultiplier = snapshot.sprinting() ? 1.3D : 1.0D;
         double inputAcceleration = snapshot.movementSpeed() * 0.216D
@@ -996,16 +1126,9 @@ public final class SpeedCheck implements Listener {
         return true;
     }
 
-    private boolean canFlag(Session session, long now) {
-        long last = session.lastViolationNanos;
-        if (last != Long.MIN_VALUE && now - last < CHECK_COOLDOWN_NANOS) return false;
-        session.lastViolationNanos = now;
-        return true;
-    }
-
     static double getElapsedTicks(long elapsedNanos) {
         double elapsedTicks = elapsedNanos / (double) TICK_NANOS;
-        return clamp(Math.max(1.0D, elapsedTicks), 1.0D, 40.0D);
+        return NlacUtils.clamp(Math.max(1.0D, elapsedTicks), 1.0D, 40.0D);
     }
 
     private void registerViolation(Session session, String check, long now) {
@@ -1015,39 +1138,57 @@ public final class SpeedCheck implements Listener {
             decayViolationLevel(session, now);
             return;
         }
-        if (!canFlag(session, now)) return;
-        int updated = session.violationLevel.updateAndGet(v -> Math.min(100, v + 1));
-        session.lastCleanDecayNanos = now;
-        detections.increment();
 
+        int updated;
+        boolean shouldAlert = false;
+        boolean shouldKick = false;
         Settings currentSettings = settings;
-        if (updated >= currentSettings.alertViolationLevel()
-                && (session.lastAlertedViolationLevel == 0
-                || updated - session.lastAlertedViolationLevel >= ALERT_LEVEL_STEP)) {
-            session.lastAlertedViolationLevel = updated;
+
+        synchronized (session.violationLock) {
+            if (!session.active || !isEnabled() || session.kickScheduled.get()) return;
+            long last = session.lastViolationNanos;
+            if (last != Long.MIN_VALUE && now - last < CHECK_COOLDOWN_NANOS) return;
+            session.lastViolationNanos = now;
+            session.lastCleanDecayNanos = now;
+            updated = session.violationLevel.updateAndGet(v -> Math.min(100, v + 1));
+            if (updated >= currentSettings.alertViolationLevel()
+                    && (session.lastAlertedViolationLevel == 0
+                    || updated - session.lastAlertedViolationLevel >= ALERT_LEVEL_STEP)) {
+                session.lastAlertedViolationLevel = updated;
+                shouldAlert = true;
+            }
+            if (currentSettings.kickEnabled()
+                    && updated >= currentSettings.kickViolationLevel()
+                    && session.kickScheduled.compareAndSet(false, true)) {
+                shouldKick = true;
+            }
+        }
+
+        detections.increment();
+        if (shouldAlert) {
             sendAlert(session, check, updated);
         }
-        if (currentSettings.kickEnabled()
-                && updated >= currentSettings.kickViolationLevel()
-                && session.kickScheduled.compareAndSet(false, true)) {
+        if (shouldKick) {
             kick(session, check, updated);
         }
     }
 
     private void decayViolationLevel(Session session, long now) {
-        if (session.violationLevel.get() <= 0) {
-            session.lastCleanDecayNanos = now;
-            return;
-        }
-        if (session.lastCleanDecayNanos == Long.MIN_VALUE) {
-            session.lastCleanDecayNanos = now;
-            return;
-        }
-        if (now - session.lastCleanDecayNanos >= CLEAN_DECAY_INTERVAL_NANOS) {
-            int decayed = session.violationLevel.updateAndGet(v -> Math.max(0, v - 1));
-            session.lastCleanDecayNanos = now;
-            if (decayed < settings.alertViolationLevel()) {
-                session.lastAlertedViolationLevel = 0;
+        synchronized (session.violationLock) {
+            if (session.violationLevel.get() <= 0) {
+                session.lastCleanDecayNanos = now;
+                return;
+            }
+            if (session.lastCleanDecayNanos == Long.MIN_VALUE) {
+                session.lastCleanDecayNanos = now;
+                return;
+            }
+            if (now - session.lastCleanDecayNanos >= CLEAN_DECAY_INTERVAL_NANOS) {
+                int decayed = session.violationLevel.updateAndGet(v -> Math.max(0, v - 1));
+                session.lastCleanDecayNanos = now;
+                if (decayed < settings.alertViolationLevel()) {
+                    session.lastAlertedViolationLevel = 0;
+                }
             }
         }
     }
@@ -1077,8 +1218,8 @@ public final class SpeedCheck implements Listener {
             }
             Snapshot currentSnapshot = session.snapshot;
             long now = System.nanoTime();
-            boolean underGrace = isGraceActive(session.graceState.get(), now)
-                    || (currentSnapshot != null && currentSnapshot.hasGrace()
+            boolean underGrace = NlacUtils.isGraceActive(session.graceState.get(), now)
+                    || (currentSnapshot != null && currentSnapshot.graceUntilNanos() != Long.MIN_VALUE
                     && now - currentSnapshot.graceUntilNanos() < 0L);
             if (underGrace) {
                 cancelPendingKickForGrace(session);
@@ -1091,7 +1232,9 @@ public final class SpeedCheck implements Listener {
             }
         }, () -> session.kickScheduled.set(false));
         if (task == null || task.isCancelled()) {
-            session.lastViolationNanos = System.nanoTime();
+            synchronized (session.violationLock) {
+                session.lastViolationNanos = System.nanoTime();
+            }
             session.kickScheduled.set(false);
             logger.warning("[NLAC] Speed kick could not be scheduled for " + session.name + ".");
         }
@@ -1115,35 +1258,38 @@ public final class SpeedCheck implements Listener {
 
     private void cancelPendingKickForGrace(Session session) {
         if (session.active) {
-            session.lastViolationNanos = System.nanoTime();
+            synchronized (session.violationLock) {
+                session.lastViolationNanos = System.nanoTime();
+            }
         }
         session.kickScheduled.set(false);
     }
 
     private void setBaseline(Session session, Snapshot snapshot, double x, double y, double z,
-                             boolean packetOnGround, long elapsedNanos, long now) {
+                             boolean packetOnGround, long now,
+                             double smoothedVelX, double smoothedVelZ, boolean useSmoothedVelocity) {
         double velocityTicks = session.lastPacketAtNanos == Long.MIN_VALUE
                 ? 0.0D
                 : getElapsedTicks(Math.max(0L, now - session.lastPacketAtNanos));
         if (session.lastPacketAtNanos == Long.MIN_VALUE) {
-            session.lastDeltaX = 0.0D;
-            session.lastDeltaZ = 0.0D;
             session.lastVelocityX = 0.0D;
             session.lastVelocityZ = 0.0D;
             session.lastHorizontalSpeed = 0.0D;
         } else {
             double dx = x - session.lastX;
             double dz = z - session.lastZ;
-            session.lastDeltaX = dx;
-            session.lastDeltaZ = dz;
-            session.lastVelocityX = dx / velocityTicks;
-            session.lastVelocityZ = dz / velocityTicks;
+            if (useSmoothedVelocity) {
+                session.lastVelocityX = smoothedVelX;
+                session.lastVelocityZ = smoothedVelZ;
+            } else {
+                session.lastVelocityX = dx / velocityTicks;
+                session.lastVelocityZ = dz / velocityTicks;
+            }
             session.lastHorizontalSpeed = Math.hypot(session.lastVelocityX, session.lastVelocityZ);
         }
         session.lastX = x;
         session.lastY = y;
         session.lastZ = z;
-        session.lastElapsedNanos = elapsedNanos;
         session.lastPacketAtNanos = now;
         boolean effectiveGrounded = snapshot.onGround() || (packetOnGround && session.packetGroundTransitions <= 3);
         session.lastGrounded = effectiveGrounded;
@@ -1154,9 +1300,6 @@ public final class SpeedCheck implements Listener {
 
     private void resetPacketBaseline(Session session) {
         session.lastPacketAtNanos = Long.MIN_VALUE;
-        session.lastElapsedNanos = 0L;
-        session.lastDeltaX = 0.0D;
-        session.lastDeltaZ = 0.0D;
         session.lastVelocityX = 0.0D;
         session.lastVelocityZ = 0.0D;
         session.lastHorizontalSpeed = 0.0D;
@@ -1166,6 +1309,8 @@ public final class SpeedCheck implements Listener {
         session.airTicks = 0.0D;
         session.packetGroundTransitions = 0;
         session.violationPoints = 0.0D;
+        session.windowHead = 0;
+        session.windowCount = 0;
     }
 
     private Component color(String message) {
@@ -1183,10 +1328,6 @@ public final class SpeedCheck implements Listener {
             }
         }
         return false;
-    }
-
-    private static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
-        return NlacUtils.unreflectMethod(method);
     }
 
     private static Method findCoordinateMethod(Class<?> type, String... names) {
@@ -1219,17 +1360,17 @@ public final class SpeedCheck implements Listener {
     private static MethodHandle resolveOnGroundHandle(Class<?> type) throws IllegalAccessException {
         Method method = findNamedMethodWithReturnType(type, boolean.class, "isOnGround", "onGround");
         if (method != null) {
-            return unreflectMethod(method).asType(POSITION_FLAG_TYPE);
+            return NlacUtils.unreflectMethod(method).asType(POSITION_FLAG_TYPE);
         }
-        java.lang.reflect.Field field = findBooleanField(type, "onGround");
+        Field field = findBooleanField(type, "onGround");
         return field == null ? null : MethodHandles.lookup().unreflectGetter(field).asType(POSITION_FLAG_TYPE);
     }
 
-    private static java.lang.reflect.Field findBooleanField(Class<?> type, String... names) {
+    private static Field findBooleanField(Class<?> type, String... names) {
         for (String name : names) {
             for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
                 try {
-                    java.lang.reflect.Field field = current.getDeclaredField(name);
+                    Field field = current.getDeclaredField(name);
                     if (field.getType() == boolean.class
                             && !java.lang.reflect.Modifier.isStatic(field.getModifiers())
                             && field.trySetAccessible()) {
@@ -1259,7 +1400,7 @@ public final class SpeedCheck implements Listener {
     }
 
     private void markPistonGrace(Block pistonBlock) {
-        if (!isEnabled() || pistonBlock == null || sessions.isEmpty()) return;
+        if (!isEnabled() || sessions.isEmpty()) return;
         UUID worldId = pistonBlock.getWorld().getUID();
         double px = pistonBlock.getX() + 0.5D;
         double py = pistonBlock.getY() + 0.5D;
@@ -1288,9 +1429,7 @@ public final class SpeedCheck implements Listener {
     }
 
     private static int getBootEnchantmentLevel(Player player, Enchantment enchantment) {
-        if (enchantment == null) return 0;
         EntityEquipment equipment = player.getEquipment();
-        if (equipment == null) return 0;
         ItemStack boots = equipment.getBoots();
         return boots == null || boots.getType().isAir() ? 0 : boots.getEnchantmentLevel(enchantment);
     }
@@ -1315,27 +1454,21 @@ public final class SpeedCheck implements Listener {
     }
 
     private static boolean isSpecialGeometry(Material material, BlockData data) {
-        if (data instanceof org.bukkit.block.data.type.Slab
-                || data instanceof org.bukkit.block.data.type.Stairs
-                || data instanceof org.bukkit.block.data.type.Snow
-                || data instanceof org.bukkit.block.data.type.TrapDoor) {
+        if (SPECIAL_GEOMETRY_MATERIALS.contains(material)) {
             return true;
         }
-        return (org.bukkit.Tag.CARPETS != null && org.bukkit.Tag.CARPETS.isTagged(material))
-                || (org.bukkit.Tag.SLABS != null && org.bukkit.Tag.SLABS.isTagged(material))
-                || (org.bukkit.Tag.STAIRS != null && org.bukkit.Tag.STAIRS.isTagged(material))
-                || (org.bukkit.Tag.TRAPDOORS != null && org.bukkit.Tag.TRAPDOORS.isTagged(material));
+        return data instanceof Slab
+                || data instanceof Stairs
+                || data instanceof Snow
+                || data instanceof TrapDoor;
     }
 
     private static boolean isClimbingMaterial(Material mat) {
-        return (org.bukkit.Tag.CLIMBABLE != null && org.bukkit.Tag.CLIMBABLE.isTagged(mat))
-                || mat == Material.SCAFFOLDING;
+        return CLIMBABLE_MATERIALS.contains(mat);
     }
 
     private static boolean isSpecialMovementBlock(Material mat) {
-        return mat == Material.COBWEB || mat == Material.POWDER_SNOW
-                || mat == Material.BUBBLE_COLUMN || mat == Material.WATER
-                || mat == Material.LAVA;
+        return SPECIAL_MOVEMENT_MATERIALS.contains(mat);
     }
 
     private static int getAmplifier(Player player, PotionEffectType type) {
@@ -1343,61 +1476,70 @@ public final class SpeedCheck implements Listener {
         return effect == null ? -1 : effect.getAmplifier();
     }
 
-    private static int floor(double value) {
-        return NlacUtils.floor(value);
-    }
-
-    private static double clamp(double value, double minimum, double maximum) {
-        return NlacUtils.clamp(value, minimum, maximum);
-    }
-
-    private static int clampInt(int value, int minimum, int maximum) {
-        return NlacUtils.clampInt(value, minimum, maximum);
-    }
-
     static final class Session {
         private final UUID id;
         private final Player player;
         private final String name;
+        private final Object moveLock = new Object();
+        private final Object violationLock = new Object();
         private final AtomicBoolean kickScheduled = new AtomicBoolean();
         private final AtomicLong resetGeneration = new AtomicLong();
         private final AtomicInteger violationLevel = new AtomicInteger();
         private volatile boolean active = true;
+        private volatile boolean bypass;
+        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
         private volatile Snapshot snapshot;
         private final AtomicReference<NlacUtils.GraceState> graceState = new AtomicReference<>(NlacUtils.GraceState.NONE);
         private final AtomicLong lastSnapshotRefreshRequestNanos = new AtomicLong(Long.MIN_VALUE);
-        private volatile long appliedResetGeneration;
-        private volatile int lastInspectionMode;
-        private volatile long lastPacketAtNanos = Long.MIN_VALUE;
-        private volatile long lastElapsedNanos;
-        private volatile long lastCleanDecayNanos = Long.MIN_VALUE;
-        private volatile long lastViolationNanos = Long.MIN_VALUE;
-        private volatile long lastPacketRateUpdateNanos = Long.MIN_VALUE;
-        private volatile double packetTokens = PACKET_RATE_BASE_BURST;
+        private long appliedResetGeneration;
+        private int lastInspectionMode;
+        private long lastPacketAtNanos = Long.MIN_VALUE;
+        private long lastCleanDecayNanos = Long.MIN_VALUE;
+        private long lastViolationNanos = Long.MIN_VALUE;
+        private long lastPacketRateUpdateNanos = Long.MIN_VALUE;
+        private double packetTokens = PACKET_RATE_BASE_BURST;
         private volatile SnapshotPosition lastSnapshotPosition;
-        private volatile double lastX;
-        private volatile double lastY;
-        private volatile double lastZ;
-        private volatile double lastDeltaX;
-        private volatile double lastDeltaZ;
-        private volatile double lastVelocityX;
-        private volatile double lastVelocityZ;
-        private volatile double lastHorizontalSpeed;
-        private volatile double lastFriction = 0.6D;
-        private volatile double airTicks;
-        private volatile int packetGroundTransitions;
-        private volatile double violationPoints;
-        private volatile int lastAlertedViolationLevel;
-        private volatile boolean lastGrounded;
-        private volatile boolean lastSpecialGeometry;
+        private double lastX;
+        private double lastY;
+        private double lastZ;
+        private double lastVelocityX;
+        private double lastVelocityZ;
+        private double lastHorizontalSpeed;
+        private double lastFriction = 0.6D;
+        private double airTicks;
+        private int packetGroundTransitions;
+        private double violationPoints;
+        private int lastAlertedViolationLevel;
+        private boolean lastGrounded;
+        private boolean lastSpecialGeometry;
         private volatile long lastMoveEventNanos = Long.MIN_VALUE;
         private final Object graceBudgetLock = new Object();
         private long graceBudgetWindowStartNanos = Long.MIN_VALUE;
         private long graceBudgetUsedNanos;
-        private volatile UUID lastBlockWorld;
-        private volatile int lastBlockX;
-        private volatile int lastBlockY;
-        private volatile int lastBlockZ;
+        private final long[] windowElapsedNanos = new long[SLIDING_WINDOW_CAPACITY];
+        private final double[] windowDeltaX = new double[SLIDING_WINDOW_CAPACITY];
+        private final double[] windowDeltaY = new double[SLIDING_WINDOW_CAPACITY];
+        private final double[] windowDeltaZ = new double[SLIDING_WINDOW_CAPACITY];
+        private int windowHead;
+        private int windowCount;
+        private UUID lastBlockWorld;
+        private int lastBlockX;
+        private int lastBlockY;
+        private int lastBlockZ;
+        private int lastBlockSurfaceY;
+        private int lastBlockSoulSpeedLevel;
+        private boolean lastBlockSoulSpeedModifier;
+        private long lastBlockScanNanos = Long.MIN_VALUE;
+        private boolean lastBlockScanValid;
+        private boolean cachedSolidSupport;
+        private boolean cachedSpecialGeometry;
+        private boolean cachedBlockClimbing;
+        private boolean cachedInSpecialBlock;
+        private boolean cachedBlockInWater;
+        private boolean cachedBlockInLava;
+        private double cachedFriction = 0.6D;
+        private double cachedSurfaceSpeedMultiplier = 1.0D;
+        private boolean cachedLowCeiling;
 
         private Session(Player player) {
             this.id = player.getUniqueId();
@@ -1410,10 +1552,10 @@ public final class SpeedCheck implements Listener {
                             boolean exempt, boolean riptiding, boolean specialGeometry, boolean lowCeiling,
                             double friction, double surfaceSpeedMultiplier, double movementSpeed,
                             boolean sprinting, double walkSpeedScale, int jumpBoostAmplifier,
-                            long capturedAtNanos, long graceUntilNanos, boolean hasGrace) {
-        private static Snapshot inactive(long now, long graceUntil, boolean hasGrace) {
+                            long capturedAtNanos, long graceUntilNanos) {
+        private static Snapshot inactive(long now, long graceUntil) {
             return new Snapshot(false, null, 0, false, true, false, false, false,
-                    0.6D, 1.0D, 0.1D, false, 1.0D, -1, now, graceUntil, hasGrace);
+                    0.6D, 1.0D, 0.1D, false, 1.0D, -1, now, graceUntil);
         }
     }
 
@@ -1438,8 +1580,8 @@ public final class SpeedCheck implements Listener {
             String root = "anticheat.speed.";
             boolean checkEnabled = pluginEnabled && config.getBoolean(root + "enabled", true);
             boolean kickEnabled = config.getBoolean(root + "kick.enabled", false);
-            int alertViolationLevel = clampInt(config.getInt(root + "alert-vl", 5), 1, 100);
-            int kickViolationLevel = clampInt(config.getInt(root + "kick.vl", 12),
+            int alertViolationLevel = NlacUtils.clampInt(config.getInt(root + "alert-vl", 5), 1, 100);
+            int kickViolationLevel = NlacUtils.clampInt(config.getInt(root + "kick.vl", 12),
                     Math.min(100, alertViolationLevel + 1), 100);
             String alertMessage = text(config.getString(root + "messages.alert"),
                     "&8[&cNLAC&8] &e{player} &7failed Speed check &8(&c{type}&8) &7| &eVL: {vl}");

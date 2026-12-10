@@ -1,11 +1,5 @@
 package me.nolag.status;
 
-/**
- * Resolved state of one module, plus the presentation data every consumer needs.
- *
- * <p>Consumers must not write their own switch over the constants: use {@link #label()} and
- * {@link #legacyColor()}. A new constant then never breaks an existing caller.</p>
- */
 public enum ModuleStatusState {
     ACTIVE("Active", "&a"),
     DISABLED_BY_CONFIGURATION("Disabled by configuration", "&7"),
@@ -29,10 +23,6 @@ public enum ModuleStatusState {
         return legacyColor;
     }
 
-    /**
-     * Input for {@link #resolve(StatusInput)}. A record keeps the four side-by-side booleans
-     * from being swapped silently by a caller.
-     */
     public record StatusInput(boolean configured, boolean unsupportedOnFolia, boolean available,
                               boolean missingDependency, boolean folia) {
     }

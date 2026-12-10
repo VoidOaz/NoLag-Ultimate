@@ -2,18 +2,6 @@ package me.nolag.modules.flood;
 
 import java.util.Arrays;
 
-/**
- * Chunk-keyed expiry set with bounded probing.
- *
- * <p>Every insert and lookup examines at most {@link #MAX_PROBE} slots, so the cost stays O(1)
- * no matter how full the table gets. There is no tombstone bookkeeping: an expired entry is
- * simply reused, and when the probe window holds no free or expired slot the entry with the
- * nearest expiry is replaced. Losing an early entry is acceptable because the set is a
- * best-effort correlation cache, not a persistent record.</p>
- *
- * <p>A chunk never stays protected longer than {@code maxLifetimeNanos} after its window is
- * refreshed again.</p>
- */
 final class ChunkExpirySet {
 
     private static final int MIN_CAPACITY = 32;

@@ -196,7 +196,6 @@ public final class ItemStackerModule implements Listener {
         }
         var monitor = plugin.getTPSMonitor();
         if (monitor == null) {
-            // The module can be loaded before the monitor exists; merging must not fail then.
             return false;
         }
         double tps = monitor.getTPS();
@@ -206,11 +205,11 @@ public final class ItemStackerModule implements Listener {
     }
 
     private boolean isUsableItem(Item item) {
-        if (item == null || !item.isValid() || item.isDead()) {
+        if (!item.isValid() || item.isDead()) {
             return false;
         }
         ItemStack stack = item.getItemStack();
-        return stack != null && !stack.getType().isAir() && stack.getMaxStackSize() > 1
+        return !stack.getType().isAir() && stack.getMaxStackSize() > 1
                 && stack.getAmount() > 0;
     }
 
@@ -298,24 +297,6 @@ public final class ItemStackerModule implements Listener {
             return;
         }
         int capacity = targetStack.getMaxStackSize() - targetStack.getAmount();
-        if (Math.min(capacity, sourceStack.getAmount()) <= 0) {
-            return;
-        }
-
-        if (!enabled || !isUsableItem(source)
-                || !canReceive(target) || !sameOwnership(source, target)
-                || source == target || source.getWorld() != target.getWorld()
-                || source.getLocation().distanceSquared(target.getLocation()) > MERGE_RADIUS_SQ) {
-            return;
-        }
-
-        sourceStack = source.getItemStack();
-        targetStack = target.getItemStack();
-        if (!sourceStack.isSimilar(targetStack)) {
-            return;
-        }
-
-        capacity = targetStack.getMaxStackSize() - targetStack.getAmount();
         int moved = Math.min(capacity, sourceStack.getAmount());
         if (moved <= 0) {
             return;

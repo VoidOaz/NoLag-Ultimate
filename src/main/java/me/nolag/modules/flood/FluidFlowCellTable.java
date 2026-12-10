@@ -2,13 +2,6 @@ package me.nolag.modules.flood;
 
 import java.util.Arrays;
 
-/**
- * Open-addressing table of per-chunk flow cells.
- *
- * <p>The table keeps its load factor at or below 50% so a probe stays short even when the
- * configured entry limit is used fully. Eviction samples a few slots instead of scanning the
- * whole table, which keeps inserts O(1) while the table is full.</p>
- */
 final class FluidFlowCellTable {
 
     private static final int MIN_CAPACITY = 64;
@@ -43,7 +36,7 @@ final class FluidFlowCellTable {
         if (used[slot]) {
             return values[slot];
         }
-        int limit = Math.max(1, Math.min(Math.max(1, maxEntries), maxLoad));
+        int limit = Math.max(1, Math.min(maxEntries, maxLoad));
         if (size >= limit) {
             evictOne();
             slot = findSlot(key);
@@ -60,7 +53,7 @@ final class FluidFlowCellTable {
     }
 
     void trimTo(int maxEntries) {
-        int limit = Math.max(1, Math.min(Math.max(1, maxEntries), maxLoad));
+        int limit = Math.max(1, Math.min(maxEntries, maxLoad));
         int budget = 64;
         while (size > limit && budget-- > 0) {
             evictOne();
@@ -96,7 +89,7 @@ final class FluidFlowCellTable {
                 continue;
             }
             FlowCell cell = values[i];
-            if (cell == null || cell.lastEventNanos == Long.MIN_VALUE || now - cell.lastEventNanos > ttlNanos) {
+            if (cell.lastEventNanos == Long.MIN_VALUE || now - cell.lastEventNanos > ttlNanos) {
                 removeAt(i);
                 if (!used[i]) {
                     i++;
@@ -118,14 +111,12 @@ final class FluidFlowCellTable {
         if (size <= 0) {
             return;
         }
-        // The cursor moves on every call: seeding from size kept the sample window frozen at
-        // steady state, so only the same few slots were ever evicted.
         int start = mix64ToInt(evictionCursor++ * 0x9E3779B97F4A7C15L) & mask;
         int oldestIndex = -1;
         long oldest = Long.MAX_VALUE;
         for (int i = 0; i < SAMPLE_SIZE; i++) {
             int slot = (start + i * SAMPLE_STEP) & mask;
-            if (!used[slot] || values[slot] == null) {
+            if (!used[slot]) {
                 continue;
             }
             long lastEvent = values[slot].lastEventNanos;

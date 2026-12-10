@@ -1,7 +1,6 @@
 package me.nolag.commands;
 
 import me.nolag.NoLag;
-import net.kyori.adventure.text.Component;
 
 public final class ReloadCommand implements SubCommand {
 
@@ -24,20 +23,19 @@ public final class ReloadCommand implements SubCommand {
     @Override
     public void execute(CommandContext ctx, String[] args) {
         ctx.prefixed("&eReloading configuration...");
-        String successText = readMessage("messages.reload-success",
-                "&aConfiguration successfully reloaded!");
-        Component success = ctx.prefixedMessage(successText);
-        Component failure = ctx.prefixedMessage(
-                "&cConfiguration reload failed or is already in progress. Check server logs.");
         plugin.reloadPluginConfigAsync(reloaded -> {
             if (!plugin.isEnabled()) {
                 return;
             }
-            ctx.sender().sendMessage(reloaded ? success : failure);
+            String prefix = readConfig("messages.prefix", Chat.DEFAULT_PREFIX);
+            String body = reloaded
+                    ? readConfig("messages.reload-success", "&aConfiguration successfully reloaded!")
+                    : "&cConfiguration reload failed or is already in progress. Check server logs.";
+            ctx.sender().sendMessage(Chat.prefixed(prefix, body));
         });
     }
 
-    private String readMessage(String key, String fallback) {
+    private String readConfig(String key, String fallback) {
         try {
             String value = plugin.getConfig().getString(key, fallback);
             return value == null || value.isEmpty() ? fallback : value;
