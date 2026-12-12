@@ -78,6 +78,9 @@ final class NlacUtils {
     }
 
     static int floor(double value) {
+        if (Double.isNaN(value)) return 0;
+        if (value <= Integer.MIN_VALUE) return Integer.MIN_VALUE;
+        if (value >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
         int integer = (int) value;
         return value < integer ? integer - 1 : integer;
     }

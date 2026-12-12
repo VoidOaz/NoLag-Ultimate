@@ -1,8 +1,7 @@
 package me.nolag.modules.armorstand;
 
-import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent;
-import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
 import me.nolag.NoLag;
+import me.nolag.config.FeatureFlags;
 import me.nolag.platform.PlatformDetector;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
@@ -22,12 +21,13 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.block.BlockDispenseEvent;
+import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityPlaceEvent;
 import org.bukkit.event.entity.EntitySpawnEvent;
 import org.bukkit.event.entity.EntityTeleportEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.world.ChunkLoadEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
-import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
 
 import java.util.ArrayDeque;
@@ -35,130 +35,257 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
 
 public final class ArmorStandModule implements Listener {
 
-    private static final long BYPASS_TTL_NANOS = TimeUnit.SECONDS.toNanos(10L);
+    private static final long BYPASS_TTL_NANOS = TimeUnit.SECONDS.toNanos(3L);
     private static final int BYPASS_CAPACITY = 2_048;
+    private static final long MESSAGE_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(3L);
+    private static final int MESSAGE_COOLDOWN_CAPACITY = 2_048;
     private static final int MAX_TRACKED_CHUNKS = 20_000;
-    private static final int RESYNC_BUDGET = 8;
-    private static final long MAINTENANCE_PERIOD_TICKS = 200L;
+    private static final int MAX_DIRTY_RESYNC = 1_024;
+    private static final int BOOTSTRAP_CHUNK_BUDGET = 16;
+    private static final int BOOTSTRAP_ENTITY_BUDGET = 512;
+    private static final long BOOTSTRAP_BUDGET_NANOS = 300_000L;
+    private static final long RESYNC_BUDGET_NANOS = 1_000_000L;
+    private static final int RESYNC_MAX_CHUNKS_PER_SLICE = 256;
+    private static final int FOLIA_RESYNC_CHUNKS_PER_SLICE = 64;
+    private static final long MAINTENANCE_PERIOD_TICKS = 20L;
 
     private final NoLag plugin;
     private final ArmorStandChunkIndex index = new ArmorStandChunkIndex();
-    private final Map<UUID, Long> bypassedSpawns = new ConcurrentHashMap<>();
+    private final Object bypassLock = new Object();
+    private final Map<UUID, Long> bypassedSpawns = new LinkedHashMap<>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, Long> eldest) {
+            return size() > BYPASS_CAPACITY;
+        }
+    };
+    private final Object messageCooldownLock = new Object();
+    private final Map<UUID, Long> lastMessageNanos = new LinkedHashMap<>(64, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<UUID, Long> eldest) {
+            return size() > MESSAGE_COOLDOWN_CAPACITY;
+        }
+    };
+
     private final LongAdder blockedPlacements = new LongAdder();
+    private final LongAdder blockedSpawns = new LongAdder();
     private final LongAdder blockedDispenserPlacements = new LongAdder();
     private final LongAdder bypassedPlacements = new LongAdder();
     private final LongAdder resyncedChunks = new LongAdder();
 
-    private volatile boolean enabled = true;
-    private volatile boolean folia;
-    private volatile int limitPerChunk = 15;
-    private volatile Component formattedLimitMessage = Component.empty();
-
-    private TaskHandle bootstrapTask;
-    private TaskHandle maintenanceTask;
+    private final Object taskLock = new Object();
+    private final Object queueLock = new Object();
     private final Deque<ArmorStandChunkIndex.ChunkKey> bootstrapCoords = new ArrayDeque<>();
     private final Deque<ArmorStandChunkIndex.ChunkKey> resyncQueue = new ArrayDeque<>();
+    private final Deque<ArmorStandChunkIndex.ChunkKey> dirtyResyncQueue = new ArrayDeque<>();
+    private final Set<ArmorStandChunkIndex.ChunkKey> dirtyResyncSet = new HashSet<>();
     private final AtomicBoolean fallbackWarned = new AtomicBoolean();
+    private final AtomicBoolean resyncRunning = new AtomicBoolean();
+
+    private volatile Settings settings;
+    private volatile boolean folia;
+    private volatile boolean stopped = true;
+    private TaskHandle bootstrapTask;
+    private TaskHandle maintenanceTask;
 
     public ArmorStandModule(NoLag plugin) {
         this.plugin = plugin;
         reload();
     }
 
-    public synchronized void reload() {
-        enabled = me.nolag.config.FeatureFlags.flagEnabled(plugin.getConfig(),
-                me.nolag.config.FeatureFlags.ARMOR_STAND_LIMITER);
-        folia = PlatformDetector.isFolia(plugin.getSchedulerAdapter());
-        limitPerChunk = Math.max(1, Math.min(5_000,
-                plugin.getConfig().getInt("settings.armor-stand-limit-per-chunk", 15)));
-        String message = plugin.getConfig().getString(
-                "messages.armor-limit-reached",
-                "&cThis chunk has reached the Armor Stand limit (%limit%)!");
-        if (message == null || message.isBlank()) {
-            message = "&cThis chunk has reached the Armor Stand limit (%limit%)!";
+    public Listener createPaperListenerIfSupported() {
+        if (isClassPresent("com.destroystokyo.paper.event.entity.EntityAddToWorldEvent")
+                && isClassPresent("com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent")
+                && isClassPresent("org.bukkit.event.world.EntitiesLoadEvent")) {
+            return new PaperArmorStandListener(this);
         }
-        formattedLimitMessage = AdventureText.deserialize(
-                message.replace("%limit%", String.valueOf(limitPerChunk)));
-        if (!enabled) {
+        return null;
+    }
+
+    private boolean isClassPresent(String className) {
+        try {
+            Class.forName(className, false, plugin.getClass().getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    public void reload() {
+        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+        if (Bukkit.getServer() != null && !Bukkit.isPrimaryThread()
+                && scheduler != null && !scheduler.isFolia()) {
+            scheduler.runGlobal(this::applyReloadedSettings);
+            return;
+        }
+        applyReloadedSettings();
+    }
+
+    private synchronized void applyReloadedSettings() {
+        Settings next = Settings.load(plugin.getConfig());
+        this.settings = next;
+        this.folia = PlatformDetector.isFolia(plugin.getSchedulerAdapter());
+
+        if (!next.effectiveEnabled()) {
+            this.stopped = true;
             cancelTasks();
-            bypassedSpawns.clear();
-            index.clear();
-        } else {
-            startTasks();
+            clearState();
+            return;
         }
+
+        this.stopped = false;
+        startTasks();
     }
 
     public synchronized void stop() {
+        this.stopped = true;
         cancelTasks();
-        bypassedSpawns.clear();
+        clearState();
+    }
+
+    private void clearState() {
+        synchronized (bypassLock) {
+            bypassedSpawns.clear();
+        }
+        synchronized (messageCooldownLock) {
+            lastMessageNanos.clear();
+        }
+        synchronized (queueLock) {
+            bootstrapCoords.clear();
+            resyncQueue.clear();
+            dirtyResyncQueue.clear();
+            dirtyResyncSet.clear();
+        }
         index.clear();
     }
 
-    private synchronized void startTasks() {
+    private void startTasks() {
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (!enabled || scheduler == null || scheduler.isFolia()) {
+        if (stopped || !isEnabled() || scheduler == null) {
             return;
         }
         startBootstrap(scheduler);
-        if (maintenanceTask == null || maintenanceTask.isCancelled()) {
-            maintenanceTask = scheduler.runGlobalTimer(this::maintenanceTick,
-                    MAINTENANCE_PERIOD_TICKS, MAINTENANCE_PERIOD_TICKS);
+        synchronized (taskLock) {
+            if (maintenanceTask == null || maintenanceTask.isCancelled()) {
+                maintenanceTask = scheduler.runGlobalTimer(this::maintenanceTick,
+                        MAINTENANCE_PERIOD_TICKS, MAINTENANCE_PERIOD_TICKS);
+            }
         }
     }
 
     private void startBootstrap(SchedulerAdapter scheduler) {
-        if (bootstrapTask != null && !bootstrapTask.isCancelled()) {
+        synchronized (taskLock) {
+            if (bootstrapTask != null && !bootstrapTask.isCancelled()) {
+                return;
+            }
+        }
+        if (folia) {
+            synchronized (queueLock) {
+                bootstrapCoords.clear();
+                resyncQueue.clear();
+                dirtyResyncQueue.clear();
+                dirtyResyncSet.clear();
+            }
             return;
         }
-        bootstrapCoords.clear();
-        Set<ArmorStandChunkIndex.ChunkKey> seen = new HashSet<>();
+        List<ArmorStandChunkIndex.ChunkKey> discovered = new ArrayList<>();
+        int maxSeed = MAX_TRACKED_CHUNKS / 2;
+        outer:
         for (World world : Bukkit.getWorlds()) {
             UUID worldId = world.getUID();
-            Location spawn = world.getSpawnLocation();
-            int scx = spawn.getBlockX() >> 4;
-            int scz = spawn.getBlockZ() >> 4;
-            int spawnRadius = Math.max(4, Math.min(12, world.getViewDistance()));
-            for (int dx = -spawnRadius; dx <= spawnRadius; dx++) {
-                for (int dz = -spawnRadius; dz <= spawnRadius; dz++) {
-                    ArmorStandChunkIndex.ChunkKey key =
-                            new ArmorStandChunkIndex.ChunkKey(worldId, scx + dx, scz + dz);
-                    if (seen.add(key)) {
-                        bootstrapCoords.addLast(key);
+            for (Chunk chunk : world.getLoadedChunks()) {
+                ArmorStandChunkIndex.ChunkKey key =
+                        new ArmorStandChunkIndex.ChunkKey(worldId, chunk.getX(), chunk.getZ());
+                if (!index.isInitialized(key)) {
+                    discovered.add(key);
+                    if (discovered.size() >= maxSeed) {
+                        break outer;
                     }
                 }
             }
         }
-        if (bootstrapCoords.isEmpty()) {
+        synchronized (queueLock) {
+            bootstrapCoords.clear();
+            resyncQueue.clear();
+            dirtyResyncQueue.clear();
+            dirtyResyncSet.clear();
+            bootstrapCoords.addAll(discovered);
+        }
+        if (discovered.isEmpty()) {
             return;
         }
-        bootstrapTask = scheduler.runGlobalTimer(this::bootstrapLoadedChunks, 1L, 1L);
+        synchronized (taskLock) {
+            if (!stopped && isEnabled() && (bootstrapTask == null || bootstrapTask.isCancelled())) {
+                bootstrapTask = scheduler.runGlobalTimer(this::bootstrapLoadedChunks, 1L, 1L);
+            }
+        }
     }
 
-    private synchronized void bootstrapLoadedChunks() {
+    private void bootstrapLoadedChunks() {
+        if (stopped || !isEnabled()) {
+            cancelBootstrap();
+            return;
+        }
         try {
-            int budget = 16;
-            while (budget-- > 0 && enabled && !bootstrapCoords.isEmpty()) {
-                ArmorStandChunkIndex.ChunkKey key = bootstrapCoords.pollFirst();
-                if (index.isInitialized(key)) {
-                    continue;
+            SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+            if (folia && scheduler != null) {
+                int budget = BOOTSTRAP_CHUNK_BUDGET;
+                while (budget-- > 0 && !stopped && isEnabled()) {
+                    ArmorStandChunkIndex.ChunkKey key = pollBootstrapKey();
+                    if (key == null) {
+                        break;
+                    }
+                    if (index.isInitialized(key)) {
+                        continue;
+                    }
+                    World world = Bukkit.getWorld(key.worldId());
+                    if (world == null) {
+                        continue;
+                    }
+                    Location chunkCenter = chunkCenterLocation(world, key);
+                    scheduler.runRegion(chunkCenter, () -> {
+                        if (!stopped && isEnabled() && world.isChunkLoaded(key.x(), key.z())) {
+                            seedChunk(world.getChunkAt(key.x(), key.z()));
+                        }
+                    });
                 }
-                World world = Bukkit.getWorld(key.worldId());
-                if (world != null && world.isChunkLoaded(key.x(), key.z())) {
-                    seedChunk(world.getChunkAt(key.x(), key.z()));
+            } else {
+                long deadline = System.nanoTime() + BOOTSTRAP_BUDGET_NANOS;
+                int chunkBudget = BOOTSTRAP_CHUNK_BUDGET;
+                int entityBudget = BOOTSTRAP_ENTITY_BUDGET;
+                while (chunkBudget-- > 0 && entityBudget > 0 && System.nanoTime() < deadline
+                        && !stopped && isEnabled()) {
+                    ArmorStandChunkIndex.ChunkKey key = pollBootstrapKey();
+                    if (key == null) {
+                        break;
+                    }
+                    if (index.isInitialized(key)) {
+                        continue;
+                    }
+                    World world = Bukkit.getWorld(key.worldId());
+                    if (world == null || !world.isChunkLoaded(key.x(), key.z())) {
+                        continue;
+                    }
+                    Chunk chunk = world.getChunkAt(key.x(), key.z());
+                    if (!chunk.isEntitiesLoaded()) {
+                        continue;
+                    }
+                    Entity[] entities = chunk.getEntities();
+                    entityBudget -= entities.length;
+                    index.initialize(key, () -> collectArmorStandIds(entities));
                 }
             }
-            if (!enabled || bootstrapCoords.isEmpty()) {
+            if (stopped || !isEnabled() || isBootstrapEmpty()) {
                 cancelBootstrap();
             }
         } catch (RuntimeException failure) {
@@ -166,60 +293,152 @@ public final class ArmorStandModule implements Listener {
         }
     }
 
-    private synchronized void maintenanceTick() {
+    private ArmorStandChunkIndex.ChunkKey pollBootstrapKey() {
+        synchronized (queueLock) {
+            return bootstrapCoords.pollFirst();
+        }
+    }
+
+    private boolean isBootstrapEmpty() {
+        synchronized (queueLock) {
+            return bootstrapCoords.isEmpty();
+        }
+    }
+
+    private void maintenanceTick() {
+        if (stopped) {
+            return;
+        }
         try {
-            pruneBypass(System.nanoTime());
-            if (!enabled) {
+            long now = System.nanoTime();
+            pruneBypass(now);
+            pruneMessageCooldowns(now);
+            if (!isEnabled()) {
                 return;
             }
-            resyncTrackedChunks(RESYNC_BUDGET);
-            index.trimToSize(MAX_TRACKED_CHUNKS);
+            resyncTrackedChunks(RESYNC_BUDGET_NANOS);
+            index.trimToSize(MAX_TRACKED_CHUNKS, this::isChunkLoadedSafe);
         } catch (RuntimeException failure) {
             plugin.getLogger().warning("Armor Stand maintenance slice failed: " + failure.getMessage());
         }
     }
 
-    private void resyncTrackedChunks(int budget) {
-        if (resyncQueue.isEmpty()) {
-            resyncQueue.addAll(index.chunkKeys());
+    private void resyncTrackedChunks(long budgetNanos) {
+        if (stopped || !isEnabled() || !resyncRunning.compareAndSet(false, true)) {
+            return;
         }
-        int remaining = Math.max(1, budget);
-        while (remaining-- > 0 && !resyncQueue.isEmpty()) {
-            ArmorStandChunkIndex.ChunkKey key = resyncQueue.pollFirst();
-            World world = Bukkit.getWorld(key.worldId());
-            if (world == null || !world.isChunkLoaded(key.x(), key.z())) {
-                continue;
+        try {
+            synchronized (queueLock) {
+                if (dirtyResyncQueue.isEmpty() && resyncQueue.isEmpty()) {
+                    resyncQueue.addAll(index.nonEmptyChunkKeys());
+                }
             }
-            Chunk chunk = world.getChunkAt(key.x(), key.z());
-            if (!chunk.isEntitiesLoaded()) {
-                continue;
+            SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+            if (folia && scheduler != null) {
+                int remaining = FOLIA_RESYNC_CHUNKS_PER_SLICE;
+                while (remaining-- > 0 && !stopped && isEnabled()) {
+                    ArmorStandChunkIndex.ChunkKey key = pollNextResyncKey();
+                    if (key == null) {
+                        break;
+                    }
+                    World world = Bukkit.getWorld(key.worldId());
+                    if (world == null) {
+                        index.unloadChunk(key);
+                        continue;
+                    }
+                    Location center = chunkCenterLocation(world, key);
+                    scheduler.runRegion(center, () -> resyncChunkIfLoaded(key));
+                }
+                return;
             }
-            index.syncChunk(key, collectArmorStandIds(chunk));
-            resyncedChunks.increment();
+            long deadline = System.nanoTime() + Math.max(100_000L, budgetNanos);
+            int remaining = RESYNC_MAX_CHUNKS_PER_SLICE;
+            while (remaining-- > 0 && System.nanoTime() < deadline && !stopped && isEnabled()) {
+                ArmorStandChunkIndex.ChunkKey key = pollNextResyncKey();
+                if (key == null) {
+                    break;
+                }
+                resyncChunkIfLoaded(key);
+            }
+        } finally {
+            resyncRunning.set(false);
         }
     }
 
-    private synchronized void cancelBootstrap() {
-        TaskHandle task = bootstrapTask;
-        bootstrapTask = null;
+    private ArmorStandChunkIndex.ChunkKey pollNextResyncKey() {
+        synchronized (queueLock) {
+            ArmorStandChunkIndex.ChunkKey dirty = dirtyResyncQueue.pollFirst();
+            if (dirty != null) {
+                dirtyResyncSet.remove(dirty);
+                return dirty;
+            }
+            return resyncQueue.pollFirst();
+        }
+    }
+
+    private void markChunkDirty(UUID worldId, int chunkX, int chunkZ) {
+        if (worldId == null || stopped) {
+            return;
+        }
+        ArmorStandChunkIndex.ChunkKey key = new ArmorStandChunkIndex.ChunkKey(worldId, chunkX, chunkZ);
+        synchronized (queueLock) {
+            if (dirtyResyncQueue.size() >= MAX_DIRTY_RESYNC || !dirtyResyncSet.add(key)) {
+                return;
+            }
+            dirtyResyncQueue.addLast(key);
+        }
+    }
+
+    private void resyncChunkIfLoaded(ArmorStandChunkIndex.ChunkKey key) {
+        if (stopped || !isEnabled()) {
+            return;
+        }
+        World world = Bukkit.getWorld(key.worldId());
+        if (world == null || !world.isChunkLoaded(key.x(), key.z())) {
+            index.unloadChunk(key);
+            return;
+        }
+        Chunk chunk = world.getChunkAt(key.x(), key.z());
+        if (!chunk.isEntitiesLoaded()) {
+            return;
+        }
+        index.syncChunk(key, collectArmorStandIds(chunk));
+        resyncedChunks.increment();
+    }
+
+    private void cancelBootstrap() {
+        TaskHandle task;
+        synchronized (taskLock) {
+            task = bootstrapTask;
+            bootstrapTask = null;
+        }
         if (task != null && !task.isCancelled()) {
             task.cancel();
         }
-        bootstrapCoords.clear();
+        synchronized (queueLock) {
+            bootstrapCoords.clear();
+        }
     }
 
-    private synchronized void cancelTasks() {
+    private void cancelTasks() {
         cancelBootstrap();
-        TaskHandle task = maintenanceTask;
-        maintenanceTask = null;
+        TaskHandle task;
+        synchronized (taskLock) {
+            task = maintenanceTask;
+            maintenanceTask = null;
+        }
         if (task != null && !task.isCancelled()) {
             task.cancel();
         }
-        resyncQueue.clear();
+        synchronized (queueLock) {
+            resyncQueue.clear();
+            dirtyResyncQueue.clear();
+            dirtyResyncSet.clear();
+        }
     }
 
     private void seedChunk(Chunk chunk) {
-        if (!chunk.isEntitiesLoaded()) {
+        if (stopped || !isEnabled() || !chunk.isEntitiesLoaded()) {
             return;
         }
         ArmorStandChunkIndex.ChunkKey key = keyOf(chunk);
@@ -227,11 +446,13 @@ public final class ArmorStandModule implements Listener {
     }
 
     public boolean isEnabled() {
-        return enabled;
+        Settings current = settings;
+        return !stopped && current != null && current.effectiveEnabled();
     }
 
     public int getLimitPerChunk() {
-        return limitPerChunk;
+        Settings current = settings;
+        return current == null ? 0 : current.limitPerChunk();
     }
 
     public int getTrackedChunkCount() {
@@ -246,6 +467,10 @@ public final class ArmorStandModule implements Listener {
         return blockedPlacements.sum();
     }
 
+    public long getBlockedSpawnCount() {
+        return blockedSpawns.sum();
+    }
+
     public long getBlockedDispenserCount() {
         return blockedDispenserPlacements.sum();
     }
@@ -258,9 +483,17 @@ public final class ArmorStandModule implements Listener {
         return resyncedChunks.sum();
     }
 
+    public void resetStatistics() {
+        blockedPlacements.reset();
+        blockedSpawns.reset();
+        blockedDispenserPlacements.reset();
+        bypassedPlacements.reset();
+        resyncedChunks.reset();
+    }
+
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onArmorStandPlace(EntityPlaceEvent event) {
-        if (!enabled || !(event.getEntity() instanceof ArmorStand placedStand)) {
+        if (stopped || !isEnabled() || !(event.getEntity() instanceof ArmorStand placedStand)) {
             return;
         }
 
@@ -272,78 +505,144 @@ public final class ArmorStandModule implements Listener {
 
         Location location = placedStand.getLocation();
         World world = location.getWorld();
-        if (isChunkAtLimit(world, location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
+        int chunkX = location.getBlockX() >> 4;
+        int chunkZ = location.getBlockZ() >> 4;
+        if (isChunkAtLimit(world, chunkX, chunkZ)) {
             event.setCancelled(true);
             blockedPlacements.increment();
-            if (player != null) {
-                player.sendMessage(formattedLimitMessage);
+            if (world != null) {
+                markChunkDirty(world.getUID(), chunkX, chunkZ);
+            }
+            if (player != null && canNotifyPlayer(player.getUniqueId(), System.nanoTime())) {
+                Settings current = settings;
+                if (current != null) {
+                    player.sendMessage(current.formattedLimitMessage());
+                }
             }
         }
     }
 
     private void rememberBypass(UUID entityId) {
         long now = System.nanoTime();
-        if (bypassedSpawns.size() >= BYPASS_CAPACITY) {
-            UUID oldest = null;
-            long oldestStamp = Long.MAX_VALUE;
-            for (Map.Entry<UUID, Long> entry : bypassedSpawns.entrySet()) {
-                long stamp = entry.getValue();
-                if (stamp < oldestStamp) {
-                    oldestStamp = stamp;
-                    oldest = entry.getKey();
-                }
-            }
-            if (oldest != null) {
-                bypassedSpawns.remove(oldest);
-            }
+        synchronized (bypassLock) {
+            recordExpiringTimestamp(bypassedSpawns, entityId, now);
         }
-        bypassedSpawns.put(entityId, now);
         bypassedPlacements.increment();
     }
 
+    private void removeBypass(UUID entityId) {
+        if (entityId == null) {
+            return;
+        }
+        synchronized (bypassLock) {
+            bypassedSpawns.remove(entityId);
+        }
+    }
+
+    private boolean consumeBypass(UUID entityId, long nowNanos) {
+        if (entityId == null) {
+            return false;
+        }
+        Long recorded;
+        synchronized (bypassLock) {
+            recorded = bypassedSpawns.remove(entityId);
+        }
+        return recorded != null && nowNanos - recorded <= BYPASS_TTL_NANOS;
+    }
+
     private void pruneBypass(long now) {
-        bypassedSpawns.entrySet().removeIf(entry -> now - entry.getValue() > BYPASS_TTL_NANOS);
+        synchronized (bypassLock) {
+            pruneExpiredEntries(bypassedSpawns, now, BYPASS_TTL_NANOS);
+        }
+    }
+
+    private boolean canNotifyPlayer(UUID playerId, long nowNanos) {
+        if (playerId == null) {
+            return false;
+        }
+        synchronized (messageCooldownLock) {
+            Long lastSent = lastMessageNanos.get(playerId);
+            if (lastSent != null && nowNanos - lastSent < MESSAGE_COOLDOWN_NANOS) {
+                return false;
+            }
+            recordExpiringTimestamp(lastMessageNanos, playerId, nowNanos);
+            return true;
+        }
+    }
+
+    private void pruneMessageCooldowns(long now) {
+        synchronized (messageCooldownLock) {
+            pruneExpiredEntries(lastMessageNanos, now, MESSAGE_COOLDOWN_NANOS);
+        }
+    }
+
+    static void recordExpiringTimestamp(Map<UUID, Long> map, UUID key, long nowNanos) {
+        if (map == null || key == null) {
+            return;
+        }
+        map.remove(key);
+        map.put(key, nowNanos);
+    }
+
+    static void pruneExpiredEntries(Map<UUID, Long> map, long nowNanos, long ttlNanos) {
+        if (map == null || map.isEmpty()) {
+            return;
+        }
+        map.entrySet().removeIf(entry -> entry.getValue() == null || nowNanos - entry.getValue() > ttlNanos);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onArmorStandPlaceFinal(EntityPlaceEvent event) {
         if (event.isCancelled() && event.getEntity() instanceof ArmorStand stand) {
-            bypassedSpawns.remove(stand.getUniqueId());
+            removeBypass(stand.getUniqueId());
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onArmorStandDispense(BlockDispenseEvent event) {
-        if (!enabled || event.getItem().getType() != Material.ARMOR_STAND) {
+        if (stopped || !isEnabled() || event.getItem().getType() != Material.ARMOR_STAND) {
             return;
         }
 
         Block sourceBlock = event.getBlock();
+        if (sourceBlock.getType() != Material.DISPENSER) {
+            return;
+        }
         Block targetBlock = sourceBlock.getBlockData() instanceof Directional directional
                 ? sourceBlock.getRelative(directional.getFacing())
                 : sourceBlock;
         World world = targetBlock.getWorld();
-        if (isChunkAtLimit(world, targetBlock.getX() >> 4, targetBlock.getZ() >> 4)) {
+        int chunkX = targetBlock.getX() >> 4;
+        int chunkZ = targetBlock.getZ() >> 4;
+        if (isChunkAtLimit(world, chunkX, chunkZ)) {
             event.setCancelled(true);
             blockedDispenserPlacements.increment();
+            if (world != null) {
+                markChunkDirty(world.getUID(), chunkX, chunkZ);
+            }
         }
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
     public void onArmorStandSpawn(EntitySpawnEvent event) {
-        if (!enabled || !(event.getEntity() instanceof ArmorStand stand)) {
+        if (stopped || !isEnabled() || !(event.getEntity() instanceof ArmorStand stand)) {
             return;
         }
-        Long bypassRecordedAt = bypassedSpawns.remove(stand.getUniqueId());
-        if (bypassRecordedAt != null && System.nanoTime() - bypassRecordedAt <= BYPASS_TTL_NANOS) {
+        long now = System.nanoTime();
+        if (consumeBypass(stand.getUniqueId(), now)) {
             return;
         }
 
         Location location = event.getLocation();
         World world = location.getWorld();
-        if (isChunkAtLimit(world, location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
+        int chunkX = location.getBlockX() >> 4;
+        int chunkZ = location.getBlockZ() >> 4;
+        if (isChunkAtLimit(world, chunkX, chunkZ)) {
             event.setCancelled(true);
-            blockedPlacements.increment();
+            blockedSpawns.increment();
+            if (world != null) {
+                markChunkDirty(world.getUID(), chunkX, chunkZ);
+            }
         }
     }
 
@@ -351,54 +650,64 @@ public final class ArmorStandModule implements Listener {
         if (world == null) {
             return false;
         }
-        ArmorStandChunkIndex.ChunkKey key = new ArmorStandChunkIndex.ChunkKey(world.getUID(), chunkX, chunkZ);
-        int count;
-        if (folia) {
-            count = index.count(key);
-        } else if (world.isChunkLoaded(chunkX, chunkZ) && !index.isInitialized(key)) {
-            Chunk chunk = world.getChunkAt(chunkX, chunkZ);
-            count = index.syncChunk(key, collectArmorStandIds(chunk));
-        } else {
-            count = index.count(key);
+        Settings current = settings;
+        int limit = current == null ? 0 : current.limitPerChunk();
+        if (limit <= 0) {
+            return false;
         }
-        return shouldCancelPlacement(count, limitPerChunk);
+        ArmorStandChunkIndex.ChunkKey key = new ArmorStandChunkIndex.ChunkKey(world.getUID(), chunkX, chunkZ);
+        if (!index.isInitialized(key) && world.isChunkLoaded(chunkX, chunkZ)) {
+            markChunkDirty(world.getUID(), chunkX, chunkZ);
+        }
+        return shouldCancelPlacement(index.count(key), limit);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkLoad(ChunkLoadEvent event) {
-        if (enabled && event.getChunk().isEntitiesLoaded()) {
+        if (!stopped && isEnabled() && event.getChunk().isEntitiesLoaded()) {
             seedChunk(event.getChunk());
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntitiesLoad(EntitiesLoadEvent event) {
-        if (enabled) {
-            seedChunk(event.getChunk());
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDeath(EntityDeathEvent event) {
+        if (stopped) {
+            return;
+        }
+        handleEntityRemoved(event.getEntity());
+    }
+
+    void handleEntitiesLoad(Chunk chunk) {
+        if (!stopped && isEnabled() && chunk != null) {
+            seedChunk(chunk);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityAdded(EntityAddToWorldEvent event) {
-        if (!enabled || !(event.getEntity() instanceof ArmorStand stand)
+    void handleEntityAdded(Entity entity, World world) {
+        if (stopped || !isEnabled() || !(entity instanceof ArmorStand stand)
                 || !stand.isValid() || stand.isDead()) {
             return;
         }
-        bypassedSpawns.remove(stand.getUniqueId());
-        registerAtLocation(stand, stand.getLocation(), event.getWorld());
+        removeBypass(stand.getUniqueId());
+        registerAtLocation(stand, stand.getLocation(), world);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
-        if (event.getEntity() instanceof ArmorStand stand) {
-            bypassedSpawns.remove(stand.getUniqueId());
-            index.unregister(stand.getUniqueId());
+    void handleEntityRemoved(Entity entity) {
+        if (entity instanceof ArmorStand stand) {
+            removeBypass(stand.getUniqueId());
+            if (!index.unregister(stand.getUniqueId()) && isEnabled()) {
+                Location loc = stand.getLocation();
+                World world = loc.getWorld();
+                if (world != null) {
+                    markChunkDirty(world.getUID(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+                }
+            }
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityTeleport(EntityTeleportEvent event) {
-        if (!enabled || !(event.getEntity() instanceof ArmorStand stand)) {
+        if (stopped || !isEnabled() || !(event.getEntity() instanceof ArmorStand stand)) {
             return;
         }
         Location to = event.getTo();
@@ -413,7 +722,11 @@ public final class ArmorStandModule implements Listener {
             return;
         }
         TaskHandle handle = scheduler.runEntity(stand,
-                () -> registerAtLocation(stand, stand.getLocation(), stand.getWorld()));
+                () -> {
+                    if (!stopped && isEnabled()) {
+                        registerAtLocation(stand, stand.getLocation(), stand.getWorld());
+                    }
+                });
         if (handle == null || handle.isCancelled()) {
             warnFallbackOnce();
             registerAtLocation(stand, to, to == null ? null : to.getWorld());
@@ -427,18 +740,40 @@ public final class ArmorStandModule implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onChunkUnload(ChunkUnloadEvent event) {
-        index.unloadChunk(keyOf(event.getChunk()));
+        ArmorStandChunkIndex.ChunkKey key = keyOf(event.getChunk());
+        index.unloadChunk(key);
+        synchronized (queueLock) {
+            if (dirtyResyncSet.remove(key)) {
+                dirtyResyncQueue.remove(key);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onWorldUnload(WorldUnloadEvent event) {
+        UUID worldId = event.getWorld().getUID();
+        index.unloadWorld(worldId);
+        synchronized (queueLock) {
+            bootstrapCoords.removeIf(key -> worldId.equals(key.worldId()));
+            resyncQueue.removeIf(key -> worldId.equals(key.worldId()));
+            if (dirtyResyncQueue.removeIf(key -> worldId.equals(key.worldId()))) {
+                dirtyResyncSet.removeIf(key -> worldId.equals(key.worldId()));
+            }
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void onWorldUnload(WorldUnloadEvent event) {
-        index.unloadWorld(event.getWorld().getUID());
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        UUID playerId = event.getPlayer().getUniqueId();
+        synchronized (messageCooldownLock) {
+            lastMessageNanos.remove(playerId);
+        }
     }
 
     private void registerAtLocation(ArmorStand stand, Location location, World world) {
-        if (!enabled || location == null || world == null
+        if (stopped || !isEnabled() || location == null || world == null
                 || !stand.isValid() || stand.isDead()) {
             return;
         }
@@ -455,8 +790,12 @@ public final class ArmorStandModule implements Listener {
         if (!chunk.isEntitiesLoaded()) {
             return List.of();
         }
+        return collectArmorStandIds(chunk.getEntities());
+    }
+
+    private Collection<UUID> collectArmorStandIds(Entity[] entities) {
         List<UUID> ids = null;
-        for (Entity entity : chunk.getEntities()) {
+        for (Entity entity : entities) {
             if (entity instanceof ArmorStand && entity.isValid() && !entity.isDead()) {
                 if (ids == null) {
                     ids = new ArrayList<>(4);
@@ -467,23 +806,70 @@ public final class ArmorStandModule implements Listener {
         return ids == null ? List.of() : ids;
     }
 
+    private static Location chunkCenterLocation(World world, ArmorStandChunkIndex.ChunkKey key) {
+        return new Location(world, (key.x() << 4) + 8.0D, world.getMinHeight(), (key.z() << 4) + 8.0D);
+    }
+
     private static ArmorStandChunkIndex.ChunkKey keyOf(Chunk chunk) {
         return new ArmorStandChunkIndex.ChunkKey(chunk.getWorld().getUID(), chunk.getX(), chunk.getZ());
     }
 
-    public int trimCaches() {
-        pruneBypass(System.nanoTime());
-        int removed = index.trimToSize(MAX_TRACKED_CHUNKS);
-        if (enabled && !Bukkit.isPrimaryThread()) {
-            return removed;
+    private boolean isChunkLoadedSafe(ArmorStandChunkIndex.ChunkKey key) {
+        if (key == null) {
+            return false;
         }
-        if (enabled && !folia) {
-            resyncTrackedChunks(RESYNC_BUDGET);
+        World world = Bukkit.getWorld(key.worldId());
+        if (world == null) {
+            return false;
+        }
+        try {
+            return world.isChunkLoaded(key.x(), key.z());
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private boolean canResyncOnCurrentThread() {
+        return folia || Bukkit.isPrimaryThread();
+    }
+
+    public int trimCaches() {
+        if (stopped) {
+            return 0;
+        }
+        long now = System.nanoTime();
+        pruneBypass(now);
+        pruneMessageCooldowns(now);
+        int removed = index.trimToSize(MAX_TRACKED_CHUNKS, this::isChunkLoadedSafe);
+        if (isEnabled() && canResyncOnCurrentThread()) {
+            resyncTrackedChunks(RESYNC_BUDGET_NANOS);
         }
         return removed;
     }
 
     static boolean shouldCancelPlacement(int existingCount, int limit) {
         return limit > 0 && existingCount >= limit;
+    }
+
+    private record Settings(boolean enabled, int limitPerChunk, Component formattedLimitMessage) {
+        boolean effectiveEnabled() {
+            return enabled && limitPerChunk > 0;
+        }
+
+        static Settings load(org.bukkit.configuration.file.FileConfiguration config) {
+            boolean enabled = FeatureFlags.flagEnabled(config,
+                    me.nolag.config.FeatureFlags.ARMOR_STAND_LIMITER);
+            int limit = Math.max(0, Math.min(5_000,
+                    config.getInt("settings.armor-stand-limit-per-chunk", 15)));
+            String message = config.getString(
+                    "messages.armor-limit-reached",
+                    "&cThis chunk has reached the Armor Stand limit (%limit%)!");
+            if (message == null || message.isBlank()) {
+                message = "&cThis chunk has reached the Armor Stand limit (%limit%)!";
+            }
+            Component formatted = AdventureText.deserialize(
+                    message.replace("%limit%", String.valueOf(limit)));
+            return new Settings(enabled, limit, formatted);
+        }
     }
 }

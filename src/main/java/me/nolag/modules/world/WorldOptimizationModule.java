@@ -9,13 +9,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 import me.nolag.NoLag;
+import me.nolag.platform.PlatformDetector;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import org.bukkit.Bukkit;
 import me.nolag.text.AdventureText;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
+import org.bukkit.block.Block;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -40,11 +43,15 @@ public final class WorldOptimizationModule implements Listener {
     private static final long PENDING_COMMAND_TIMEOUT_TICKS = 40L;
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
     private static final long DUTY_CYCLE_MIN_SAMPLES = 10L;
+    private static final long DUTY_CYCLE_SAMPLE_INTERVAL_NANOS = 10_000_000_000L;
+    private static final long GUARD_MISMATCH_WARN_INTERVAL_NANOS = 60_000_000_000L;
+    private static final long PERIODIC_SAVE_GRACE_COOLDOWN_NANOS = 15_000_000_000L;
 
     private final Map<UUID, Long> lastVoidRescueTime = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, OperationTicket> activeOperations = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, PendingConfirmation> pendingConfirmations = new ConcurrentHashMap<>();
     private final AtomicLong operationSequence = new AtomicLong();
+    private final AtomicLong lastGuardTimestampNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong worldInitEvents = new AtomicLong();
     private final AtomicLong worldLoadEvents = new AtomicLong();
     private final AtomicLong worldUnloadEvents = new AtomicLong();
@@ -53,10 +60,13 @@ public final class WorldOptimizationModule implements Listener {
     private final WorldOperationGuard operationGuard = new WorldOperationGuard();
     private final AtomicLong protectionSamples = new AtomicLong();
     private final AtomicLong protectionActiveSamples = new AtomicLong();
+    private final AtomicLong lastDutyCycleSampleNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicLong lastGuardMismatchWarnNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicLong lastPeriodicSaveGraceNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicBoolean dutyCycleWarningLogged = new AtomicBoolean();
-    private final AtomicBoolean guardMismatchWarned = new AtomicBoolean();
 
     private final NoLag plugin;
+    private volatile boolean folia;
     private volatile boolean voidTeleportEnabled;
     private volatile boolean enabled = true;
     private volatile boolean multiverseProtectionEnabled = true;
@@ -71,7 +81,7 @@ public final class WorldOptimizationModule implements Listener {
     private volatile String lastSavedWorldName = "Unknown";
     private volatile String messagePrefix = "&8[&6NoLag&8] &r";
 
-    private enum OperationType {
+    enum OperationType {
         CREATE,
         IMPORT,
         LOAD,
@@ -98,19 +108,20 @@ public final class WorldOptimizationModule implements Listener {
         private volatile TaskHandle timeoutTask;
 
         private OperationTicket(long id, OperationType type, String worldName,
-                                 String sourceKey, String source, boolean pendingCommand) {
+                                String sourceKey, String source, boolean pendingCommand,
+                                long startedAtNanos) {
             this.id = id;
             this.type = type;
             this.worldName = worldName;
             this.sourceKey = sourceKey;
             this.source = source;
-            this.startedAtNanos = System.nanoTime();
+            this.startedAtNanos = startedAtNanos;
             this.pendingCommand = new AtomicBoolean(pendingCommand);
         }
     }
 
-    private record ParsedCommand(boolean multiverseCommand, boolean confirmation,
-                                 OperationType type, String worldName) { }
+    record ParsedCommand(boolean multiverseCommand, boolean confirmation,
+                         OperationType type, String worldName) { }
 
     public WorldOptimizationModule(NoLag plugin) {
         this.plugin = plugin;
@@ -119,6 +130,7 @@ public final class WorldOptimizationModule implements Listener {
 
     public synchronized void reload() {
         var config = plugin.getConfig();
+        folia = PlatformDetector.isFolia(plugin.getSchedulerAdapter());
         enabled = config.getBoolean("features.world-optimization.enabled", true);
         multiverseProtectionEnabled = config.getBoolean(
                 "features.world-optimization.multiverse-protection.enabled", true);
@@ -163,15 +175,17 @@ public final class WorldOptimizationModule implements Listener {
         operationGuard.reset();
         protectionSamples.set(0L);
         protectionActiveSamples.set(0L);
+        lastDutyCycleSampleNanos.set(Long.MIN_VALUE);
+        lastGuardMismatchWarnNanos.set(Long.MIN_VALUE);
+        lastPeriodicSaveGraceNanos.set(Long.MIN_VALUE);
         dutyCycleWarningLogged.set(false);
-        guardMismatchWarned.set(false);
         voidTeleportEnabled = false;
     }
 
     public int trimCaches() {
         long now = System.nanoTime();
         int removed = abandonStaleOperations(now);
-        recordProtectionDutyCycle();
+        recordProtectionDutyCycle(now);
         for (var entry : lastVoidRescueTime.entrySet()) {
             if (now - entry.getValue() > RESCUE_ENTRY_TTL_NANOS
                     && lastVoidRescueTime.remove(entry.getKey(), entry.getValue())) {
@@ -187,9 +201,13 @@ public final class WorldOptimizationModule implements Listener {
         return removed;
     }
 
+    private long hardCapNanos() {
+        return Math.max(1L, operationTimeoutTicks * 2L) * 50_000_000L;
+    }
+
     private int abandonStaleOperations(long nowNanos) {
-        long hardCapNanos = Math.max(1L, operationTimeoutTicks * 2L) * 50_000_000L;
-        int abandoned = operationGuard.abandonOlderThan(nowNanos, hardCapNanos);
+        long hardCapNanos = hardCapNanos();
+        int abandoned = operationGuard.abandonOlderThan(nowNanos, hardCapNanos, recoveryGraceNanos);
         if (abandoned <= 0) {
             return 0;
         }
@@ -217,13 +235,20 @@ public final class WorldOptimizationModule implements Listener {
         if (closed > 0) {
             plugin.getLogger().warning("[WorldOptimization] Forced " + closed
                     + " stale world operation(s) to close after " + (hardCapNanos / 1_000_000_000L)
-                    + "s without a lifecycle event; recovery protection is released.");
+                    + "s without a lifecycle event; recovery protection window started.");
         }
         return closed;
     }
 
-    private void recordProtectionDutyCycle() {
+    private void recordProtectionDutyCycle(long now) {
         if (!enabled) {
+            return;
+        }
+        long previous = lastDutyCycleSampleNanos.get();
+        if (previous != Long.MIN_VALUE && now - previous < DUTY_CYCLE_SAMPLE_INTERVAL_NANOS) {
+            return;
+        }
+        if (!lastDutyCycleSampleNanos.compareAndSet(previous, now)) {
             return;
         }
         long samples = protectionSamples.incrementAndGet();
@@ -257,32 +282,36 @@ public final class WorldOptimizationModule implements Listener {
     }
 
     public boolean isWorldOperationRunning() {
-        long hardCapNanos = Math.max(1L, operationTimeoutTicks * 2L) * 50_000_000L;
-        return operationGuard.isOperationRunning(System.nanoTime(), hardCapNanos);
+        return operationGuard.isOperationRunning(System.nanoTime(), hardCapNanos());
     }
 
     public boolean isWorldOperationProtectionActive() {
-        return enabled && operationGuard.isProtected(System.nanoTime());
+        return enabled && operationGuard.isProtected(System.nanoTime(), hardCapNanos());
     }
 
     public boolean shouldPauseBackgroundWork() {
-        return enabled && pauseBackgroundWork && operationGuard.isProtected(System.nanoTime());
+        return enabled && pauseBackgroundWork && operationGuard.isProtected(System.nanoTime(), hardCapNanos());
     }
 
     public boolean shouldSuppressTransientTpsActions() {
         return enabled && suppressTransientTpsActions
-                && operationGuard.isProtected(System.nanoTime());
+                && operationGuard.isProtected(System.nanoTime(), hardCapNanos());
     }
 
     public int getActiveOperationCount() {
         int tracked = activeOperations.size();
         int guarded = operationGuard.getActiveOperationCount();
-        if (tracked != guarded && guardMismatchWarned.compareAndSet(false, true)) {
-            plugin.getLogger().warning("[WorldOptimization] Operation bookkeeping mismatch: "
-                    + tracked + " open ticket(s) but the guard counts " + guarded
-                    + ". Stale guard entries are released by the periodic sweep.");
+        if (tracked != guarded) {
+            long now = System.nanoTime();
+            long lastWarn = lastGuardMismatchWarnNanos.get();
+            if ((lastWarn == Long.MIN_VALUE || now - lastWarn >= GUARD_MISMATCH_WARN_INTERVAL_NANOS)
+                    && lastGuardMismatchWarnNanos.compareAndSet(lastWarn, now)) {
+                plugin.getLogger().warning("[WorldOptimization] Operation bookkeeping mismatch: "
+                        + tracked + " open ticket(s) but the guard counts " + guarded
+                        + ". Stale guard entries are released by the periodic sweep.");
+            }
         }
-        return tracked;
+        return Math.max(tracked, guarded);
     }
 
     public long getWorldSaveEventCount() {
@@ -291,12 +320,13 @@ public final class WorldOptimizationModule implements Listener {
 
     public String getStatusSummary() {
         long now = System.nanoTime();
+        long hardCap = hardCapNanos();
         long remainingNanos = operationGuard.getRemainingProtectionNanos(now);
         long remainingSeconds = (remainingNanos + 999_999_999L) / 1_000_000_000L;
         long nowMillis = System.currentTimeMillis();
-        String protectionState = operationGuard.isOperationRunning()
+        String protectionState = operationGuard.isOperationRunning(now, hardCap)
                 ? "operation-active"
-                : (isWorldOperationProtectionActive() ? remainingSeconds + "s" : "inactive");
+                : (operationGuard.isProtected(now, hardCap) ? remainingSeconds + "s" : "inactive");
         return "Multiverse-Core=" + (isMultiverseCoreAvailable() ? "detected" : "not detected")
                 + ", activeOperations=" + activeOperations.size()
                 + ", guardedOperations=" + operationGuard.getActiveOperationCount()
@@ -333,12 +363,6 @@ public final class WorldOptimizationModule implements Listener {
         }
 
         long now = System.nanoTime();
-        pendingConfirmations.forEach((key, pending) -> {
-            if (now >= pending.expiresAtNanos()) {
-                pendingConfirmations.remove(key, pending);
-            }
-        });
-
         String sourceKey = getSourceKey(sender);
         if (parsed.confirmation()) {
             PendingConfirmation pending = pendingConfirmations.remove(sourceKey);
@@ -353,7 +377,6 @@ public final class WorldOptimizationModule implements Listener {
         }
 
         if (parsed.type() == null || parsed.worldName() == null || parsed.worldName().isBlank()) {
-            pendingConfirmations.remove(sourceKey);
             return;
         }
 
@@ -369,7 +392,7 @@ public final class WorldOptimizationModule implements Listener {
         beginOperation(parsed.type(), parsed.worldName(), sourceKey, "Multiverse-Core command", true);
     }
 
-    private ParsedCommand parseMultiverseCommand(String commandLine) {
+    static ParsedCommand parseMultiverseCommand(String commandLine) {
         if (commandLine == null || commandLine.isBlank()) {
             return new ParsedCommand(false, false, null, "");
         }
@@ -383,7 +406,7 @@ public final class WorldOptimizationModule implements Listener {
             return new ParsedCommand(false, false, null, "");
         }
 
-        String root = stripNamespace(tokens[0]).toLowerCase(Locale.ROOT);
+        String root = stripNamespaceStatic(tokens[0]).toLowerCase(Locale.ROOT);
         if (root.equals("mvconfirm")) {
             return new ParsedCommand(true, true, null, "");
         }
@@ -432,14 +455,37 @@ public final class WorldOptimizationModule implements Listener {
             default -> null;
         };
 
-        String worldName = worldArgumentIndex < tokens.length ? tokens[worldArgumentIndex] : "";
-        if (worldName.startsWith("--")) {
-            worldName = "";
-        }
+        String worldName = type == null ? "" : resolveWorldArgument(tokens, worldArgumentIndex);
         return new ParsedCommand(true, false, type, worldName);
     }
 
-    private String stripNamespace(String value) {
+    static String resolveWorldArgument(String[] tokens, int startIndex) {
+        if (tokens == null || startIndex < 0 || startIndex >= tokens.length) {
+            return "";
+        }
+        for (int i = startIndex; i < tokens.length; i++) {
+            String token = tokens[i];
+            String lower = token.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("--world=")) {
+                return token.substring("--world=".length());
+            }
+            if ((lower.equals("--world") || lower.equals("-w")) && i + 1 < tokens.length) {
+                String candidate = tokens[i + 1];
+                if (!candidate.startsWith("-")) {
+                    return candidate;
+                }
+            }
+        }
+        for (int i = startIndex; i < tokens.length; i++) {
+            String token = tokens[i];
+            if (!token.startsWith("-") && !token.isBlank()) {
+                return token;
+            }
+        }
+        return "";
+    }
+
+    private static String stripNamespaceStatic(String value) {
         int separator = value.lastIndexOf(':');
         return separator >= 0 ? value.substring(separator + 1) : value;
     }
@@ -453,7 +499,7 @@ public final class WorldOptimizationModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldInit(WorldInitEvent event) {
-        if (!enabled) {
+        if (!enabled || !multiverseProtectionEnabled) {
             return;
         }
         worldInitEvents.incrementAndGet();
@@ -469,7 +515,7 @@ public final class WorldOptimizationModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldLoad(WorldLoadEvent event) {
-        if (!enabled) {
+        if (!enabled || !multiverseProtectionEnabled) {
             return;
         }
         worldLoadEvents.incrementAndGet();
@@ -485,7 +531,7 @@ public final class WorldOptimizationModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
-        if (!enabled) {
+        if (!enabled || !multiverseProtectionEnabled) {
             return;
         }
         worldUnloadEvents.incrementAndGet();
@@ -513,22 +559,45 @@ public final class WorldOptimizationModule implements Listener {
         worldSaveEvents.incrementAndGet();
         lastWorldSaveAtMillis = System.currentTimeMillis();
         lastSavedWorldName = world.getName();
-        OperationTicket saveTicket = findMatchingOperation(world.getName(), OperationType.SAVE);
+        OperationTicket saveTicket = multiverseProtectionEnabled
+                ? findMatchingOperation(world.getName(), OperationType.SAVE)
+                : null;
         if (saveTicket != null) {
             confirmPendingOperation(saveTicket, "Bukkit world save");
             if (saveTicket.completionScheduled.compareAndSet(false, true)) {
-                plugin.getSchedulerAdapter().runGlobalLater(
+                SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+                TaskHandle handle = scheduler == null ? null : scheduler.runGlobalLater(
                         () -> completeOperation(saveTicket, "World save cycle completed"), 1L);
+                if (handle == null || handle.isCancelled()) {
+                    completeOperation(saveTicket, "World save completion fallback");
+                }
             }
-        } else {
+        } else if (saveGraceNanos > 0L && tryClaimPeriodicSaveGrace(System.nanoTime())) {
             operationGuard.protectFor(System.nanoTime(), saveGraceNanos);
         }
+    }
+
+    boolean tryClaimPeriodicSaveGrace(long nowNanos) {
+        long cooldown = Math.max(PERIODIC_SAVE_GRACE_COOLDOWN_NANOS, saveGraceNanos * 4L);
+        long prev = lastPeriodicSaveGraceNanos.get();
+        if (prev != Long.MIN_VALUE && nowNanos - prev < cooldown) {
+            return false;
+        }
+        return lastPeriodicSaveGraceNanos.compareAndSet(prev, nowNanos);
+    }
+
+    private long nextGuardTimestampNanos() {
+        return lastGuardTimestampNanos.updateAndGet(prev -> {
+            long now = System.nanoTime();
+            return prev == Long.MIN_VALUE || now > prev ? now : prev + 1L;
+        });
     }
 
     private OperationTicket beginOperation(OperationType type, String worldName,
                                            String sourceKey, String source, boolean pendingCommand) {
         long id = operationSequence.incrementAndGet();
-        OperationTicket ticket = new OperationTicket(id, type, worldName, sourceKey, source, pendingCommand);
+        long startedAt = nextGuardTimestampNanos();
+        OperationTicket ticket = new OperationTicket(id, type, worldName, sourceKey, source, pendingCommand, startedAt);
         activeOperations.put(id, ticket);
         operationGuard.beginOperation(ticket.startedAtNanos);
 
@@ -537,7 +606,8 @@ public final class WorldOptimizationModule implements Listener {
                     ? operationTimeoutTicks
                     : Math.min(operationTimeoutTicks, PENDING_COMMAND_TIMEOUT_TICKS);
             synchronized (ticket) {
-                TaskHandle timeout = plugin.getSchedulerAdapter().runGlobalLater(
+                SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+                TaskHandle timeout = scheduler == null ? null : scheduler.runGlobalLater(
                         () -> cancelPendingOperation(ticket, "No world lifecycle event observed"),
                         pendingTimeout);
                 ticket.timeoutTask = timeout;
@@ -545,6 +615,10 @@ public final class WorldOptimizationModule implements Listener {
                     activeOperations.remove(ticket.id, ticket);
                     ticket.completed.set(true);
                     operationGuard.cancelOperation(ticket.startedAtNanos);
+                    lastOperationAtMillis = System.currentTimeMillis();
+                    lastOperationSummary = ticket.type.name() + " "
+                            + (ticket.worldName.isBlank() ? "worlds" : ticket.worldName)
+                            + " aborted (scheduler unavailable)";
                 }
             }
             return ticket;
@@ -628,7 +702,7 @@ public final class WorldOptimizationModule implements Listener {
         }
         String left = expected.toLowerCase(Locale.ROOT);
         String right = actual.toLowerCase(Locale.ROOT);
-        return left.equals(right) || stripNamespace(left).equals(stripNamespace(right));
+        return left.equals(right) || stripNamespaceStatic(left).equals(stripNamespaceStatic(right));
     }
 
     private boolean containsType(OperationType actual, OperationType[] acceptedTypes) {
@@ -749,7 +823,7 @@ public final class WorldOptimizationModule implements Listener {
         }
         lastVoidRescueTime.put(playerId, now);
 
-        scheduler.runEntity(player, () -> {
+        TaskHandle handle = scheduler.runEntity(player, () -> {
             if (!enabled || !voidTeleportEnabled) {
                 lastVoidRescueTime.remove(playerId, now);
                 return;
@@ -765,11 +839,7 @@ public final class WorldOptimizationModule implements Listener {
                 return;
             }
 
-            Location destination = player.getRespawnLocation();
-            if (destination == null || destination.getWorld() == null) {
-                destination = sourceWorld.getSpawnLocation();
-            }
-            destination = destination.clone();
+            Location destination = resolveSafeRescueLocation(player, sourceWorld);
 
             player.setFallDistance(0.0F);
             player.setVelocity(new Vector(0.0, 0.0, 0.0));
@@ -789,5 +859,81 @@ public final class WorldOptimizationModule implements Listener {
                 }, () -> lastVoidRescueTime.remove(playerId, now));
             });
         }, () -> lastVoidRescueTime.remove(playerId, now));
+        if (handle == null || handle.isCancelled()) {
+            lastVoidRescueTime.remove(playerId, now);
+        }
+    }
+
+    private Location resolveSafeRescueLocation(Player player, World sourceWorld) {
+        Location safeRespawn = sanitizeRescueCandidate(player.getRespawnLocation());
+        if (safeRespawn != null) {
+            return safeRespawn;
+        }
+        Location spawn = sourceWorld.getSpawnLocation();
+        Location safeSpawn = sanitizeRescueCandidate(spawn);
+        if (safeSpawn != null) {
+            return safeSpawn;
+        }
+        Location fallback = spawn.clone();
+        double minSafeY = sourceWorld.getMinHeight() + 1.0;
+        if (fallback.getY() < minSafeY) {
+            fallback.setY(minSafeY);
+        }
+        return fallback;
+    }
+
+    private Location sanitizeRescueCandidate(Location candidate) {
+        if (candidate == null || candidate.getWorld() == null) {
+            return null;
+        }
+        World world = candidate.getWorld();
+        if (candidate.getY() < world.getMinHeight() + 1.0) {
+            return null;
+        }
+        if (folia && !Bukkit.isOwnedByCurrentRegion(candidate)) {
+            return candidate.clone();
+        }
+        int blockX = candidate.getBlockX();
+        int blockY = candidate.getBlockY();
+        int blockZ = candidate.getBlockZ();
+        if (!world.isChunkLoaded(blockX >> 4, blockZ >> 4)) {
+            return candidate.clone();
+        }
+        int maxAllowedY = world.getMaxHeight() - 2;
+        for (int dy = 0; dy <= 3; dy++) {
+            int y = blockY + dy;
+            if (y - 1 < world.getMinHeight() || y >= maxAllowedY) {
+                continue;
+            }
+            if (isSafeStandColumn(world, blockX, y, blockZ)) {
+                Location adjusted = candidate.clone();
+                adjusted.setY(y);
+                return adjusted;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isSafeStandColumn(World world, int x, int feetY, int z) {
+        Block floor = world.getBlockAt(x, feetY - 1, z);
+        Block feet = world.getBlockAt(x, feetY, z);
+        Block head = world.getBlockAt(x, feetY + 1, z);
+        if (!floor.getType().isSolid() || isHazardousBlock(floor.getType())) {
+            return false;
+        }
+        return !feet.getType().isSolid() && !isHazardousBlock(feet.getType())
+                && !head.getType().isSolid() && !isHazardousBlock(head.getType());
+    }
+
+    private static boolean isHazardousBlock(Material material) {
+        return material == Material.LAVA
+                || material == Material.FIRE
+                || material == Material.SOUL_FIRE
+                || material == Material.CAMPFIRE
+                || material == Material.SOUL_CAMPFIRE
+                || material == Material.MAGMA_BLOCK
+                || material == Material.CACTUS
+                || material == Material.SWEET_BERRY_BUSH
+                || material == Material.POWDER_SNOW;
     }
 }

@@ -26,6 +26,6 @@ public final class LoadedBlockAccess {
                 || !world.isChunkLoaded(x >> 4, z >> 4)) {
             return null;
         }
-        return world.getBlockAt(x, y, z).getType();
+        return world.getType(x, y, z);
     }
 }

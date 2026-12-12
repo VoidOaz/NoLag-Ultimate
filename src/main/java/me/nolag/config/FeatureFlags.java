@@ -33,16 +33,20 @@ public final class FeatureFlags {
     }
 
     public static boolean antiLagMachineEnabled(FileConfiguration config) {
-        return config != null && config.getBoolean(ANTI_LAG_MACHINE, false);
+        return flagEnabled(config, ANTI_LAG_MACHINE, false);
     }
 
     public static boolean flagEnabled(FileConfiguration config, String key) {
-        if (config == null || key == null) {
-            return true;
+        return flagEnabled(config, key, false);
+    }
+
+    public static boolean flagEnabled(FileConfiguration config, String key, boolean defaultValue) {
+        if (config == null || key == null || key.isBlank()) {
+            return false;
         }
         if (config.isConfigurationSection(key)) {
-            return config.getBoolean(key + ".enabled", true);
+            return config.getBoolean(key + ".enabled", defaultValue);
         }
-        return config.getBoolean(key, true);
+        return config.getBoolean(key, defaultValue);
     }
 }

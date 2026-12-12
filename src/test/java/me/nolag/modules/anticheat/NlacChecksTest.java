@@ -62,4 +62,34 @@ class NlacChecksTest {
         assertTrue(NlacUtils.clearExpiredGrace(ref, now + 1_000_000_001L));
         assertFalse(NlacUtils.isGraceActive(ref.get(), now + 1_000_000_001L));
     }
+
+    @Test
+    void floorHandlesNaNAndExtremeDoubleValues() {
+        assertEquals(0, NlacUtils.floor(Double.NaN));
+        assertEquals(Integer.MIN_VALUE, NlacUtils.floor(Double.NEGATIVE_INFINITY));
+        assertEquals(Integer.MIN_VALUE, NlacUtils.floor(-1.0E12D));
+        assertEquals(Integer.MAX_VALUE, NlacUtils.floor(Double.POSITIVE_INFINITY));
+        assertEquals(Integer.MAX_VALUE, NlacUtils.floor(1.0E12D));
+        assertEquals(-4, NlacUtils.floor(-3.1D));
+        assertEquals(3, NlacUtils.floor(3.9D));
+    }
+
+    @Test
+    void speedElapsedTicksPreservesSubTickPrecisionWithoutInflatingSlowRates() {
+        assertEquals(0.2D, SpeedCheck.getElapsedTicks(TimeUnit.MILLISECONDS.toNanos(5L)), 1.0E-6D);
+        assertEquals(0.5D, SpeedCheck.getElapsedTicks(TimeUnit.MILLISECONDS.toNanos(25L)), 1.0E-6D);
+        assertEquals(1.0D, SpeedCheck.getElapsedTicks(TimeUnit.MILLISECONDS.toNanos(50L)), 1.0E-6D);
+        assertEquals(40.0D, SpeedCheck.getElapsedTicks(TimeUnit.MILLISECONDS.toNanos(3_000L)), 1.0E-6D);
+    }
+
+    @Test
+    void reachGrossCancelAndKickRequireGenuineReachExceedance() {
+        assertFalse(ReachCheck.shouldCancelGrossReach(3.75D, 3.20D, 0.70D, 40));
+        assertTrue(ReachCheck.shouldCancelGrossReach(3.95D, 3.20D, 0.70D, 40));
+        assertFalse(ReachCheck.shouldCancelGrossReach(4.50D, 3.20D, 0.70D, 450));
+
+        assertFalse(ReachCheck.shouldAllowKick(false, 8, 8, 3.10D, 3.20D));
+        assertTrue(ReachCheck.shouldAllowKick(true, 8, 8, 3.55D, 3.20D));
+        assertFalse(ReachCheck.shouldAllowKick(true, 7, 8, 3.55D, 3.20D));
+    }
 }

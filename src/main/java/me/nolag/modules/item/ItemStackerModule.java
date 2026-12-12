@@ -7,7 +7,6 @@ import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
-import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
@@ -16,7 +15,6 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.inventory.ItemStack;
-import org.bukkit.persistence.PersistentDataType;
 
 import java.util.Objects;
 import java.util.Queue;
@@ -37,7 +35,6 @@ public final class ItemStackerModule implements Listener {
     private static final double MERGE_RADIUS_SQ = MERGE_RADIUS * MERGE_RADIUS;
 
     private final NoLag plugin;
-    private final NamespacedKey expireKey;
     private final Set<UUID> pendingMerges = ConcurrentHashMap.newKeySet();
     private final Queue<UUID> retryQueue = new ConcurrentLinkedQueue<>();
     private final Set<UUID> retryQueuedIds = ConcurrentHashMap.newKeySet();
@@ -50,7 +47,6 @@ public final class ItemStackerModule implements Listener {
 
     public ItemStackerModule(NoLag plugin) {
         this.plugin = plugin;
-        this.expireKey = new NamespacedKey(plugin, "item_expire_at");
         reload();
     }
 
@@ -286,8 +282,14 @@ public final class ItemStackerModule implements Listener {
 
     private void merge(Item source, Item target) {
         if (!enabled || source == target || !isUsableItem(source) || !canReceive(target)
-                || !sameOwnership(source, target)
-                || source.getLocation().distanceSquared(target.getLocation()) > MERGE_RADIUS_SQ) {
+                || !sameOwnership(source, target)) {
+            return;
+        }
+
+        Location sourceLoc = source.getLocation();
+        Location targetLoc = target.getLocation();
+        if (sourceLoc.getWorld() == null || sourceLoc.getWorld() != targetLoc.getWorld()
+                || sourceLoc.distanceSquared(targetLoc) > MERGE_RADIUS_SQ) {
             return;
         }
 
@@ -302,7 +304,6 @@ public final class ItemStackerModule implements Listener {
             return;
         }
 
-        long expiry = mergedExpiry(source, target);
         int pickupDelay = Math.max(source.getPickupDelay(), target.getPickupDelay());
         int livedTicks = Math.max(1, Math.min(source.getTicksLived(), target.getTicksLived()));
 
@@ -312,20 +313,20 @@ public final class ItemStackerModule implements Listener {
         target.setItemStack(targetStack);
         target.setPickupDelay(pickupDelay);
         target.setTicksLived(livedTicks);
-        writeExpiry(target, expiry);
 
-        if (sourceStack.getAmount() <= 0) {
-            if (plugin.getItemExpiryModule() != null) {
-                plugin.getItemExpiryModule().unregisterItem(source.getUniqueId());
-            }
+        boolean sourceConsumed = sourceStack.getAmount() <= 0;
+        if (sourceConsumed) {
             source.remove();
-            return;
+        } else {
+            source.setItemStack(sourceStack);
+            source.setPickupDelay(pickupDelay);
+            source.setTicksLived(livedTicks);
         }
 
-        source.setItemStack(sourceStack);
-        source.setPickupDelay(pickupDelay);
-        source.setTicksLived(livedTicks);
-        writeExpiry(source, expiry);
+        ItemExpiryModule expiryModule = plugin.getItemExpiryModule();
+        if (expiryModule != null && expiryModule.isEnabled()) {
+            expiryModule.onItemsMerged(source, target, sourceConsumed);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -347,26 +348,5 @@ public final class ItemStackerModule implements Listener {
                 && Objects.equals(first.getThrower(), second.getThrower())
                 && first.getPickupDelay() <= 1_000
                 && second.getPickupDelay() <= 1_000;
-    }
-
-    private long mergedExpiry(Item source, Item target) {
-        long now = System.currentTimeMillis();
-        long lifetime = plugin.getItemExpiryModule() != null
-                ? plugin.getItemExpiryModule().getConfiguredLifetimeMillis()
-                : ItemExpiryModule.DEFAULT_LIFETIME_SECONDS * 1_000L;
-        long fallback = now > Long.MAX_VALUE - lifetime ? Long.MAX_VALUE : now + lifetime;
-        return Math.max(readExpiry(source, fallback), readExpiry(target, fallback));
-    }
-
-    private long readExpiry(Item item, long fallback) {
-        Long expiry = item.getPersistentDataContainer().get(expireKey, PersistentDataType.LONG);
-        return expiry == null || expiry <= 0L ? fallback : expiry;
-    }
-
-    private void writeExpiry(Item item, long expiry) {
-        item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, expiry);
-        if (plugin.getItemExpiryModule() != null) {
-            plugin.getItemExpiryModule().updateExpiry(item, expiry);
-        }
     }
 }

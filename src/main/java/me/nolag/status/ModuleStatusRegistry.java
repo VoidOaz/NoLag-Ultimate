@@ -6,21 +6,38 @@ import me.nolag.modules.armorstand.ArmorStandModule;
 import me.nolag.platform.PlatformDetector;
 import me.nolag.status.ModuleStatusState.StatusInput;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 public final class ModuleStatusRegistry {
 
-    private static final Map<String, Boolean> CLASS_AVAILABILITY = new ConcurrentHashMap<>();
+    private static final long STATUS_CACHE_TTL_NANOS = 1_000_000_000L;
+
+    private record CachedStatuses(WeakReference<NoLag> pluginRef, long collectedAtNanos,
+                                  List<ModuleStatus> statuses) { }
+
+    private static volatile CachedStatuses cachedStatuses;
 
     private ModuleStatusRegistry() {
+    }
+
+    public static void invalidateCache() {
+        cachedStatuses = null;
     }
 
     public static List<ModuleStatus> collect(NoLag plugin) {
         if (plugin == null) {
             return List.of();
+        }
+
+        long now = System.nanoTime();
+        CachedStatuses cached = cachedStatuses;
+        if (cached != null
+                && cached.pluginRef().get() == plugin
+                && now - cached.collectedAtNanos() >= 0L
+                && now - cached.collectedAtNanos() < STATUS_CACHE_TTL_NANOS) {
+            return cached.statuses();
         }
 
         var scheduler = plugin.getSchedulerAdapter();
@@ -48,7 +65,9 @@ public final class ModuleStatusRegistry {
             var module = plugin.getItemStackerModule();
             return status("Item Stacker", FeatureFlags.itemStackerEnabled(config), true,
                     module != null && module.isEnabled(), false,
-                    "Cross-region item merging is intentionally disabled on Folia.", folia);
+                    folia ? "Cross-region item merging is intentionally disabled on Folia."
+                            : "Merges nearby dropped items within bounded per-cycle budgets.",
+                    folia);
         });
 
         add(statuses, "Mob Stacker", () -> {
@@ -66,12 +85,13 @@ public final class ModuleStatusRegistry {
             String detail = module == null
                     ? "Physics module is unavailable."
                     : "Tracked redstone blocks: " + module.getTrackedBlockCount()
-                    + ", throttled updates: " + module.getSuppressedUpdateCount()
+                    + ", dampened updates: " + module.getSuppressedUpdateCount()
+                    + ", recovered: " + module.getRecoveredUpdateCount()
                     + ", observation-only updates: " + module.getObservationOnlyCount()
                     + ", throttle window: " + (module.isThrottleWindowActive() ? "open" : "closed")
                     + "; " + (hardThrottle
-                            ? "redstone power increases are forced back below the configured TPS threshold."
-                            : "observation only: increases are counted, not suppressed, until "
+                            ? "continuous oscillating signals are softly dampened below the TPS gate and recovered on exit."
+                            : "observation only: increases are counted, not dampened, until "
                             + "advanced-optimization.redstone-hard-throttle-enabled is true.");
             return status("Physics Anti-Lag", FeatureFlags.antiLagMachineEnabled(config), false,
                     module != null && module.isEnabled(), false, detail, folia);
@@ -106,7 +126,9 @@ public final class ModuleStatusRegistry {
             var module = plugin.getNetherChunkModule();
             return status("Nether Chunk Protection", enabled(config, "features.nether-chunk-protection"), true,
                     module != null && module.isEnabled(), false,
-                    "Cross-player movement correlation is not enabled on Folia.", folia);
+                    folia ? "Cross-player movement correlation is not enabled on Folia."
+                            : "Guards Nether chunk traversal via movement dampening and adaptive player view distance.",
+                    folia);
         });
 
         add(statuses, "Fluid Flood Protection", () -> {
@@ -128,9 +150,9 @@ public final class ModuleStatusRegistry {
             String detail = module == null
                     ? "Plugin lag watcher is unavailable."
                     : (module.isTimingsAvailable()
-                            ? "Listener timing data is available; estimates are diagnostic, not causal proof. "
-                            : "Timings are unavailable on this server, so MSPT estimates are disabled; "
-                    + module.getAnalysisCycles() + " analysis cycles completed.");
+                            ? "Listener profiling active (tasks/commands excluded); estimates are diagnostic, not causal proof. "
+                            : "Listener profiling is disabled in bukkit.yml, so listener time is off (leak trend active); ")
+                    + module.getAnalysisCycles() + " analysis cycles completed.";
             return status("Plugin Lag Watcher", enabled(config, "features.plugin-lag-watcher"), true,
                     module != null && module.isEnabled(), false, detail, folia);
         });
@@ -179,7 +201,8 @@ public final class ModuleStatusRegistry {
             return status("Entity AI Optimization",
                     config.getBoolean("optimization.activation-range.enabled", false), true,
                     module != null && module.isEnabled(), false,
-                    "Activation-range processing is disabled on Folia because it scans cross-region entities.",
+                    folia ? "Activation-range processing is disabled on Folia because it scans cross-region entities."
+                            : "Pauses distant mob AI beyond activation range when MSPT exceeds threshold.",
                     folia);
         });
 
@@ -272,7 +295,9 @@ public final class ModuleStatusRegistry {
                     "Measures registered NoLag code paths only; it is not a whole-server profiler.", folia);
         });
 
-        return List.copyOf(statuses);
+        List<ModuleStatus> snapshot = List.copyOf(statuses);
+        cachedStatuses = new CachedStatuses(new WeakReference<>(plugin), now, snapshot);
+        return snapshot;
     }
 
     public static String summary(List<ModuleStatus> statuses) {
@@ -306,6 +331,8 @@ public final class ModuleStatusRegistry {
         try {
             ModuleStatus status = supplier.status();
             target.add(status != null ? status : failed(name, new IllegalStateException("no status")));
+        } catch (Error error) {
+            throw error;
         } catch (Throwable error) {
             target.add(failed(name, error));
         }
@@ -325,7 +352,7 @@ public final class ModuleStatusRegistry {
                                        boolean available, boolean missingDependency, String detail,
                                        boolean folia) {
         ModuleStatusState state = ModuleStatusState.resolve(new StatusInput(
-                configured, unsupportedOnFolia, available, missingDependency, folia));
+                configured, folia && unsupportedOnFolia, available, missingDependency));
         return new ModuleStatus(name, state, detail);
     }
 
@@ -341,14 +368,12 @@ public final class ModuleStatusRegistry {
     }
 
     private static boolean classAvailable(NoLag plugin, String className) {
-        return CLASS_AVAILABILITY.computeIfAbsent(className, name -> {
-            try {
-                Class.forName(name, false, plugin.getClass().getClassLoader());
-                return true;
-            } catch (ClassNotFoundException | LinkageError exception) {
-                return false;
-            }
-        });
+        try {
+            Class.forName(className, false, plugin.getClass().getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError exception) {
+            return false;
+        }
     }
 
     private interface StatusSupplier {

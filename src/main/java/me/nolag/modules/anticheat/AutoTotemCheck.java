@@ -44,13 +44,15 @@ import java.util.logging.Logger;
 
 public final class AutoTotemCheck implements Listener {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
-    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long INHUMAN_HOTBAR_SWAP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     private static final long INHUMAN_SWAP_REACTION_NANOS = TimeUnit.MILLISECONDS.toNanos(120);
     private static final long BUKKIT_FALLBACK_REFILL_NANOS = TimeUnit.MILLISECONDS.toNanos(180);
     private static final long MINIMUM_EVIDENCE_SPAN_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
     private static final long POST_SWAP_SWITCH_BACK_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(80L);
-    private static final Integer OFFHAND_SLOT_KEY = 45;
+    private static final int PLAYER_INVENTORY_OFFHAND_SLOT = 40;
+    private static final int HOTBAR_OFFHAND_SWAP_BUTTON = 40;
+    private static final int CONTAINER_OFFHAND_SLOT = 45;
+    private static final Integer OFFHAND_SLOT_KEY = CONTAINER_OFFHAND_SLOT;
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
     private static final String SWAP_ACTION_NAME = "SWAP_ITEM_WITH_OFFHAND";
     private static final MethodType OBJECT_TO_INT = MethodType.methodType(int.class, Object.class);
@@ -176,6 +178,7 @@ public final class AutoTotemCheck implements Listener {
     private final Map<UUID, Session> sessions = new ConcurrentHashMap<>();
     private final LongAdder detections = new LongAdder();
     private final LongAdder kicks = new LongAdder();
+    private final AtomicBoolean packetKickConfigWarningLogged = new AtomicBoolean();
     private volatile Settings settings = Settings.disabled();
     private volatile boolean enabled;
 
@@ -191,6 +194,13 @@ public final class AutoTotemCheck implements Listener {
         settings = Settings.load(config, pluginEnabled);
         enabled = settings.enabled();
         if (!enabled || scheduler == null) return;
+        if (settings.kickEnabled() && settings.requirePacketEvidenceForKick()
+                && !nettyBridge.isPacketMonitoringSupported()
+                && packetKickConfigWarningLogged.compareAndSet(false, true)) {
+            logger.warning("[NLAC] AutoTotem kick is enabled with require-packet-evidence-for-kick=true, "
+                    + "but Netty packet monitoring is not initialized; AutoTotem kicks will be skipped "
+                    + "until packet monitoring becomes active.");
+        }
         scheduler.runGlobal(() -> {
             if (!isEnabled()) return;
             Player[] onlinePlayers = Bukkit.getOnlinePlayers().toArray(Player[]::new);
@@ -267,7 +277,7 @@ public final class AutoTotemCheck implements Listener {
         if (hand != EquipmentSlot.OFF_HAND && hand != EquipmentSlot.HAND) return;
         Session session = sessions.get(player.getUniqueId());
         long now = System.nanoTime();
-        if (!eligible(session, player, now)) return;
+        if (!eligible(session, player)) return;
         session.lastTotemUsePacketSequence = session.packetSequence.get();
         session.lastTotemUseNanos.set(now);
         session.resetPacketBurst();
@@ -275,12 +285,12 @@ public final class AutoTotemCheck implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onInventorySlotChange(PlayerInventorySlotChangeEvent event) {
-        if (event.getSlot() != 40) return;
+        if (event.getSlot() != PLAYER_INVENTORY_OFFHAND_SLOT) return;
         Player player = event.getPlayer();
         Session session = sessions.get(player.getUniqueId());
         if (session == null || session.lastTotemUseNanos.get() == Long.MIN_VALUE) return;
         long now = System.nanoTime();
-        if (!eligible(session, player, now)) return;
+        if (!eligible(session, player)) return;
         ItemStack previous = event.getOldItemStack();
         ItemStack current = event.getNewItemStack();
         if (current.getType() != Material.TOTEM_OF_UNDYING
@@ -301,7 +311,7 @@ public final class AutoTotemCheck implements Listener {
         if (!becameTotem) return;
 
         long now = System.nanoTime();
-        if (eligible(session, player, now)) {
+        if (eligible(session, player)) {
             evaluateRefill(session, player, now);
         }
     }
@@ -331,6 +341,7 @@ public final class AutoTotemCheck implements Listener {
         if (!event.isCancelled()) return;
         Session session = sessions.get(event.getPlayer().getUniqueId());
         if (session != null) {
+            session.lastKickCancelled = true;
             session.enforcementScheduled.set(false);
         }
     }
@@ -343,20 +354,11 @@ public final class AutoTotemCheck implements Listener {
         }
     }
 
-    private boolean eligible(Session session, Player player, long now) {
+    private boolean eligible(Session session, Player player) {
         return isEnabled() && session != null && session.active && session.player == player
                 && player.isOnline() && player.getGameMode() != GameMode.CREATIVE
                 && player.getGameMode() != GameMode.SPECTATOR
-                && !isBypassed(player, session, now) && !session.enforcementScheduled.get();
-    }
-
-    private static boolean isBypassed(Player player, Session session, long now) {
-        long checkedAt = session.bypassCheckedAtNanos;
-        if (checkedAt == Long.MIN_VALUE || now - checkedAt > BYPASS_CACHE_NANOS) {
-            session.bypass = player.hasPermission(BYPASS_PERMISSION);
-            session.bypassCheckedAtNanos = now;
-        }
-        return session.bypass;
+                && !player.hasPermission(BYPASS_PERMISSION) && !session.enforcementScheduled.get();
     }
 
     public void track(Player player) {
@@ -491,15 +493,14 @@ public final class AutoTotemCheck implements Listener {
             return;
         }
 
-        confirmRefill(session, player, refillAt);
+        confirmRefill(session, player, refillAt, currentSettings);
     }
 
-    private void confirmRefill(Session session, Player player, long confirmedAt) {
+    private void confirmRefill(Session session, Player player, long confirmedAt, Settings currentSettings) {
         int currentConfirmations;
         int kickConfirmations = 0;
         boolean triggerKick = false;
         boolean shouldNotify = false;
-        Settings currentSettings = settings;
 
         synchronized (session.packetLock) {
             long first = session.firstConfirmationNanos;
@@ -557,6 +558,13 @@ public final class AutoTotemCheck implements Listener {
             return;
         }
         if (currentSettings.requirePacketEvidenceForKick() && !nettyBridge.isInstalled(session.id)) {
+            if (player.isOnline() && session.active && nettyBridge.isPacketMonitoringSupported()) {
+                nettyBridge.registerAutoTotem(player, this, session);
+            }
+            if (session.kickSkippedNoPacketWarningLogged.compareAndSet(false, true)) {
+                logger.warning("[NLAC] AutoTotem kick skipped for " + session.name
+                        + " because Netty packet monitoring is not installed (require-packet-evidence-for-kick=true).");
+            }
             session.enforcementScheduled.set(false);
             return;
         }
@@ -569,9 +577,12 @@ public final class AutoTotemCheck implements Listener {
             }
             boolean kicked = false;
             try {
-                kicks.increment();
+                session.lastKickCancelled = false;
                 player.kick(kickMessage);
-                kicked = true;
+                if (!session.lastKickCancelled) {
+                    kicks.increment();
+                    kicked = true;
+                }
             } finally {
                 if (!kicked) {
                     session.enforcementScheduled.set(false);
@@ -590,15 +601,15 @@ public final class AutoTotemCheck implements Listener {
 
     private static boolean touchesOffhand(int containerId, int slot, int button, Object clickType,
                                           MethodHandle changedSlots, Object packet) throws Throwable {
-        if (button == 40 && isEnumConstant(clickType, "SWAP")) return true;
+        if (button == HOTBAR_OFFHAND_SWAP_BUTTON && isEnumConstant(clickType, "SWAP")) return true;
         if (containerId != 0) return false;
-        if (slot == 45) return true;
+        if (slot == CONTAINER_OFFHAND_SLOT) return true;
         if (changedSlots == null) return false;
         Object value = changedSlots.invokeExact(packet);
         if (!(value instanceof Map<?, ?> changed) || changed.isEmpty()) return false;
         if (changed.containsKey(OFFHAND_SLOT_KEY)) return true;
         for (Object key : changed.keySet()) {
-            if (key instanceof Number number && number.intValue() == 45) return true;
+            if (key instanceof Number number && number.intValue() == CONTAINER_OFFHAND_SLOT) return true;
         }
         return false;
     }
@@ -722,10 +733,10 @@ public final class AutoTotemCheck implements Listener {
         private final String name;
         private final AtomicBoolean enforcementScheduled = new AtomicBoolean();
         private final AtomicBoolean packetFailureLogged = new AtomicBoolean();
+        private final AtomicBoolean kickSkippedNoPacketWarningLogged = new AtomicBoolean();
         private final Object packetLock = new Object();
         private volatile boolean active = true;
-        private volatile boolean bypass;
-        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
+        private volatile boolean lastKickCancelled;
         private final AtomicLong lastTotemUseNanos = new AtomicLong(Long.MIN_VALUE);
         private final AtomicLong packetSequence = new AtomicLong();
         private volatile long lastTotemUsePacketSequence;

@@ -46,8 +46,12 @@ public final class StatsCommand implements SubCommand {
                     "&7• Entities/Chunks: &8world-wide counters disabled in Folia safe mode"));
         } else {
             WorldStatsCache.Snapshot snapshot = worldStatsCache.snapshot();
-            message = message.append(ctx.message("&7• Entities: &e" + snapshot.entities()
-                    + " &7| Chunks: &e" + snapshot.chunks()));
+            if (snapshot.sampled()) {
+                message = message.append(ctx.message("&7• Entities: &e" + snapshot.entities()
+                        + " &7| Chunks: &e" + snapshot.chunks()));
+            } else {
+                message = message.append(ctx.message("&7• Entities/Chunks: &eunavailable off main thread"));
+            }
         }
         message = message.append(Component.newline());
 

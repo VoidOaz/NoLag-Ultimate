@@ -20,45 +20,54 @@ import org.bukkit.entity.Tameable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
+import org.bukkit.event.entity.EntityTargetLivingEntityEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 public final class EntityCullingModule implements Listener {
 
     private static final int MAX_INSPECTED_PER_PLAYER = 64;
-    private static final int MAX_RESTORED_PER_PLAYER = 64;
+    private static final int MAX_RESTORED_PER_PLAYER = 128;
     private static final int MAX_CHUNKS_VISITED_PER_TICK = 24;
     private static final int MAX_HIDDEN_PER_PLAYER = 256;
+    private static final long MAX_GLOBAL_TICK_NANOS = 2_000_000L;
     private static final long TOGGLE_COOLDOWN_NANOS = 750_000_000L;
-    private static final long TOGGLE_PRUNE_INTERVAL_NANOS = 1_000_000_000L;
-    private static final long EXCLUSION_TTL_NANOS = 500_000_000L;
-    private static final long SNAPSHOT_TTL_NANOS = 1_000_000_000L;
-    private static final int EXCLUSION_CACHE_LIMIT = 8_192;
+    private static final long TOGGLE_PRUNE_INTERVAL_NANOS = 5_000_000_000L;
+    private static final int FAILURE_IMMEDIATE_LOGS = 3;
+    private static final long FAILURE_LOG_COOLDOWN_NANOS = 30_000_000_000L;
+    private static final int PENDING_SHOW_LIMIT = 8_192;
     private static final double FOV_HIDE_MARGIN = 0.08D;
-    private static final double FOV_SHOW_MARGIN = 0.04D;
-    private static final double DISTANCE_HYSTERESIS_BLOCKS = 4.0D;
+    private static final double FOV_SHOW_MARGIN = 0.01D;
+    private static final double DISTANCE_HYSTERESIS_BLOCKS = 2.0D;
 
     private final NoLag plugin;
     private final Map<UUID, Set<UUID>> hiddenEntitiesByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, Set<UUID>> playersByHiddenEntity = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<UUID>> pendingShowOnReload = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, Long>> toggleTimestampsByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, PlayerScanCursor> inspectionCursors = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> restoreOffsets = new ConcurrentHashMap<>();
-    private final Map<UUID, ExclusionEntry> exclusionCache = new ConcurrentHashMap<>();
+    private final Map<UUID, Boolean> tickExclusionCache = new HashMap<>();
     private final Map<World, Map<Long, Entity[]>> tickChunkCache = new HashMap<>();
+    private final List<Player> tickPlayersBuffer = new ArrayList<>();
 
     private TaskHandle cullingTask;
     private volatile boolean enabled;
@@ -72,9 +81,9 @@ public final class EntityCullingModule implements Listener {
     private final LongAdder totalHideOperations = new LongAdder();
     private final LongAdder showFailures = new LongAdder();
     private final LongAdder hideFailures = new LongAdder();
+    private final AtomicLong lastFailureLogNanos = new AtomicLong(Long.MIN_VALUE);
     private volatile long lastTogglePrune;
-    private volatile Map<UUID, Set<UUID>> snapshotCache;
-    private volatile long snapshotCacheAt;
+    private int playerRoundRobinIndex;
 
     public EntityCullingModule(NoLag plugin) {
         this.plugin = plugin;
@@ -135,12 +144,17 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void clearTransientState() {
+        hiddenEntitiesByPlayer.clear();
+        playersByHiddenEntity.clear();
+        pendingShowOnReload.clear();
         inspectionCursors.clear();
         restoreOffsets.clear();
         toggleTimestampsByPlayer.clear();
         tickChunkCache.clear();
-        exclusionCache.clear();
-        snapshotCache = null;
+        tickExclusionCache.clear();
+        tickPlayersBuffer.clear();
+        playerRoundRobinIndex = 0;
+        lastFailureLogNanos.set(Long.MIN_VALUE);
     }
 
     public boolean isEnabled() {
@@ -167,19 +181,36 @@ public final class EntityCullingModule implements Listener {
         if (!isEnabled()) {
             return;
         }
-        tickChunkCache.clear();
         try {
-            pruneToggleTimestamps(System.nanoTime());
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                if (!player.isOnline()) {
-                    continue;
-                }
-                processPlayer(player);
+            long startNanos = System.nanoTime();
+            pruneToggleTimestamps(startNanos);
+            tickPlayersBuffer.clear();
+            tickPlayersBuffer.addAll(Bukkit.getOnlinePlayers());
+            int totalPlayers = tickPlayersBuffer.size();
+            if (totalPlayers == 0) {
+                playerRoundRobinIndex = 0;
+                return;
             }
+            long deadlineNanos = startNanos + MAX_GLOBAL_TICK_NANOS;
+            int startIndex = Math.floorMod(playerRoundRobinIndex, totalPlayers);
+            int visited = 0;
+            while (visited < totalPlayers) {
+                if (visited > 0 && System.nanoTime() >= deadlineNanos) {
+                    break;
+                }
+                Player player = tickPlayersBuffer.get((startIndex + visited) % totalPlayers);
+                visited++;
+                if (player != null && player.isOnline()) {
+                    processPlayer(player);
+                }
+            }
+            playerRoundRobinIndex = (startIndex + visited) % totalPlayers;
         } catch (RuntimeException failure) {
             plugin.getLogger().warning("Entity culling tick failed: " + failure.getMessage());
         } finally {
             tickChunkCache.clear();
+            tickExclusionCache.clear();
+            tickPlayersBuffer.clear();
         }
     }
 
@@ -344,31 +375,49 @@ public final class EntityCullingModule implements Listener {
         double restoreMaxDistSq = restoreMaxDist * restoreMaxDist;
 
         int size = hidden.size();
+        if (size == 0) {
+            restoreOffsets.remove(playerId);
+            return;
+        }
         int start = Math.floorMod(restoreOffsets.getOrDefault(playerId, 0), size);
-        int seen = 0;
-        int processed = 0;
+        UUID[] snapshot = hidden.toArray(new UUID[0]);
+        int total = snapshot.length;
+        int restored = 0;
+        int keptBeforeStop = 0;
+        boolean hitShowCap = false;
 
-        for (UUID entityId : hidden) {
-            if (seen++ < start) {
-                continue;
-            }
-            if (processed >= MAX_RESTORED_PER_PLAYER) {
-                break;
-            }
-            processed++;
+        for (int offset = 0; offset < total; offset++) {
+            UUID entityId = snapshot[(start + offset) % total];
             Entity entity = world.getEntity(entityId);
             if (entity == null) {
                 entity = Bukkit.getEntity(entityId);
                 if (entity != null) {
                     restoreForPlayer(player, entity, entityId, hidden, now);
+                    restored++;
                 } else if (hidden.remove(entityId)) {
                     removeReverseWatcher(entityId, playerId);
+                    markPendingShowOnReload(entityId, playerId);
                     clearToggleTimestamp(playerId, entityId);
+                }
+                if (hidden.contains(entityId)) {
+                    keptBeforeStop++;
+                }
+                if (restored >= MAX_RESTORED_PER_PLAYER) {
+                    hitShowCap = true;
+                    break;
                 }
                 continue;
             }
             if (!entity.isValid() || entity.isDead() || isExcluded(entity)) {
                 restoreForPlayer(player, entity, entityId, hidden, now);
+                restored++;
+                if (hidden.contains(entityId)) {
+                    keptBeforeStop++;
+                }
+                if (restored >= MAX_RESTORED_PER_PLAYER) {
+                    hitShowCap = true;
+                    break;
+                }
                 continue;
             }
 
@@ -376,18 +425,32 @@ public final class EntityCullingModule implements Listener {
             double dy = (entity.getY() + entity.getHeight() * 0.5D) - eyeY;
             double dz = entity.getZ() - eyeZ;
             double distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq <= safetyDistanceSquared) {
+            boolean shouldReveal = distSq <= safetyDistanceSquared
+                    || !shouldHide(dx, dy, dz, dirX, dirY, dirZ,
+                            restoreMaxDistSq, safetyDistanceSquared, showThreshold);
+            if (shouldReveal) {
                 restoreForPlayer(player, entity, entityId, hidden, now);
-                continue;
+                restored++;
             }
-            if (!shouldHide(dx, dy, dz, dirX, dirY, dirZ,
-                    restoreMaxDistSq, safetyDistanceSquared, showThreshold)) {
-                restoreForPlayer(player, entity, entityId, hidden, now);
+            if (hidden.contains(entityId)) {
+                keptBeforeStop++;
+            }
+            if (restored >= MAX_RESTORED_PER_PLAYER) {
+                hitShowCap = true;
+                break;
             }
         }
 
         int remaining = hidden.size();
-        restoreOffsets.put(playerId, remaining == 0 ? 0 : (start + processed) % remaining);
+        if (remaining == 0 || !hitShowCap) {
+            restoreOffsets.remove(playerId);
+        } else {
+            restoreOffsets.put(playerId, nextRestoreOffset(start, keptBeforeStop, remaining));
+        }
+    }
+
+    static int nextRestoreOffset(int start, int kept, int remaining) {
+        return remaining <= 0 ? 0 : Math.floorMod(start + kept, remaining);
     }
 
     static double hideFovThreshold(double configuredThreshold) {
@@ -425,7 +488,7 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void pruneToggleTimestamps(long now) {
-        if (now - lastTogglePrune < TOGGLE_PRUNE_INTERVAL_NANOS) {
+        if (toggleTimestampsByPlayer.isEmpty() || now - lastTogglePrune < TOGGLE_PRUNE_INTERVAL_NANOS) {
             return;
         }
         lastTogglePrune = now;
@@ -435,9 +498,6 @@ public final class EntityCullingModule implements Listener {
                     && now - ts.getValue() > staleCutoff);
             return entry.getValue().isEmpty();
         });
-        if (exclusionCache.size() > EXCLUSION_CACHE_LIMIT) {
-            exclusionCache.clear();
-        }
     }
 
     private void clearToggleTimestamp(UUID playerId, UUID entityId) {
@@ -473,33 +533,23 @@ public final class EntityCullingModule implements Listener {
     }
 
     private boolean isExcluded(Entity entity) {
-        UUID entityId = entity.getUniqueId();
-        long now = System.nanoTime();
-        ExclusionEntry entry = exclusionCache.get(entityId);
-        if (entry == null) {
-            entry = new ExclusionEntry();
-            exclusionCache.put(entityId, entry);
-        } else if (now - entry.checkedAt < EXCLUSION_TTL_NANOS) {
-            return entry.excluded;
-        }
-        entry.excluded = computeExcluded(entity);
-        entry.checkedAt = now;
-        return entry.excluded;
+        return tickExclusionCache.computeIfAbsent(entity.getUniqueId(), ignored -> computeExcluded(entity));
     }
 
     private boolean computeExcluded(Entity entity) {
         if (!(entity instanceof LivingEntity living) || entity instanceof Player
                 || entity instanceof ArmorStand || entity instanceof Boss || entity instanceof NPC
-                || entity.isGlowing() || entity.isPersistent() || entity.isInsideVehicle()) {
-            return true;
-        }
-        if (living.customName() != null || living.isLeashed() || !entity.isEmpty()) {
+                || entity.isGlowing() || entity.isPersistent() || entity.isInsideVehicle()
+                || !entity.isEmpty() || living.isLeashed()) {
             return true;
         }
         if (living instanceof Tameable tameable && tameable.isTamed()) {
             return true;
         }
-        return living instanceof Mob mob && mob.getTarget() != null;
+        if (living instanceof Mob mob && mob.getTarget() != null) {
+            return true;
+        }
+        return living.customName() != null;
     }
 
     private void hideForPlayer(Player player, Entity entity, Set<UUID> hidden, long now) {
@@ -508,6 +558,7 @@ public final class EntityCullingModule implements Listener {
         if (!hidden.add(entityId)) {
             return;
         }
+        clearPendingShowOnReload(entityId, playerId);
         playersByHiddenEntity.computeIfAbsent(entityId, ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
         try {
             player.hideEntity(plugin, entity);
@@ -524,6 +575,7 @@ public final class EntityCullingModule implements Listener {
 
     private void restoreForPlayer(Player player, Entity entity, UUID entityId, Set<UUID> hidden, long now) {
         UUID playerId = player.getUniqueId();
+        clearPendingShowOnReload(entityId, playerId);
         if (!hidden.contains(entityId)) {
             return;
         }
@@ -541,11 +593,19 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void noteFailure(String action, UUID entityId, Throwable failure, long total) {
-        if (total != 1 && total % 100 != 0) {
+        long now = System.nanoTime();
+        long last = lastFailureLogNanos.get();
+        if (total <= FAILURE_IMMEDIATE_LOGS) {
+            lastFailureLogNanos.set(now);
+            plugin.getLogger().warning("Entity culling could not " + action + " entity " + entityId
+                    + " (" + total + " failures so far): " + failure.getMessage());
             return;
         }
-        plugin.getLogger().warning("Entity culling could not " + action + " entity " + entityId
-                + " (" + total + " failures so far): " + failure.getMessage());
+        if ((last == Long.MIN_VALUE || now - last >= FAILURE_LOG_COOLDOWN_NANOS)
+                && lastFailureLogNanos.compareAndSet(last, now)) {
+            plugin.getLogger().warning("Entity culling could not " + action + " entity " + entityId
+                    + " (" + total + " failures so far): " + failure.getMessage());
+        }
     }
 
     private void restoreForPlayer(Player player) {
@@ -570,6 +630,7 @@ public final class EntityCullingModule implements Listener {
             if (entity == null) {
                 if (hidden.remove(entityId)) {
                     removeReverseWatcher(entityId, playerId);
+                    markPendingShowOnReload(entityId, playerId);
                     clearToggleTimestamp(playerId, entityId);
                 }
                 continue;
@@ -601,8 +662,39 @@ public final class EntityCullingModule implements Listener {
         });
     }
 
+    private void markPendingShowOnReload(UUID entityId, UUID playerId) {
+        if (pendingShowOnReload.size() >= PENDING_SHOW_LIMIT && !pendingShowOnReload.containsKey(entityId)) {
+            prunePendingShowOnReload();
+        }
+        if (pendingShowOnReload.size() < PENDING_SHOW_LIMIT || pendingShowOnReload.containsKey(entityId)) {
+            pendingShowOnReload.computeIfAbsent(entityId, ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
+        }
+    }
+
+    private void clearPendingShowOnReload(UUID entityId, UUID playerId) {
+        pendingShowOnReload.computeIfPresent(entityId, (ignored, watchers) -> {
+            watchers.remove(playerId);
+            return watchers.isEmpty() ? null : watchers;
+        });
+    }
+
+    private void clearPlayerPendingShow(UUID playerId) {
+        pendingShowOnReload.entrySet().removeIf(entry -> {
+            entry.getValue().remove(playerId);
+            return entry.getValue().isEmpty();
+        });
+    }
+
+    private void prunePendingShowOnReload() {
+        pendingShowOnReload.entrySet().removeIf(entry -> {
+            entry.getValue().removeIf(playerId -> Bukkit.getPlayer(playerId) == null);
+            return entry.getValue().isEmpty();
+        });
+    }
+
     private void clearPlayerHiddenState(UUID playerId) {
         toggleTimestampsByPlayer.remove(playerId);
+        clearPlayerPendingShow(playerId);
         Set<UUID> removed = hiddenEntitiesByPlayer.remove(playerId);
         if (removed != null) {
             for (UUID entityId : Set.copyOf(removed)) {
@@ -644,6 +736,32 @@ public final class EntityCullingModule implements Listener {
         restoreForPlayer(event.getPlayer());
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityTarget(EntityTargetLivingEntityEvent event) {
+        if (event.getTarget() == null || playersByHiddenEntity.isEmpty()) {
+            return;
+        }
+        Entity entity = event.getEntity();
+        if (playersByHiddenEntity.containsKey(entity.getUniqueId())) {
+            releaseHiddenEntity(entity, true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntityDamageByEntity(EntityDamageByEntityEvent event) {
+        if (playersByHiddenEntity.isEmpty()) {
+            return;
+        }
+        Entity damager = event.getDamager();
+        if (playersByHiddenEntity.containsKey(damager.getUniqueId())) {
+            releaseHiddenEntity(damager, true);
+        }
+        Entity victim = event.getEntity();
+        if (playersByHiddenEntity.containsKey(victim.getUniqueId())) {
+            releaseHiddenEntity(victim, true);
+        }
+    }
+
     @EventHandler(priority = EventPriority.NORMAL)
     public void onEntityDeath(EntityDeathEvent event) {
         releaseHiddenEntity(event.getEntity(), true);
@@ -653,7 +771,7 @@ public final class EntityCullingModule implements Listener {
     public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
         Entity entity = event.getEntity();
         if (entity instanceof LivingEntity && !(entity instanceof Player) && !(entity instanceof ArmorStand)) {
-            releaseHiddenEntity(entity, false);
+            releaseHiddenEntity(entity, true);
         }
     }
 
@@ -666,12 +784,36 @@ public final class EntityCullingModule implements Listener {
             if (!(entity instanceof LivingEntity) || entity instanceof Player || entity instanceof ArmorStand) {
                 continue;
             }
-            releaseHiddenEntity(entity, false);
+            releaseHiddenEntity(entity, true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onEntitiesLoad(EntitiesLoadEvent event) {
+        if (pendingShowOnReload.isEmpty()) {
+            return;
+        }
+        for (Entity entity : event.getEntities()) {
+            Set<UUID> watchers = pendingShowOnReload.remove(entity.getUniqueId());
+            if (watchers == null || watchers.isEmpty()) {
+                continue;
+            }
+            for (UUID playerId : watchers) {
+                Player player = Bukkit.getPlayer(playerId);
+                if (player != null && player.isOnline()) {
+                    try {
+                        player.showEntity(plugin, entity);
+                    } catch (RuntimeException | LinkageError failure) {
+                        showFailures.increment();
+                    }
+                }
+            }
         }
     }
 
     private void releaseHiddenEntity(Entity entity, boolean sendShowPacket) {
         UUID entityId = entity.getUniqueId();
+        pendingShowOnReload.remove(entityId);
         Set<UUID> watchers = playersByHiddenEntity.remove(entityId);
         if (watchers == null || watchers.isEmpty()) {
             return;
@@ -701,24 +843,27 @@ public final class EntityCullingModule implements Listener {
             return 0;
         }
         int before = hiddenEntitiesByPlayer.size() + playersByHiddenEntity.size()
-                + inspectionCursors.size() + toggleTimestampsByPlayer.size()
-                + restoreOffsets.size() + exclusionCache.size();
+                + pendingShowOnReload.size() + inspectionCursors.size()
+                + toggleTimestampsByPlayer.size() + restoreOffsets.size();
         if (!enabled) {
             restoreAllEntities();
         }
-        hiddenEntitiesByPlayer.entrySet().removeIf(entry -> {
+        List<UUID> stalePlayers = new ArrayList<>();
+        for (Map.Entry<UUID, Set<UUID>> entry : hiddenEntitiesByPlayer.entrySet()) {
             if (entry.getValue().isEmpty() || Bukkit.getPlayer(entry.getKey()) == null) {
-                for (UUID entityId : Set.copyOf(entry.getValue())) {
-                    removeReverseWatcher(entityId, entry.getKey());
-                }
-                return true;
+                stalePlayers.add(entry.getKey());
             }
-            return false;
-        });
+        }
+        for (UUID playerId : stalePlayers) {
+            clearPlayerHiddenState(playerId);
+            inspectionCursors.remove(playerId);
+            restoreOffsets.remove(playerId);
+        }
         playersByHiddenEntity.entrySet().removeIf(entry -> {
             entry.getValue().removeIf(playerId -> !hiddenEntitiesByPlayer.containsKey(playerId));
             return entry.getValue().isEmpty();
         });
+        prunePendingShowOnReload();
         long now = System.nanoTime();
         long staleCutoffNanos = TOGGLE_COOLDOWN_NANOS * 2L;
         toggleTimestampsByPlayer.entrySet().removeIf(entry -> {
@@ -731,12 +876,9 @@ public final class EntityCullingModule implements Listener {
         });
         inspectionCursors.keySet().removeIf(playerId -> Bukkit.getPlayer(playerId) == null);
         restoreOffsets.keySet().removeIf(playerId -> Bukkit.getPlayer(playerId) == null);
-        if (exclusionCache.size() > EXCLUSION_CACHE_LIMIT) {
-            exclusionCache.clear();
-        }
         int after = hiddenEntitiesByPlayer.size() + playersByHiddenEntity.size()
-                + inspectionCursors.size() + toggleTimestampsByPlayer.size()
-                + restoreOffsets.size() + exclusionCache.size();
+                + pendingShowOnReload.size() + inspectionCursors.size()
+                + toggleTimestampsByPlayer.size() + restoreOffsets.size();
         return Math.max(0, before - after);
     }
 
@@ -756,29 +898,16 @@ public final class EntityCullingModule implements Listener {
     }
 
     public Map<UUID, Set<UUID>> getHiddenEntitiesSnapshot() {
-        long now = System.nanoTime();
-        Map<UUID, Set<UUID>> cached = snapshotCache;
-        if (cached != null && now - snapshotCacheAt < SNAPSHOT_TTL_NANOS) {
-            return cached;
-        }
         Map<UUID, Set<UUID>> snapshot = new HashMap<>();
         for (Map.Entry<UUID, Set<UUID>> entry : hiddenEntitiesByPlayer.entrySet()) {
             snapshot.put(entry.getKey(), Set.copyOf(entry.getValue()));
         }
-        Map<UUID, Set<UUID>> result = Collections.unmodifiableMap(snapshot);
-        snapshotCache = result;
-        snapshotCacheAt = now;
-        return result;
+        return Collections.unmodifiableMap(snapshot);
     }
 
     private static final class PlayerScanCursor {
         private int chunkIndex;
         private int entityIndex;
         private UUID lastEntityId;
-    }
-
-    private static final class ExclusionEntry {
-        private boolean excluded;
-        private long checkedAt;
     }
 }

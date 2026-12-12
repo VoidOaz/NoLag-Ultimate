@@ -252,7 +252,7 @@ public final class NlacLagGuard {
         }
 
         long overdueNanos() {
-            return Math.max(TimeUnit.MILLISECONDS.toNanos(250L), stallNanos / 2L);
+            return Math.max(TimeUnit.MILLISECONDS.toNanos(1_500L), stallNanos);
         }
     }
 }

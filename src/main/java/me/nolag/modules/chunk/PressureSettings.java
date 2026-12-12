@@ -23,6 +23,7 @@ record PressureSettings(
         long prefetchCooldownMillis
 ) {
     static final int MAX_PRESSURE_LEVEL = 8;
+    static final long MIN_CONTROL_INTERVAL_TICKS = 5L;
 
     static final boolean DEFAULT_ENABLED = true;
     static final boolean DEFAULT_ENABLE_PREFETCH = false;
@@ -73,7 +74,8 @@ record PressureSettings(
         return new PressureSettings(
                 config.getBoolean("chunk-optimizer.enabled", DEFAULT_ENABLED),
                 config.getBoolean("chunk-optimizer.enable-prefetch", DEFAULT_ENABLE_PREFETCH),
-                positiveLong(config, "chunk-optimizer.control-interval-ticks", DEFAULT_CONTROL_INTERVAL_TICKS),
+                Math.max(MIN_CONTROL_INTERVAL_TICKS,
+                        positiveLong(config, "chunk-optimizer.control-interval-ticks", DEFAULT_CONTROL_INTERVAL_TICKS)),
                 Math.max(0, config.getInt("chunk-optimizer.reclaim-after-cycles", DEFAULT_RECLAIM_AFTER_CYCLES)),
                 Math.max(0, config.getInt("chunk-optimizer.increase-cooldown-cycles", DEFAULT_INCREASE_COOLDOWN_CYCLES)),
                 Math.max(1, Math.min(MAX_PRESSURE_LEVEL,

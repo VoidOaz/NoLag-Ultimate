@@ -1,8 +1,13 @@
 package me.nolag.modules.item;
 
+import org.bukkit.enchantments.Enchantment;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ItemExpiryModuleTest {
 
@@ -29,5 +34,29 @@ class ItemExpiryModuleTest {
     void defaultLifetimeMatchesVanilla() {
         assertEquals(300, ItemExpiryModule.DEFAULT_LIFETIME_SECONDS);
         assertEquals(ItemExpiryModule.VANILLA_LIFETIME_SECONDS, ItemExpiryModule.getVanillaLifetimeSeconds());
+    }
+
+    @Test
+    void mergedExpiryUsesEarlierTimestampSoFarmsCannotExtendLifetimes() {
+        assertEquals(1_000L, ItemExpiryModule.computeMergedExpiry(5_000L, 1_000L));
+        assertEquals(1_000L, ItemExpiryModule.computeMergedExpiry(1_000L, 5_000L));
+    }
+
+    @Test
+    void initialExpirySubtractsTicksLivedAndRespectsVanillaDespawnGrace() {
+        long now = 100_000L;
+        assertEquals(now + 300_000L - 10_000L + 5_000L,
+                ItemExpiryModule.computeInitialExpiryMillis(now, 300, 200));
+        assertEquals(now + 60_000L - 5_000L,
+                ItemExpiryModule.computeInitialExpiryMillis(now, 60, 100));
+    }
+
+    @Test
+    void curseOnlyEnchantmentsDoNotProtectItemsWhileBeneficialEnchantsDo() {
+        assertFalse(ItemExpiryModule.hasNonCurseEnchantments(List.of()));
+        assertFalse(ItemExpiryModule.hasNonCurseEnchantments(
+                List.of(Enchantment.BINDING_CURSE, Enchantment.VANISHING_CURSE)));
+        assertTrue(ItemExpiryModule.hasNonCurseEnchantments(
+                List.of(Enchantment.VANISHING_CURSE, Enchantment.UNBREAKING)));
     }
 }

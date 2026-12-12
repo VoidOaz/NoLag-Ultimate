@@ -39,7 +39,19 @@ public final class TntCommand implements SubCommand {
     }
 
     @Override
+    public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length == 2) {
+            return List.of("status");
+        }
+        return List.of();
+    }
+
+    @Override
     public void execute(CommandContext ctx, String[] args) {
+        if (args.length > 1 && !"status".equalsIgnoreCase(args[1])) {
+            ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
+            return;
+        }
         TNTProtectionModule module = plugin.getTntModule();
         if (module == null) {
             ctx.prefixed("&cTNT protection is unavailable on this server.");

@@ -1,8 +1,13 @@
 package me.nolag.modules.redstone;
 
+import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Tag;
 
 public final class RedstoneMaterials {
+
+    private static final int[] MACHINE_WEIGHTS = buildMachineWeights();
+    private static final boolean[] SUPPRESSIBLE = buildSuppressibleTable();
 
     private RedstoneMaterials() {
     }
@@ -11,41 +16,112 @@ public final class RedstoneMaterials {
         if (material == null) {
             return 0;
         }
-        return switch (material) {
-            case PISTON, STICKY_PISTON -> 5;
-            case OBSERVER -> 4;
-            case REPEATER, COMPARATOR -> 3;
-            case REDSTONE_TORCH, REDSTONE_WALL_TORCH -> 3;
-            case TARGET, REDSTONE_LAMP, NOTE_BLOCK -> 2;
-            case DISPENSER, DROPPER -> 2;
-            case LEVER, STONE_BUTTON, OAK_BUTTON, SPRUCE_BUTTON, BIRCH_BUTTON, JUNGLE_BUTTON,
-                 ACACIA_BUTTON, CHERRY_BUTTON, DARK_OAK_BUTTON, MANGROVE_BUTTON, BAMBOO_BUTTON,
-                 CRIMSON_BUTTON, WARPED_BUTTON, POLISHED_BLACKSTONE_BUTTON,
-                 STONE_PRESSURE_PLATE, OAK_PRESSURE_PLATE, SPRUCE_PRESSURE_PLATE,
-                 BIRCH_PRESSURE_PLATE, JUNGLE_PRESSURE_PLATE, ACACIA_PRESSURE_PLATE,
-                 CHERRY_PRESSURE_PLATE, DARK_OAK_PRESSURE_PLATE, MANGROVE_PRESSURE_PLATE,
-                 BAMBOO_PRESSURE_PLATE, CRIMSON_PRESSURE_PLATE, WARPED_PRESSURE_PLATE,
-                 POLISHED_BLACKSTONE_PRESSURE_PLATE, LIGHT_WEIGHTED_PRESSURE_PLATE,
-                 HEAVY_WEIGHTED_PRESSURE_PLATE -> 2;
-            case TRIPWIRE_HOOK, DAYLIGHT_DETECTOR, SCULK_SENSOR, CALIBRATED_SCULK_SENSOR,
-                 LECTERN, REDSTONE_WIRE, REDSTONE_BLOCK, HOPPER -> 1;
-            case POWERED_RAIL, ACTIVATOR_RAIL, DETECTOR_RAIL -> 1;
-            default -> 0;
-        };
+        return MACHINE_WEIGHTS[material.ordinal()];
     }
 
     public static boolean isSuppressible(Material material) {
         if (material == null) {
             return false;
         }
-        return switch (material) {
-            case REDSTONE_WIRE,
-                 REPEATER,
-                 COMPARATOR,
-                 OBSERVER,
-                 REDSTONE_TORCH,
-                 REDSTONE_WALL_TORCH -> true;
-            default -> false;
-        };
+        return SUPPRESSIBLE[material.ordinal()];
+    }
+
+    private static int[] buildMachineWeights() {
+        int[] weights = new int[Material.values().length];
+
+        setWeight(weights, Material.PISTON, 5);
+        setWeight(weights, Material.STICKY_PISTON, 5);
+
+        setWeight(weights, Material.OBSERVER, 4);
+
+        setWeight(weights, Material.REPEATER, 3);
+        setWeight(weights, Material.COMPARATOR, 3);
+        setWeight(weights, Material.REDSTONE_TORCH, 3);
+        setWeight(weights, Material.REDSTONE_WALL_TORCH, 3);
+
+        setWeight(weights, Material.TARGET, 2);
+        setWeight(weights, Material.REDSTONE_LAMP, 2);
+        setWeight(weights, Material.NOTE_BLOCK, 2);
+        setWeight(weights, Material.DISPENSER, 2);
+        setWeight(weights, Material.DROPPER, 2);
+        setWeight(weights, Material.LEVER, 2);
+
+        setWeightByName(weights, "CRAFTER", 2);
+        setWeightByName(weights, "COPPER_BULB", 2);
+        setWeightByName(weights, "EXPOSED_COPPER_BULB", 2);
+        setWeightByName(weights, "WEATHERED_COPPER_BULB", 2);
+        setWeightByName(weights, "OXIDIZED_COPPER_BULB", 2);
+        setWeightByName(weights, "WAXED_COPPER_BULB", 2);
+        setWeightByName(weights, "WAXED_EXPOSED_COPPER_BULB", 2);
+        setWeightByName(weights, "WAXED_WEATHERED_COPPER_BULB", 2);
+        setWeightByName(weights, "WAXED_OXIDIZED_COPPER_BULB", 2);
+        setWeightByName(weights, "PALE_OAK_BUTTON", 2);
+        setWeightByName(weights, "PALE_OAK_PRESSURE_PLATE", 2);
+
+        if (Bukkit.getServer() != null) {
+            try {
+                for (Material button : Tag.BUTTONS.getValues()) {
+                    setWeight(weights, button, 2);
+                }
+                for (Material plate : Tag.PRESSURE_PLATES.getValues()) {
+                    setWeight(weights, plate, 2);
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+
+        for (Material material : Material.values()) {
+            String name = material.name();
+            if ((name.endsWith("_BUTTON") || name.endsWith("_PRESSURE_PLATE"))
+                    && weights[material.ordinal()] == 0) {
+                weights[material.ordinal()] = 2;
+            }
+        }
+
+        setWeight(weights, Material.TRIPWIRE_HOOK, 1);
+        setWeight(weights, Material.DAYLIGHT_DETECTOR, 1);
+        setWeight(weights, Material.SCULK_SENSOR, 1);
+        setWeightByName(weights, "CALIBRATED_SCULK_SENSOR", 1);
+        setWeight(weights, Material.LECTERN, 1);
+        setWeight(weights, Material.REDSTONE_WIRE, 1);
+        setWeight(weights, Material.REDSTONE_BLOCK, 1);
+        setWeight(weights, Material.HOPPER, 1);
+        setWeight(weights, Material.POWERED_RAIL, 1);
+        setWeight(weights, Material.ACTIVATOR_RAIL, 1);
+        setWeight(weights, Material.DETECTOR_RAIL, 1);
+
+        return weights;
+    }
+
+    private static boolean[] buildSuppressibleTable() {
+        boolean[] table = new boolean[Material.values().length];
+        setSuppressible(table, Material.REDSTONE_WIRE);
+        setSuppressible(table, Material.REPEATER);
+        setSuppressible(table, Material.COMPARATOR);
+        setSuppressible(table, Material.OBSERVER);
+        setSuppressible(table, Material.REDSTONE_TORCH);
+        setSuppressible(table, Material.REDSTONE_WALL_TORCH);
+        setSuppressible(table, Material.PISTON);
+        setSuppressible(table, Material.STICKY_PISTON);
+        return table;
+    }
+
+    private static void setWeight(int[] weights, Material material, int weight) {
+        if (material != null) {
+            weights[material.ordinal()] = weight;
+        }
+    }
+
+    private static void setWeightByName(int[] weights, String materialName, int weight) {
+        Material matched = Material.matchMaterial(materialName);
+        if (matched != null) {
+            weights[matched.ordinal()] = weight;
+        }
+    }
+
+    private static void setSuppressible(boolean[] table, Material material) {
+        if (material != null) {
+            table[material.ordinal()] = true;
+        }
     }
 }

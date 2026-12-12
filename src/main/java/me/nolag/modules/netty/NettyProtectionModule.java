@@ -22,10 +22,8 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
-import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -254,15 +252,12 @@ public final class NettyProtectionModule implements Listener {
         earlyStageInjector.shutdown();
         clearConnectionSlotTracking();
         unprotectedChannels.clear();
-        List<Future<?>> pending = new ArrayList<>();
         for (GuardRegistration registration : activeChannels.values()) {
-            pending.add(injector.uninjectChannel(registration.channel(), registration.handler()));
+            injector.uninjectChannel(registration.channel(), registration.handler());
         }
         activeChannels.clear();
         resetIpTrackingState();
         quittingChannels.clear();
-
-        awaitPending(pending, 1);
     }
 
     private void resetIpTrackingState() {
@@ -279,20 +274,6 @@ public final class NettyProtectionModule implements Listener {
         connectionSlotListeners.forEach((channel, listener) -> channel.closeFuture().removeListener(listener));
         connectionSlotListeners.clear();
         concurrentConnectionsPerIp.clear();
-    }
-
-    private void awaitPending(List<Future<?>> futures, int timeoutSeconds) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
-        for (Future<?> future : futures) {
-            try {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) break;
-                future.await(remaining, TimeUnit.NANOSECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -320,17 +301,14 @@ public final class NettyProtectionModule implements Listener {
         ipBuckets.compute(hostAddress, (ip, bucket) -> {
             if (!enabled || resetGen != ipBucketResetGeneration.get()) {
                 accepted[0] = true;
-                if (bucket != null) {
-                    decrementTrackedIpBucketSlot();
-                }
-                return null;
+                return bucket;
             }
-            if (bucket == null) {
-                if (!reserveIpBucketSlot()) {
+            if (bucket == null || bucket.resetGeneration() != resetGen) {
+                if (bucket == null && !reserveIpBucketSlot()) {
                     capacityExceeded[0] = true;
                     return null;
                 }
-                bucket = new IpConnectionBucket(connectionBurstLimit, now);
+                bucket = new IpConnectionBucket(connectionBurstLimit, now, resetGen);
                 enqueueIpEviction(ip);
             }
             accepted[0] = bucket.tryConsume(connectionThrottlePerIpPerSecond, connectionBurstLimit, now);
@@ -801,7 +779,7 @@ public final class NettyProtectionModule implements Listener {
                         return currentBucket;
                     }
                     if (currentBucket.isExpired(now, IP_BUCKET_TTL_NANOS)) {
-                        decrementTrackedIpBucketSlot();
+                        decrementTrackedIfGenerationMatches(trackedIpBucketCount, currentBucket, resetGen);
                         return null;
                     }
                     return currentBucket;
@@ -873,7 +851,7 @@ public final class NettyProtectionModule implements Listener {
                     return bucket;
                 }
                 if (bucket.isExpired(now, ttlNanos)) {
-                    trackedCount.updateAndGet(current -> Math.max(0, current - 1));
+                    decrementTrackedIfGenerationMatches(trackedCount, bucket, expectedResetGen);
                     return null;
                 }
                 requeue[0] = true;
@@ -895,6 +873,13 @@ public final class NettyProtectionModule implements Listener {
 
     private void evictBoundedIpBuckets(long now) {
         long resetGen = ipBucketResetGeneration.get();
+        int tracked = trackedIpBucketCount.get();
+        if (resetGen == ipBucketResetGeneration.get() && tracked >= maxTrackedIps) {
+            int actualSize = ipBuckets.size();
+            if (actualSize < maxTrackedIps && resetGen == ipBucketResetGeneration.get()) {
+                trackedIpBucketCount.compareAndSet(tracked, actualSize);
+            }
+        }
         evictBoundedPass(
                 ipBuckets,
                 ipEvictionQueue,
@@ -927,6 +912,18 @@ public final class NettyProtectionModule implements Listener {
                 forceCleanupRunning.set(false);
             }
         }
+    }
+
+    static boolean decrementTrackedIfGenerationMatches(
+            AtomicInteger trackedCount,
+            IpConnectionBucket bucket,
+            long expectedResetGen
+    ) {
+        if (bucket == null || bucket.resetGeneration() != expectedResetGen) {
+            return false;
+        }
+        trackedCount.updateAndGet(current -> Math.max(0, current - 1));
+        return true;
     }
 
     static int evictBoundedPass(
@@ -973,7 +970,7 @@ public final class NettyProtectionModule implements Listener {
                     return bucket;
                 }
                 if (bucket.isExpired(now, ttlNanos) || !bucket.isRecentlyActive(now, recentActivityNanos)) {
-                    trackedCount.updateAndGet(current -> Math.max(0, current - 1));
+                    decrementTrackedIfGenerationMatches(trackedCount, bucket, expectedResetGen);
                     removed[0] = true;
                     return null;
                 }
@@ -1040,7 +1037,7 @@ public final class NettyProtectionModule implements Listener {
                     return bucket;
                 }
                 if (bucket.isExpired(now, ttlNanos)) {
-                    trackedCount.updateAndGet(current -> Math.max(0, current - 1));
+                    decrementTrackedIfGenerationMatches(trackedCount, bucket, expectedResetGen);
                     freedSlot[0] = true;
                     return null;
                 }
@@ -1251,12 +1248,22 @@ public final class NettyProtectionModule implements Listener {
     }
 
     static final class IpConnectionBucket {
+        private final long resetGeneration;
         private double tokens;
         private volatile long lastUpdate;
 
         IpConnectionBucket(int burstCapacity, long now) {
+            this(burstCapacity, now, 0L);
+        }
+
+        IpConnectionBucket(int burstCapacity, long now, long resetGeneration) {
+            this.resetGeneration = resetGeneration;
             this.tokens = burstCapacity;
             this.lastUpdate = now;
+        }
+
+        long resetGeneration() {
+            return resetGeneration;
         }
 
         synchronized boolean tryConsume(int ratePerSecond, int burstCapacity, long now) {

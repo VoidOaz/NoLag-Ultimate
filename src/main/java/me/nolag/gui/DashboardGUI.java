@@ -1,6 +1,7 @@
 package me.nolag.gui;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -8,20 +9,20 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import me.nolag.NoLag;
+import me.nolag.commands.WorldStatsCache;
 import me.nolag.modules.anticheat.AntiCheatModule;
 import me.nolag.modules.item.ItemExpiryModule;
 import me.nolag.performance.PerformanceImpactAnalyzer.SystemSample;
 import me.nolag.text.AdventureText;
-import me.nolag.tps.TPSMonitor;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.World;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
@@ -34,6 +35,7 @@ import net.kyori.adventure.text.format.TextDecoration;
 public final class DashboardGUI implements Listener {
 
     private static final Component GUI_TITLE = AdventureText.deserialize("&8NoLag Performance Dashboard");
+    private static final long OPEN_COOLDOWN_NANOS = 500_000_000L;
     private static final long REFRESH_COOLDOWN_NANOS = 500_000_000L;
 
     private static final int SLOT_NETTY = 10;
@@ -47,8 +49,13 @@ public final class DashboardGUI implements Listener {
     private static final int SLOT_RELOAD = 24;
     private static final int SLOT_DUPE = 26;
 
+    private static final int COOLDOWN_PRUNE_THRESHOLD = 512;
+
     private final NoLag plugin;
+    private final WorldStatsCache worldStatsCache = new WorldStatsCache();
+    private final Map<UUID, Long> lastOpenNanos = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastRefreshNanos = new ConcurrentHashMap<>();
+    private final Map<UUID, Inventory> openViewers = new ConcurrentHashMap<>();
     private volatile ItemStack cachedFillerItem;
 
     public static final class DashboardHolder implements InventoryHolder {
@@ -75,33 +82,60 @@ public final class DashboardGUI implements Listener {
         if (!player.hasPermission("nolag.dashboard")) {
             return;
         }
+        long now = System.nanoTime();
+        pruneStaleCooldowns(now);
+        if (!allowOpen(lastOpenNanos, player.getUniqueId(), now)) {
+            return;
+        }
         DashboardHolder holder = new DashboardHolder();
         Inventory inv = Bukkit.createInventory(holder, 27, GUI_TITLE);
         holder.setInventory(inv);
         fillBackground(inv);
         populateInventory(inv);
         player.openInventory(inv);
+        if (player.isOnline() && player.getOpenInventory().getTopInventory() == inv) {
+            openViewers.put(player.getUniqueId(), inv);
+        } else {
+            openViewers.remove(player.getUniqueId(), inv);
+        }
     }
 
     public void closeAll() {
+        lastOpenNanos.clear();
         lastRefreshNanos.clear();
+        if (openViewers.isEmpty()) {
+            return;
+        }
+        Map<UUID, Inventory> snapshot = new HashMap<>(openViewers);
+        openViewers.clear();
+
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
-        for (Player player : Bukkit.getOnlinePlayers()) {
+        boolean pluginActive = plugin.isEnabled();
+        for (Map.Entry<UUID, Inventory> entry : snapshot.entrySet()) {
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) {
+                continue;
+            }
+            Inventory expected = entry.getValue();
             if (folia) {
-                scheduler.runEntity(player, () -> closeIfDashboard(player));
-            } else {
-                closeIfDashboard(player);
+                if (pluginActive && scheduler != null) {
+                    scheduler.runEntity(player, () -> closeIfDashboard(player, expected));
+                }
+            } else if (Bukkit.isPrimaryThread()) {
+                closeIfDashboard(player, expected);
+            } else if (pluginActive && scheduler != null) {
+                scheduler.runEntity(player, () -> closeIfDashboard(player, expected));
             }
         }
     }
 
-    private void closeIfDashboard(Player player) {
+    private void closeIfDashboard(Player player, Inventory expectedInventory) {
         if (!player.isOnline()) {
             return;
         }
         Inventory topInventory = player.getOpenInventory().getTopInventory();
-        if (topInventory.getHolder() instanceof DashboardHolder) {
+        if (topInventory == expectedInventory && topInventory.getHolder() instanceof DashboardHolder) {
             player.closeInventory();
         }
     }
@@ -262,14 +296,11 @@ public final class DashboardGUI implements Listener {
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
         var chunkModule = plugin.getChunkModule();
-        int totalEntities = 0;
-        int totalChunks = 0;
-        if (!folia) {
-            for (World world : Bukkit.getWorlds()) {
-                totalEntities += TPSMonitor.getEntityCountSafe(world);
-                totalChunks += TPSMonitor.getLoadedChunkCount(world);
-            }
-        }
+        WorldStatsCache.Snapshot worldStats = folia ? null : worldStatsCache.snapshot();
+        String entitiesText = worldStats != null && worldStats.sampled()
+                ? Long.toString(worldStats.entities()) : "unavailable";
+        String chunksText = worldStats != null && worldStats.sampled()
+                ? Long.toString(worldStats.chunks()) : "unavailable";
         int onlinePlayers = Bukkit.getOnlinePlayers().size();
         List<String> worldLore = folia
                 ? List.of(
@@ -282,8 +313,8 @@ public final class DashboardGUI implements Listener {
                     "&8Global scans are disabled in Folia mode for thread safety"
                 )
                 : List.of(
-                    "&7Active Entities: &e" + totalEntities,
-                    "&7Loaded Chunks: &e" + totalChunks,
+                    "&7Active Entities: &e" + entitiesText,
+                    "&7Loaded Chunks: &e" + chunksText,
                     "&7Online Players: &a" + onlinePlayers,
                     "&7View Distance: &b" + (chunkModule != null ? chunkModule.getCurrentViewDistance() : 0),
                     "&7Simulation Distance: &b" + (chunkModule != null ? chunkModule.getCurrentSimulationDistance() : 0),
@@ -304,6 +335,11 @@ public final class DashboardGUI implements Listener {
                 ? String.format(Locale.ROOT, "%.2f ms", mspt) : "unavailable";
 
         var watcher = plugin.getPluginWatcherModule();
+        if (watcher != null) {
+            mspt = watcher.resolveServerMspt(mspt);
+            msptText = Double.isFinite(mspt) && mspt >= 0.0D
+                    ? String.format(Locale.ROOT, "%.2f ms", mspt) : "unavailable";
+        }
         List<Component> pluginLore = new ArrayList<>();
         pluginLore.add(AdventureText.deserialize("&7Server TPS: &b" + tpsText));
         pluginLore.add(AdventureText.deserialize("&7Server MSPT: &b" + msptText));
@@ -317,7 +353,7 @@ public final class DashboardGUI implements Listener {
         } else {
             boolean timingsAvailable = watcher.isTimingsAvailable();
             if (!timingsAvailable) {
-                pluginLore.add(AdventureText.deserialize("&cTimings unavailable; MSPT estimates are off"));
+                pluginLore.add(AdventureText.deserialize("&cListener profiling off; listener time is n/a"));
             }
             var profiles = watcher.getTopLaggingPlugins();
             if (profiles.isEmpty()) {
@@ -326,7 +362,7 @@ public final class DashboardGUI implements Listener {
                 for (int i = 0; i < Math.min(4, profiles.size()); i++) {
                     var profile = profiles.get(i);
                     String impact = timingsAvailable
-                            ? "&e~" + String.format(Locale.ROOT, "%.2f", profile.msptImpact()) + " ms"
+                            ? "&e~" + String.format(Locale.ROOT, "%.2f", profile.msptImpact()) + " ms listener"
                             : "&8n/a";
                     String activity = timingsAvailable
                             ? "&8| &b" + String.format(Locale.ROOT, "%.1f%%", profile.activityPercent())
@@ -421,40 +457,33 @@ public final class DashboardGUI implements Listener {
             return;
         }
 
-        var scheduler = plugin.getSchedulerAdapter();
-        if (scheduler == null) {
-            notifyDashboardUnavailable(player);
+        if (!plugin.isEnabled() || !player.isOnline()
+                || player.getOpenInventory().getTopInventory() != topInventory
+                || !player.hasPermission("nolag.dashboard")) {
             return;
         }
 
-        var handle = scheduler.runEntityLater(player, () -> {
-            Inventory currentTop = player.getOpenInventory().getTopInventory();
-            if (!player.isOnline() || currentTop != topInventory
-                    || !player.hasPermission("nolag.dashboard")) return;
+        openViewers.putIfAbsent(player.getUniqueId(), topInventory);
 
-            if (isRefreshSlot(slot)) {
-                if (!allowRefresh(player)) {
-                    return;
-                }
-                refreshSlot(topInventory, slot);
+        if (isRefreshSlot(slot)) {
+            if (!allowRefresh(player)) {
                 return;
             }
+            refreshSlot(topInventory, slot);
+            return;
+        }
 
-            if (slot == SLOT_ITEM_EXPIRY) {
-                var itemModule = plugin.getItemExpiryModule();
-                String itemPrefix = plugin.getConfig().getString("messages.prefix", "&8[&6NoLag&8] &r");
-                player.sendMessage(AdventureText.prefixed(itemPrefix,
-                        "&eItem Expiry System: " + (itemModule != null && itemModule.isEnabled() ? "&aActive" : "&cDisabled")
-                        + " &8| &7Timer: &e" + (itemModule != null
-                        ? itemModule.getConfiguredLifetimeSeconds()
-                        : ItemExpiryModule.getVanillaLifetimeSeconds()) + "s"
-                        + " &8| &7Tracked: &b" + (itemModule != null ? itemModule.getTrackedItemCount() : 0) + " items"));
-            } else if (slot == SLOT_RELOAD) {
-                handleReloadClick(player);
-            }
-        }, () -> notifyDashboardUnavailable(player), 1L);
-        if (handle == null || handle.isCancelled()) {
-            notifyDashboardUnavailable(player);
+        if (slot == SLOT_ITEM_EXPIRY) {
+            var itemModule = plugin.getItemExpiryModule();
+            String itemPrefix = plugin.getMessageSettings().prefix();
+            player.sendMessage(AdventureText.prefixed(itemPrefix,
+                    "&eItem Expiry System: " + (itemModule != null && itemModule.isEnabled() ? "&aActive" : "&cDisabled")
+                    + " &8| &7Timer: &e" + (itemModule != null
+                    ? itemModule.getConfiguredLifetimeSeconds()
+                    : ItemExpiryModule.getVanillaLifetimeSeconds()) + "s"
+                    + " &8| &7Tracked: &b" + (itemModule != null ? itemModule.getTrackedItemCount() : 0) + " items"));
+        } else if (slot == SLOT_RELOAD) {
+            handleReloadClick(player, topInventory);
         }
     }
 
@@ -466,37 +495,66 @@ public final class DashboardGUI implements Listener {
 
     private boolean allowRefresh(Player player) {
         long now = System.nanoTime();
-        Long previous = lastRefreshNanos.put(player.getUniqueId(), now);
-        return previous == null || now - previous >= REFRESH_COOLDOWN_NANOS;
+        pruneStaleCooldowns(now);
+        return allowCooldown(lastRefreshNanos, player.getUniqueId(), now, REFRESH_COOLDOWN_NANOS);
     }
 
-    private void handleReloadClick(Player player) {
+    private void pruneStaleCooldowns(long nowNanos) {
+        if (lastOpenNanos.size() > COOLDOWN_PRUNE_THRESHOLD) {
+            lastOpenNanos.entrySet().removeIf(entry ->
+                    !openViewers.containsKey(entry.getKey())
+                            && nowNanos - entry.getValue() >= OPEN_COOLDOWN_NANOS);
+        }
+        if (lastRefreshNanos.size() > COOLDOWN_PRUNE_THRESHOLD) {
+            lastRefreshNanos.entrySet().removeIf(entry ->
+                    !openViewers.containsKey(entry.getKey())
+                            && nowNanos - entry.getValue() >= REFRESH_COOLDOWN_NANOS);
+        }
+    }
+
+    static boolean allowOpen(Map<UUID, Long> timestamps, UUID playerId, long nowNanos) {
+        return allowCooldown(timestamps, playerId, nowNanos, OPEN_COOLDOWN_NANOS);
+    }
+
+    static boolean allowRefresh(Map<UUID, Long> timestamps, UUID playerId, long nowNanos) {
+        return allowCooldown(timestamps, playerId, nowNanos, REFRESH_COOLDOWN_NANOS);
+    }
+
+    private static boolean allowCooldown(Map<UUID, Long> timestamps, UUID playerId, long nowNanos, long cooldownNanos) {
+        if (timestamps == null || playerId == null) {
+            return false;
+        }
+        boolean[] allowed = new boolean[1];
+        timestamps.compute(playerId, (id, previous) -> {
+            if (previous == null || nowNanos - previous >= cooldownNanos) {
+                allowed[0] = true;
+                return nowNanos;
+            }
+            return previous;
+        });
+        return allowed[0];
+    }
+
+    private void handleReloadClick(Player player, Inventory expectedTopInventory) {
+        var messages = plugin.getMessageSettings();
         if (!player.hasPermission("nolag.reload")) {
-            String denyPrefix = plugin.getConfig().getString("messages.prefix", "&8[&6NoLag&8] &r");
-            player.sendMessage(AdventureText.prefixed(denyPrefix,
-                    plugin.getConfig().getString("messages.no-permission", "&cYou do not have permission to reload!")));
+            player.sendMessage(AdventureText.prefixed(messages.prefix(), messages.noPermission()));
             return;
         }
-        player.closeInventory();
+        var scheduler = plugin.getSchedulerAdapter();
+        if (scheduler != null && plugin.isEnabled()) {
+            scheduler.runEntityLater(player, () -> closeIfDashboard(player, expectedTopInventory), null, 1L);
+        }
         plugin.reloadPluginConfigAsync(success -> {
             if (!plugin.isEnabled() || !player.isOnline()) {
                 return;
             }
-            String reloadedPrefix = plugin.getConfig().getString("messages.prefix", "&8[&6NoLag&8] &r");
+            var refreshedMessages = plugin.getMessageSettings();
             String msg = success
-                    ? plugin.getConfig().getString("messages.reload-success", "&aConfiguration successfully reloaded!")
+                    ? refreshedMessages.reloadSuccess()
                     : "&cConfiguration reload failed or is already in progress. Check server logs.";
-            player.sendMessage(AdventureText.prefixed(reloadedPrefix, msg));
+            player.sendMessage(AdventureText.prefixed(refreshedMessages.prefix(), msg));
         });
-    }
-
-    private void notifyDashboardUnavailable(Player player) {
-        if (!player.isOnline()) {
-            return;
-        }
-        String prefix = plugin.getConfig().getString("messages.prefix", "&8[&6NoLag&8] &r");
-        player.sendMessage(AdventureText.prefixed(prefix,
-                "&cDashboard actions are unavailable right now. Please try again."));
     }
 
     @EventHandler
@@ -514,8 +572,21 @@ public final class DashboardGUI implements Listener {
     }
 
     @EventHandler
+    public void onInventoryClose(InventoryCloseEvent event) {
+        Inventory closedInventory = event.getInventory();
+        if (closedInventory.getHolder() instanceof DashboardHolder) {
+            UUID playerId = event.getPlayer().getUniqueId();
+            openViewers.remove(playerId, closedInventory);
+            lastRefreshNanos.remove(playerId);
+        }
+    }
+
+    @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
-        lastRefreshNanos.remove(event.getPlayer().getUniqueId());
+        UUID playerId = event.getPlayer().getUniqueId();
+        openViewers.remove(playerId);
+        lastOpenNanos.remove(playerId);
+        lastRefreshNanos.remove(playerId);
     }
 
     private static ItemStack createItem(Material material, String name, List<String> lore) {

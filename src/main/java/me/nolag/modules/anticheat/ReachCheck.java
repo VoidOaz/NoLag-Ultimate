@@ -62,10 +62,11 @@ import java.util.logging.Logger;
 public final class ReachCheck implements Listener {
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
     private static final long TICK_NANOS = TimeUnit.MILLISECONDS.toNanos(50L);
-    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long ATTACK_PACKET_MAX_AGE_NANOS = TimeUnit.MILLISECONDS.toNanos(650L);
     private static final long TARGET_RING_EXPIRY_NANOS = TimeUnit.SECONDS.toNanos(5L);
     private static final long TARGET_RING_PRUNE_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long TARGET_SNAPSHOT_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(35L);
+    private static final double TARGET_SNAPSHOT_FAST_DELTA_SQ = 0.04D;
     private static final int TARGET_HISTORY_CAPACITY = 16;
     private static final int TARGET_RING_SOFT_MAX = 256;
     private static final int TARGET_RING_EVICT_BATCH = 64;
@@ -80,7 +81,6 @@ public final class ReachCheck implements Listener {
     private static final int PENDING_ATTACK_CAPACITY = 16;
     private static final int PING_SAMPLE_COUNT = 5;
     private static final int MIN_PING_SAMPLES = 3;
-    private static final int FALLBACK_PING_MILLIS = 60;
     private static final int GROSS_CANCEL_MAX_PING = 150;
     private static final double DEFAULT_GROSS_REACH_MARGIN = 1.5D;
     private static final double DEFAULT_BASE_REACH = 3.05D;
@@ -102,16 +102,13 @@ public final class ReachCheck implements Listener {
     private final Logger logger;
     private final Map<UUID, PlayerData> playerData = new ConcurrentHashMap<>();
     private final Map<UUID, TargetHistoryRing> targetSnapshots = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<UUID> targetSnapshotOrder = new ConcurrentLinkedQueue<>();
     private final Map<UUID, Long> recentCombatVictims = new ConcurrentHashMap<>();
     private final AtomicLong detections = new AtomicLong();
     private final AtomicLong kicks = new AtomicLong();
     private final AtomicLong lastTargetPruneNanos = new AtomicLong(Long.MIN_VALUE);
     private volatile Settings settings = Settings.disabled();
     private volatile boolean enabled;
-
-    public ReachCheck(NoLag plugin) {
-        this(plugin, new NlacNettyBridge(plugin), new NlacLagGuard());
-    }
 
     ReachCheck(NoLag plugin, NlacNettyBridge nettyBridge, NlacLagGuard lagGuard) {
         this.scheduler = plugin.getSchedulerAdapter();
@@ -139,6 +136,7 @@ public final class ReachCheck implements Listener {
         for (PlayerData data : playerData.values()) retire(data);
         playerData.clear();
         targetSnapshots.clear();
+        targetSnapshotOrder.clear();
         recentCombatVictims.clear();
         lastTargetPruneNanos.set(Long.MIN_VALUE);
     }
@@ -274,24 +272,62 @@ public final class ReachCheck implements Listener {
         if (data == null || !data.active || event.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK) return;
         long now = System.nanoTime();
         long graceUntil = data.graceUntilNanos;
-        if ((graceUntil != Long.MIN_VALUE && now - graceUntil < 0L) || lagGuard.shouldSuppress(now)) return;
+        boolean inGrace = graceUntil != Long.MIN_VALUE && now - graceUntil < 0L;
+        if (inGrace || lagGuard.shouldSuppress(now)) return;
         Entity victim = event.getEntity();
         if (!victim.getWorld().equals(attacker.getWorld())) return;
-        if (isBypassed(attacker, data)
+        if (victim instanceof org.bukkit.entity.ComplexEntityPart || victim instanceof org.bukkit.entity.EnderDragon) {
+            return;
+        }
+        if (attacker.hasPermission(BYPASS_PERMISSION)
                 || attacker.getGameMode() == GameMode.CREATIVE
                 || attacker.getGameMode() == GameMode.SPECTATOR) {
             return;
         }
-        PlayerSnapshot source = createPlayerSnapshot(data, attacker);
-        if (source.pingMillis() > GROSS_CANCEL_MAX_PING) return;
-        double distance = distanceToBox(source.eyeX(), source.eyeY(), source.eyeZ(),
-                createTargetSnapshot(victim));
-        double legalReach = source.baseReach() + settings.distanceTolerance();
-        if (distance <= legalReach + settings.grossReachMargin()) {
+        boolean mounted = attacker.getVehicle() != null || victim.getVehicle() != null;
+        if (mounted) {
+            return;
+        }
+        int pingMillis = data.pingMillis(Math.max(0, Math.min(1000, attacker.getPing())));
+        if (pingMillis > GROSS_CANCEL_MAX_PING) return;
+
+        Location eye = attacker.getEyeLocation();
+        double baseReach = resolveBaseReach(attacker);
+        TargetSnapshot liveTarget = createTargetSnapshot(victim);
+        long rewindNanos = Math.min(settings.rewindMaxNanos(),
+                TimeUnit.MILLISECONDS.toNanos(pingMillis + 150L));
+        List<TargetSnapshot> candidates = collectRewoundSnapshots(liveTarget, now, rewindNanos);
+        double nearestDistance = Double.MAX_VALUE;
+        for (int i = 0, size = candidates.size(); i < size; i++) {
+            nearestDistance = Math.min(nearestDistance,
+                    distanceToBox(eye.getX(), eye.getY(), eye.getZ(), candidates.get(i)));
+        }
+        double velocitySlack = Math.min(0.35D,
+                Math.hypot(liveTarget.velocityX(), liveTarget.velocityZ()) * (pingMillis / 50.0D + 1.0D));
+        double legalReach = baseReach + settings.distanceTolerance() + velocitySlack;
+        if (!shouldCancelGrossReach(nearestDistance, legalReach, settings.grossReachMargin(), pingMillis)) {
             return;
         }
         event.setCancelled(true);
         handleAttack(data, attacker, victim, now);
+    }
+
+    static boolean shouldCancelGrossReach(double nearestRewoundDistance,
+                                          double legalReach,
+                                          double grossReachMargin,
+                                          int pingMillis) {
+        if (!Double.isFinite(nearestRewoundDistance) || !Double.isFinite(legalReach)
+                || !Double.isFinite(grossReachMargin) || pingMillis > GROSS_CANCEL_MAX_PING) {
+            return false;
+        }
+        return nearestRewoundDistance > legalReach + grossReachMargin;
+    }
+
+    private double resolveBaseReach(Player player) {
+        AttributeInstance interactionRange = getInteractionRange(player);
+        double configuredReach = settings.baseReach();
+        double attributeReach = interactionRange == null ? configuredReach : interactionRange.getValue();
+        return clamp(Math.max(configuredReach, attributeReach), configuredReach, 16.0D);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -318,14 +354,8 @@ public final class ReachCheck implements Listener {
         if (!isEnabled() || !event.hasChangedPosition()) return;
         Player player = event.getPlayer();
         UUID playerId = player.getUniqueId();
-        Long combatAt = recentCombatVictims.get(playerId);
-        if (combatAt != null) {
-            if (System.nanoTime() - combatAt <= COMBAT_SNAPSHOT_WINDOW_NANOS) {
-                recordTargetSnapshot(createTargetSnapshot(player));
-            } else {
-                recentCombatVictims.remove(playerId, combatAt);
-            }
-        }
+        long now = System.nanoTime();
+        maybeRecordCombatVictimSnapshot(player, playerId, event.getFrom(), event.getTo(), now);
         PlayerData data = playerData.get(playerId);
         if (data != null) {
             updateMovementSnapshot(data);
@@ -338,7 +368,7 @@ public final class ReachCheck implements Listener {
         Player player = event.getPlayer();
         PlayerData data = playerData.get(player.getUniqueId());
         if (!current(data)
-                || isBypassed(player, data)
+                || player.hasPermission(BYPASS_PERMISSION)
                 || player.getGameMode() == GameMode.SPECTATOR
                 || player.getGameMode() == GameMode.CREATIVE) {
             return;
@@ -350,15 +380,23 @@ public final class ReachCheck implements Listener {
     public void onEntityMove(EntityMoveEvent event) {
         if (!isEnabled() || recentCombatVictims.isEmpty() || !event.hasChangedPosition()) return;
         LivingEntity entity = event.getEntity();
-        UUID entityId = entity.getUniqueId();
-        Long combatAt = recentCombatVictims.get(entityId);
+        maybeRecordCombatVictimSnapshot(entity, entity.getUniqueId(), event.getFrom(), event.getTo(), System.nanoTime());
+    }
+
+    private void maybeRecordCombatVictimSnapshot(Entity target, UUID targetId, Location from, Location to, long now) {
+        Long combatAt = recentCombatVictims.get(targetId);
         if (combatAt == null) return;
-        long now = System.nanoTime();
-        if (now - combatAt <= COMBAT_SNAPSHOT_WINDOW_NANOS) {
-            recordTargetSnapshot(createTargetSnapshot(entity));
-        } else {
-            recentCombatVictims.remove(entityId, combatAt);
+        if (now - combatAt > COMBAT_SNAPSHOT_WINDOW_NANOS) {
+            recentCombatVictims.remove(targetId, combatAt);
+            return;
         }
+        TargetHistoryRing ring = targetSnapshots.get(targetId);
+        if (ring != null && now - ring.lastUpdatedNanos() < TARGET_SNAPSHOT_MIN_INTERVAL_NANOS
+                && from.getWorld() == to.getWorld()
+                && from.distanceSquared(to) < TARGET_SNAPSHOT_FAST_DELTA_SQ) {
+            return;
+        }
+        recordTargetSnapshot(createTargetSnapshot(target));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -375,6 +413,7 @@ public final class ReachCheck implements Listener {
         if (!event.isCancelled()) return;
         PlayerData data = playerData.get(event.getPlayer().getUniqueId());
         if (data != null) {
+            data.lastKickCancelled = true;
             data.enforcementScheduled.set(false);
         }
     }
@@ -400,7 +439,7 @@ public final class ReachCheck implements Listener {
             retire(data);
             return;
         }
-        if (isBypassed(player, data)
+        if (player.hasPermission(BYPASS_PERMISSION)
                 || player.getGameMode() == GameMode.SPECTATOR
                 || player.getGameMode() == GameMode.CREATIVE) {
             data.movementSnapshot = null;
@@ -425,18 +464,8 @@ public final class ReachCheck implements Listener {
         if (data.violationLevel.get() > 0) decayViolationLevel(data, now);
     }
 
-    private boolean isBypassed(Player player, PlayerData data) {
-        long now = System.nanoTime();
-        long cachedAt = data.bypassCheckedAtNanos;
-        if (cachedAt == Long.MIN_VALUE || now - cachedAt > BYPASS_CACHE_NANOS) {
-            data.bypass = player.hasPermission(BYPASS_PERMISSION);
-            data.bypassCheckedAtNanos = now;
-        }
-        return data.bypass;
-    }
-
     private void captureAttackSnapshots(PlayerData data, AttackSample attack, Player attacker, Entity target) {
-        if (!current(data) || !attacker.isOnline() || isBypassed(attacker, data)
+        if (!current(data) || !attacker.isOnline() || attacker.hasPermission(BYPASS_PERMISSION)
                 || attacker.getGameMode() == GameMode.CREATIVE
                 || attacker.getGameMode() == GameMode.SPECTATOR) {
             return;
@@ -456,20 +485,10 @@ public final class ReachCheck implements Listener {
         UUID targetId = target.getUniqueId();
         UUID targetWorldId = target.getWorld().getUID();
         AtomicBoolean completed = new AtomicBoolean();
-        Runnable evaluateFromRingFallback = () -> {
-            if (!completed.compareAndSet(false, true)) return;
-            TargetHistoryRing ring = targetSnapshots.get(targetId);
-            if (ring == null) return;
-            TargetSnapshot fallback = ring.latestInWorld(targetWorldId);
-            if (fallback == null) return;
-            long captureSkew = Math.max(0L, Math.abs(source.capturedAtNanos() - fallback.capturedAtNanos()));
-            if (captureSkew <= TimeUnit.MILLISECONDS.toNanos(300L)) {
-                evaluateAttack(data, attack, source, fallback, captureSkew);
-            }
-        };
+        Runnable fallback = () -> evaluateAttackFromHistory(data, attack, source, targetId, targetWorldId, completed);
         SchedulerAdapter.TaskHandle targetTask = scheduler.runEntity(target, () -> {
             if (!current(data) || !target.isValid()) {
-                evaluateFromRingFallback.run();
+                fallback.run();
                 return;
             }
             if (!completed.compareAndSet(false, true)) return;
@@ -479,9 +498,22 @@ public final class ReachCheck implements Listener {
             if (captureSkew <= TimeUnit.MILLISECONDS.toNanos(250L)) {
                 evaluateAttack(data, attack, source, victim, captureSkew);
             }
-        }, evaluateFromRingFallback);
+        }, fallback);
         if (targetTask == null || targetTask.isCancelled()) {
-            evaluateFromRingFallback.run();
+            fallback.run();
+        }
+    }
+
+    private void evaluateAttackFromHistory(PlayerData data, AttackSample attack, PlayerSnapshot source,
+                                           UUID targetId, UUID targetWorldId, AtomicBoolean completed) {
+        if (!completed.compareAndSet(false, true)) return;
+        TargetHistoryRing ring = targetSnapshots.get(targetId);
+        if (ring == null) return;
+        TargetSnapshot fallback = ring.latestInWorld(targetWorldId);
+        if (fallback == null) return;
+        long captureSkew = Math.max(0L, Math.abs(source.capturedAtNanos() - fallback.capturedAtNanos()));
+        if (captureSkew <= TimeUnit.MILLISECONDS.toNanos(300L)) {
+            evaluateAttack(data, attack, source, fallback, captureSkew);
         }
     }
 
@@ -586,7 +618,7 @@ public final class ReachCheck implements Listener {
             data.lastAttackAtNanos = now;
         }
         if (verdict.weight() <= 0) return;
-        if (!registerViolation(data, verdict.check(), verdict.weight(), attacker,
+        if (!registerViolation(data, verdict.check(), verdict.weight(), verdict.rawFailure(), attacker,
                 verdict.distance(), verdict.limit(), System.nanoTime())) {
             return;
         }
@@ -666,8 +698,10 @@ public final class ReachCheck implements Listener {
 
     private void recordTargetSnapshot(TargetSnapshot snapshot) {
         long now = snapshot.capturedAtNanos();
-        targetSnapshots.computeIfAbsent(snapshot.uniqueId(), ignored -> new TargetHistoryRing())
-                .record(snapshot);
+        targetSnapshots.computeIfAbsent(snapshot.uniqueId(), key -> {
+            targetSnapshotOrder.add(key);
+            return new TargetHistoryRing();
+        }).record(snapshot);
 
         long lastPrune = lastTargetPruneNanos.get();
         boolean overSoftMax = targetSnapshots.size() > TARGET_RING_SOFT_MAX;
@@ -690,16 +724,18 @@ public final class ReachCheck implements Listener {
         if (excess <= 0) return;
 
         int targetRemove = Math.min(excess, TARGET_RING_EVICT_BATCH);
-        List<Map.Entry<UUID, Long>> candidates = new ArrayList<>(targetSnapshots.size());
-        for (Map.Entry<UUID, TargetHistoryRing> entry : targetSnapshots.entrySet()) {
-            if (!entry.getKey().equals(snapshot.uniqueId())) {
-                candidates.add(Map.entry(entry.getKey(), entry.getValue().lastUpdatedNanos()));
-            }
-        }
-        candidates.sort((a, b) -> Long.compare(now - b.getValue(), now - a.getValue()));
         int removed = 0;
-        for (int i = 0; i < candidates.size() && removed < targetRemove; i++) {
-            if (targetSnapshots.remove(candidates.get(i).getKey()) != null) {
+        int probes = Math.min(targetSnapshotOrder.size() + 8, TARGET_RING_SOFT_MAX * 2);
+        while (removed < targetRemove && probes-- > 0) {
+            UUID key = targetSnapshotOrder.poll();
+            if (key == null) break;
+            if (key.equals(snapshot.uniqueId())) {
+                targetSnapshotOrder.add(key);
+                continue;
+            }
+            TargetHistoryRing ring = targetSnapshots.get(key);
+            if (ring == null) continue;
+            if (targetSnapshots.remove(key, ring)) {
                 removed++;
             }
         }
@@ -914,11 +950,19 @@ public final class ReachCheck implements Listener {
         double targetSpeed = Math.hypot(target.velocityX(), target.velocityZ());
         double distanceIncrease = distance - previous.distance();
         return attackerSpeed > 0.22D && targetSpeed > 0.24D
-                && distanceIncrease > 0.55D && distance > 2.75D;
+                && distanceIncrease > 0.70D && distance > 3.05D;
     }
 
-    private boolean registerViolation(PlayerData data, String check, int weight, PlayerSnapshot attacker,
-                                      double distance, double legalReach, long now) {
+    static boolean shouldAllowKick(boolean rawReachFailure, int updatedViolationLevel,
+                                   int kickViolationLevel, double distance, double legalReach) {
+        if (updatedViolationLevel < kickViolationLevel) {
+            return false;
+        }
+        return rawReachFailure || (Double.isFinite(distance) && Double.isFinite(legalReach) && distance > legalReach);
+    }
+
+    private boolean registerViolation(PlayerData data, String check, int weight, boolean rawReachFailure,
+                                      PlayerSnapshot attacker, double distance, double legalReach, long now) {
         if (!current(data) || data.enforcementScheduled.get()) return false;
         if (lagGuard.shouldSuppress(now)) {
             data.staticAimCount.set(0);
@@ -939,13 +983,18 @@ public final class ReachCheck implements Listener {
             }
             data.lastViolationNanos = now;
             data.lastCleanDecayNanos = now;
-            updated = data.violationLevel.updateAndGet(value -> Math.min(100, value + Math.max(1, weight)));
+            int maxHeuristicCap = rawReachFailure || !currentSettings.kickEnabled()
+                    ? 100
+                    : Math.max(1, currentSettings.kickViolationLevel() - 1);
+            updated = data.violationLevel.updateAndGet(value ->
+                    Math.min(maxHeuristicCap, Math.min(100, value + Math.max(1, weight))));
             if (updated >= currentSettings.alertViolationLevel()
                     && (data.lastAlertNanos == Long.MIN_VALUE || now - data.lastAlertNanos >= ALERT_COOLDOWN_NANOS)) {
                 data.lastAlertNanos = now;
                 shouldAlert = true;
             }
-            if (currentSettings.kickEnabled() && updated >= currentSettings.kickViolationLevel()
+            if (currentSettings.kickEnabled()
+                    && shouldAllowKick(rawReachFailure, updated, currentSettings.kickViolationLevel(), distance, legalReach)
                     && data.enforcementScheduled.compareAndSet(false, true)) {
                 shouldKick = true;
             }
@@ -1013,9 +1062,12 @@ public final class ReachCheck implements Listener {
             }
             boolean kicked = false;
             try {
+                data.lastKickCancelled = false;
                 data.player.kick(reason);
-                kicks.incrementAndGet();
-                kicked = true;
+                if (!data.lastKickCancelled) {
+                    kicks.incrementAndGet();
+                    kicked = true;
+                }
             } finally {
                 if (!kicked) {
                     data.enforcementScheduled.set(false);
@@ -1400,8 +1452,7 @@ public final class ReachCheck implements Listener {
         private volatile UUID previousTargetForAim;
         private volatile double previousAimTargetX;
         private volatile double previousAimTargetZ;
-        private volatile boolean bypass;
-        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
+        private volatile boolean lastKickCancelled;
 
         private PlayerData(Player player) {
             this.player = player;
@@ -1500,7 +1551,7 @@ public final class ReachCheck implements Listener {
             long[] copy;
             synchronized (pingLock) {
                 if (pingSampleCount < MIN_PING_SAMPLES) {
-                    return Math.min(1000, Math.max(apiPing, FALLBACK_PING_MILLIS));
+                    return Math.min(1000, Math.max(0, apiPing));
                 }
                 copy = Arrays.copyOf(pingSamples, pingSampleCount);
             }

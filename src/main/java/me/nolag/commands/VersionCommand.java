@@ -5,6 +5,8 @@ import me.nolag.platform.PlatformDetector;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 
+import java.util.logging.Level;
+
 public final class VersionCommand implements SubCommand {
 
     private final NoLag plugin;
@@ -31,33 +33,19 @@ public final class VersionCommand implements SubCommand {
             try {
                 mcVersion = Bukkit.getBukkitVersion();
             } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.FINE, "Failed to read Bukkit version", exception);
                 mcVersion = "unknown";
             }
         }
         String platformName = PlatformDetector.getPlatformName(PlatformDetector.detect());
         Component message = ctx.prefixedMessage("&7NoLag-Ultimate Version &a")
-                .append(Component.text(pluginVersion()))
+                .append(Component.text(Chat.pluginVersion(plugin)))
                 .append(Component.newline())
-                .append(ctx.prefixedMessage("&7Running on Minecraft &b"))
+                .append(ctx.message("&7Running on Minecraft &b"))
                 .append(Component.text(mcVersion))
                 .append(ctx.message(" &7("))
                 .append(Component.text(platformName))
                 .append(ctx.message("&7)"));
         ctx.send(message);
-    }
-
-    private String pluginVersion() {
-        try {
-            String version = plugin.getPluginMeta().getVersion();
-            if (version != null && !version.isBlank()) {
-                return version;
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-        }
-        try {
-            return plugin.getDescription().getVersion();
-        } catch (RuntimeException exception) {
-            return "unknown";
-        }
     }
 }

@@ -39,7 +39,19 @@ public final class ArmorStandCommand implements SubCommand {
     }
 
     @Override
+    public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length == 2) {
+            return List.of("status");
+        }
+        return List.of();
+    }
+
+    @Override
     public void execute(CommandContext ctx, String[] args) {
+        if (args.length > 1 && !"status".equalsIgnoreCase(args[1])) {
+            ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
+            return;
+        }
         ArmorStandModule module = plugin.getArmorStandModule();
         if (module == null) {
             ctx.prefixed("&cThe Armor Stand limiter is unavailable on this server.");

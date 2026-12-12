@@ -95,7 +95,7 @@ final class MobSnapshot {
                 : null;
         this.mainHandDropChance = equipment != null ? equipment.getItemInMainHandDropChance() : 0.085F;
         this.stackHealth = stackHealth;
-        this.attributes = Map.copyOf(attributes);
+        this.attributes = (attributes == null || attributes.isEmpty()) ? Map.of() : Map.copyOf(attributes);
         this.originalName = originalName;
         this.originalNameVisible = originalNameVisible;
     }
@@ -141,7 +141,7 @@ final class MobSnapshot {
         if (mainHand != null) {
             EntityEquipment targetEquipment = target.getEquipment();
             if (targetEquipment != null) {
-                targetEquipment.setItemInMainHand(mainHand.clone());
+                targetEquipment.setItemInMainHand(mainHand);
                 if (target instanceof Mob) {
                     targetEquipment.setItemInMainHandDropChance(mainHandDropChance);
                 }

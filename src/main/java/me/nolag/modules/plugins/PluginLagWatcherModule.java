@@ -14,9 +14,13 @@ import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.RegisteredListener;
 import org.bukkit.plugin.TimedRegisteredListener;
 
+import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -32,9 +36,15 @@ public final class PluginLagWatcherModule {
     private static final int MIN_SAMPLING_INTERVAL_TICKS = 20;
     private static final int MAX_SAMPLING_INTERVAL_TICKS = 1_200;
     private static final long HANDLER_LIST_CACHE_NANOS = 5_000_000_000L;
-    private static final int LISTENER_GROWTH_ALERT = 25;
-    private static final int LISTENER_COUNT_ALERT = 80;
-    private static final int LISTENER_GROWTH_STREAK_ALERT = 3;
+
+    private static final long DEFAULT_LEAK_WINDOW_SECONDS = 180L;
+    private static final int DEFAULT_LEAK_MIN_GROWTH = 20;
+    private static final int DEFAULT_LEAK_MIN_COUNT = 80;
+    private static final int DEFAULT_LEAK_MIN_INCREASING_SAMPLES = 4;
+
+    private static final boolean HAS_GET_CURRENT_TICK = hasMethod(Bukkit.class, "getCurrentTick");
+    private static final boolean HAS_ADVENTURE_PLAYER_SEND = hasMethod(Player.class, "sendMessage", Component.class);
+    private static final boolean HAS_PLUGIN_META = hasMethod(Plugin.class, "getPluginMeta");
 
     private final NoLag plugin;
     private volatile boolean enabled = true;
@@ -46,21 +56,32 @@ public final class PluginLagWatcherModule {
     private volatile long alertCooldownNanos = 60_000_000_000L;
     private volatile int samplingIntervalTicks = 60;
     private volatile String inspectCommand = "/nolag plugins";
+
+    private volatile long listenerLeakWindowNanos = DEFAULT_LEAK_WINDOW_SECONDS * 1_000_000_000L;
+    private volatile int listenerLeakMinGrowth = DEFAULT_LEAK_MIN_GROWTH;
+    private volatile int listenerLeakMinCount = DEFAULT_LEAK_MIN_COUNT;
+    private volatile int listenerLeakMinIncreasingSamples = DEFAULT_LEAK_MIN_INCREASING_SAMPLES;
+
     private volatile boolean timingsAvailable;
     private volatile boolean timingsUnavailableWarned;
+    private volatile boolean sparkAvailable;
     private final AtomicLong analysisCycles = new AtomicLong();
     private final AtomicBoolean samplingInProgress = new AtomicBoolean();
     private volatile long lastAnalysisTimestamp;
     private volatile long lastSampleNanos;
+    private volatile int lastSampleTick = -1;
     private TaskHandle monitorTask;
     private final ConcurrentMap<String, PluginMetrics> metricsMap = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, Long> lastAlertTimestamps = new ConcurrentHashMap<>();
+    private final ConcurrentMap<AlertKey, Long> lastAlertTimestamps = new ConcurrentHashMap<>();
     private final Set<String> warnedKeys = ConcurrentHashMap.newKeySet();
 
-    private final Object listenerIndexLock = new Object();
-    private final IdentityHashMap<RegisteredListener, Long> lastTimedListenerNanos = new IdentityHashMap<>();
+    private final IdentityHashMap<RegisteredListener, TimedEntry> lastTimedListenerNanos = new IdentityHashMap<>();
+    private final IdentityHashMap<Plugin, ListenerCounter> listenerCountScratch = new IdentityHashMap<>();
+    private final Set<String> presentPluginNameScratch = new HashSet<>(64);
     private List<HandlerList> handlerListCache;
     private long handlerListCacheNanos;
+    private long lastListenerInventoryNanos = Long.MIN_VALUE;
+    private long timedSweepGeneration;
 
     public PluginLagWatcherModule(NoLag plugin) {
         this.plugin = plugin;
@@ -97,6 +118,17 @@ public final class PluginLagWatcherModule {
         String configuredCommand = cfg.getString("features.plugin-lag-watcher.inspect-command", "/nolag plugins");
         inspectCommand = (configuredCommand == null || configuredCommand.isBlank())
                 ? "/nolag plugins" : configuredCommand.trim();
+
+        long leakWindowSeconds = Math.max(30L, Math.min(1_800L,
+                cfg.getLong("features.plugin-lag-watcher.listener-leak.window-seconds", DEFAULT_LEAK_WINDOW_SECONDS)));
+        listenerLeakWindowNanos = leakWindowSeconds * 1_000_000_000L;
+        listenerLeakMinGrowth = Math.max(5, Math.min(500,
+                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-growth", DEFAULT_LEAK_MIN_GROWTH)));
+        listenerLeakMinCount = Math.max(10, Math.min(2_000,
+                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-count", DEFAULT_LEAK_MIN_COUNT)));
+        listenerLeakMinIncreasingSamples = Math.max(2, Math.min(30,
+                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-increasing-samples",
+                        DEFAULT_LEAK_MIN_INCREASING_SAMPLES)));
     }
 
     public synchronized void start() {
@@ -106,9 +138,11 @@ public final class PluginLagWatcherModule {
         if (!enabled) {
             return;
         }
+        sparkAvailable = detectSpark();
         Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
-        refreshPluginIndex(plugins);
-        if (!inspectRegisteredListeners(plugins)) {
+        boolean stayActive = inspectRegisteredListeners(plugins, System.nanoTime());
+        if (!stayActive) {
+            stop();
             return;
         }
         var scheduler = plugin.getSchedulerAdapter();
@@ -140,16 +174,18 @@ public final class PluginLagWatcherModule {
         analysisCycles.set(0L);
         lastAnalysisTimestamp = 0L;
         lastSampleNanos = 0L;
+        lastSampleTick = -1;
         timingsAvailable = false;
-        timingsUnavailableWarned = false;
         warnedKeys.clear();
         metricsMap.clear();
         lastAlertTimestamps.clear();
-        synchronized (listenerIndexLock) {
-            lastTimedListenerNanos.clear();
-            handlerListCache = null;
-            handlerListCacheNanos = 0L;
-        }
+        lastTimedListenerNanos.clear();
+        handlerListCache = null;
+        handlerListCacheNanos = 0L;
+        lastListenerInventoryNanos = Long.MIN_VALUE;
+        timedSweepGeneration = 0L;
+        listenerCountScratch.clear();
+        presentPluginNameScratch.clear();
     }
 
     private void cancelTasks() {
@@ -167,34 +203,16 @@ public final class PluginLagWatcherModule {
         return timingsAvailable;
     }
 
+    public boolean isSparkAvailable() {
+        return sparkAvailable;
+    }
+
     public long getAnalysisCycles() {
         return analysisCycles.get();
     }
 
     public long getLastAnalysisTimestamp() {
         return lastAnalysisTimestamp;
-    }
-
-    private void refreshPluginIndex(Plugin[] plugins) {
-        Set<String> presentPluginNames = ConcurrentHashMap.newKeySet(plugins.length);
-        for (Plugin candidate : plugins) {
-            if (candidate == null || candidate == plugin) {
-                continue;
-            }
-            String pluginName = candidate.getName();
-            presentPluginNames.add(pluginName);
-            PluginMetrics metrics = metricsMap.get(pluginName);
-            if (metrics == null || metrics.plugin != candidate) {
-                metrics = new PluginMetrics(candidate);
-                metricsMap.put(pluginName, metrics);
-            }
-            if (!candidate.isEnabled()) {
-                metrics.resetForDisabled();
-            }
-        }
-
-        metricsMap.keySet().removeIf(name -> !presentPluginNames.contains(name));
-        lastAlertTimestamps.keySet().removeIf(name -> !presentPluginNames.contains(name));
     }
 
     private void analyzeAndCheckAlerts() {
@@ -205,6 +223,7 @@ public final class PluginLagWatcherModule {
             var worldModule = plugin.getWorldModule();
             if (worldModule != null && worldModule.shouldSuppressTransientTpsActions()) {
                 lastSampleNanos = 0L;
+                lastSampleTick = -1;
                 return;
             }
             var tpsMonitor = plugin.getTPSMonitor();
@@ -214,11 +233,16 @@ public final class PluginLagWatcherModule {
 
             long nowNanos = System.nanoTime();
             long previousSampleNanos = lastSampleNanos;
+            int previousSampleTick = lastSampleTick;
+            int currentTick = readCurrentTick();
+
             Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
-            refreshPluginIndex(plugins);
-            double currentTps = tpsMonitor.getTPS();
-            double currentMspt = tpsMonitor.getMSPT();
-            if (!inspectRegisteredListeners(plugins) || !isEnabled()) {
+            boolean stayActive = inspectRegisteredListeners(plugins, nowNanos);
+            if (!stayActive) {
+                stop();
+                return;
+            }
+            if (!isEnabled()) {
                 return;
             }
 
@@ -227,17 +251,27 @@ public final class PluginLagWatcherModule {
                     metrics.resetTimedSample();
                 }
                 lastSampleNanos = nowNanos;
+                lastSampleTick = currentTick;
                 return;
             }
 
             long elapsedNanos = nowNanos - previousSampleNanos;
             double windowMillis = elapsedNanos > 0L
                     ? elapsedNanos / 1_000_000.0 : samplingIntervalTicks * 50.0;
-            double actualWindowTicks = Math.max(1.0D, windowMillis / 50.0D);
+            double currentTps = tpsMonitor.getTPS();
+            double currentMspt = resolveServerMspt(tpsMonitor.getMSPT());
+            double actualWindowTicks = resolveActualWindowTicks(
+                    previousSampleTick, currentTick, windowMillis, currentTps);
             lastSampleNanos = nowNanos;
+            lastSampleTick = currentTick;
             long cycle = analysisCycles.incrementAndGet();
             lastAnalysisTimestamp = System.currentTimeMillis();
             double alertThreshold = msptAlertThreshold;
+
+            long leakWindow = listenerLeakWindowNanos;
+            int minGrowth = listenerLeakMinGrowth;
+            int minCount = listenerLeakMinCount;
+            int minIncreasing = listenerLeakMinIncreasingSamples;
 
             for (Plugin other : plugins) {
                 if (!isEnabled()) {
@@ -251,37 +285,51 @@ public final class PluginLagWatcherModule {
                     continue;
                 }
                 metrics.rollWindow(actualWindowTicks, windowMillis);
+                metrics.recordListenerTrendSample(nowNanos, leakWindow);
                 if (cycle < 2L) {
                     continue;
                 }
-                try {
-                    double msptImpact = metrics.getEstimatedMspt();
-                    int listenerCount = metrics.getListenerCount();
-                    if (timingsAvailable && msptImpact >= alertThreshold) {
-                        String reason = String.format(Locale.ROOT, "High estimated tick execution time (~%.2f ms MSPT)", msptImpact);
-                        triggerAlert(other, "High MSPT Usage", msptImpact, currentTps, currentMspt, reason);
-                        continue;
-                    }
-                    if (timingsAvailable && currentTps < 18.0 && metrics.getActivityPercent() >= 20.0
-                            && msptImpact >= alertThreshold * 0.5) {
-                        String reason = String.format(Locale.ROOT, "Frequent listener activity (%.1f%% activity) while server TPS is dropping", metrics.getActivityPercent());
-                        triggerAlert(other, "Lag Spike Contributor", msptImpact, currentTps, currentMspt, reason);
-                        continue;
-                    }
-                    int growthStreak = metrics.updateListenerGrowthStreak(LISTENER_GROWTH_ALERT);
-                    if (growthStreak >= LISTENER_GROWTH_STREAK_ALERT && listenerCount > LISTENER_COUNT_ALERT) {
-                        String reason = String.format(Locale.ROOT,
-                                "Sustained event listener growth (%d active listeners, +%d new for %d cycles)",
-                                listenerCount, metrics.getListenerGrowth(), growthStreak);
-                        triggerAlert(other, "Suspected Listener Leak", msptImpact, currentTps, currentMspt, reason);
-                    }
-                } finally {
-                    metrics.commitListenerBaseline();
+                double msptImpact = metrics.getEstimatedMspt();
+                int listenerCount = metrics.getListenerCount();
+                if (timingsAvailable && msptImpact >= alertThreshold) {
+                    String reason = String.format(Locale.ROOT,
+                            "High listener execution time (~%.2f ms/tick; tasks and commands excluded)", msptImpact);
+                    triggerAlert(other, "High Listener Time", msptImpact, currentTps, currentMspt, reason);
+                } else if (timingsAvailable && currentTps < 18.0 && metrics.getActivityPercent() >= 20.0
+                        && msptImpact >= alertThreshold * 0.5) {
+                    String reason = String.format(Locale.ROOT,
+                            "Frequent listener time (%.1f%% of window) while server TPS is dropping",
+                            metrics.getActivityPercent());
+                    triggerAlert(other, "Listener Lag Contributor", msptImpact, currentTps, currentMspt, reason);
+                }
+                ListenerTrendResult trend = metrics.evaluateListenerLeakTrend(
+                        nowNanos, leakWindow, minGrowth, minCount, minIncreasing);
+                if (trend != null) {
+                    String reason = String.format(Locale.ROOT,
+                            "Sustained listener growth over %ds (%d active listeners, +%d net growth across %d steps)",
+                            leakWindow / 1_000_000_000L, listenerCount, trend.netGrowth(), trend.increasingSteps());
+                    triggerAlert(other, "Suspected Listener Leak", msptImpact, currentTps, currentMspt, reason);
                 }
             }
         } finally {
             samplingInProgress.set(false);
         }
+    }
+
+    private double resolveActualWindowTicks(int previousTick, int currentTick, double windowMillis, double currentTps) {
+        if (currentTick >= 0 && previousTick >= 0 && currentTick > previousTick) {
+            return currentTick - previousTick;
+        }
+        double effectiveTps = Double.isFinite(currentTps) && currentTps > 0.0D
+                ? Math.min(20.0D, currentTps) : 20.0D;
+        return Math.max(1.0D, (windowMillis / 1_000.0D) * effectiveTps);
+    }
+
+    public double resolveServerMspt(double tpsMonitorMspt) {
+        if (Double.isFinite(tpsMonitorMspt) && tpsMonitorMspt >= 0.0D) {
+            return tpsMonitorMspt;
+        }
+        return sparkAvailable ? readSparkServerMspt() : Double.NaN;
     }
 
     private List<HandlerList> handlerLists() {
@@ -308,9 +356,18 @@ public final class PluginLagWatcherModule {
         return fresh;
     }
 
-    private boolean inspectRegisteredListeners(Plugin[] plugins) {
-        IdentityHashMap<Plugin, int[]> listenerCounts = new IdentityHashMap<>();
-        Set<RegisteredListener> seenListeners = Collections.newSetFromMap(new IdentityHashMap<>());
+    private boolean inspectRegisteredListeners(Plugin[] plugins, long nowNanos) {
+        long inventoryIntervalNanos = Math.max(5_000_000_000L, listenerLeakWindowNanos / 12L);
+        if (!timingsAvailable && lastListenerInventoryNanos != Long.MIN_VALUE
+                && nowNanos - lastListenerInventoryNanos < inventoryIntervalNanos) {
+            return true;
+        }
+        lastListenerInventoryNanos = nowNanos;
+        long generation = ++timedSweepGeneration;
+        for (ListenerCounter counter : listenerCountScratch.values()) {
+            counter.value = 0;
+        }
+
         boolean completePass = false;
         int totalListeners = 0;
         int timedListeners = 0;
@@ -318,40 +375,49 @@ public final class PluginLagWatcherModule {
 
         try {
             List<HandlerList> handlerLists = handlerLists();
-            synchronized (listenerIndexLock) {
-                for (HandlerList handlerList : handlerLists) {
-                    if (handlerList == null) {
+            for (int h = 0, size = handlerLists.size(); h < size; h++) {
+                HandlerList handlerList = handlerLists.get(h);
+                if (handlerList == null) {
+                    continue;
+                }
+                RegisteredListener[] registered;
+                try {
+                    registered = handlerList.getRegisteredListeners();
+                } catch (RuntimeException | LinkageError exception) {
+                    warnOnce("handler-list-read",
+                            "[PluginLagWatcher] Failed to read a HandlerList; skipping broken list.", exception);
+                    continue;
+                }
+                if (registered == null || registered.length == 0) {
+                    continue;
+                }
+                for (RegisteredListener listener : registered) {
+                    if (listener == null) {
                         continue;
                     }
-                    RegisteredListener[] registered;
-                    try {
-                        registered = handlerList.getRegisteredListeners();
-                    } catch (RuntimeException | LinkageError exception) {
-                        warnOnce("handler-list-read",
-                                "[PluginLagWatcher] Failed to read a HandlerList; skipping broken list.", exception);
+                    Plugin owner = listener.getPlugin();
+                    if (owner == null || owner == plugin || !owner.isEnabled()) {
                         continue;
                     }
-                    for (RegisteredListener listener : registered) {
-                        if (listener == null) {
-                            continue;
-                        }
-                        Plugin owner = listener.getPlugin();
-                        if (owner == null || owner == plugin || !owner.isEnabled()) {
-                            continue;
-                        }
-                        totalListeners++;
-                        listenerCounts.computeIfAbsent(owner, ignored -> new int[1])[0]++;
-                        seenListeners.add(listener);
-                        if (listener instanceof TimedRegisteredListener timedListener) {
-                            timedListeners++;
-                            long delta = timedDelta(listener, timedListener, owner);
-                            if (delta > 0L) {
-                                recordTimedDelta(owner, delta);
-                            }
+                    totalListeners++;
+                    ListenerCounter counter = listenerCountScratch.get(owner);
+                    if (counter == null) {
+                        counter = new ListenerCounter();
+                        listenerCountScratch.put(owner, counter);
+                    }
+                    counter.value++;
+                    if (listener instanceof TimedRegisteredListener timedListener) {
+                        timedListeners++;
+                        long delta = timedDelta(listener, timedListener, owner, generation);
+                        if (delta > 0L) {
+                            PluginMetrics ownerMetrics = ensureMetrics(owner);
+                            ownerMetrics.recordTimedListenerNanos(delta);
                         }
                     }
                 }
-                lastTimedListenerNanos.keySet().removeIf(listener -> !seenListeners.contains(listener));
+            }
+            if ((generation & 7L) == 0L && !lastTimedListenerNanos.isEmpty()) {
+                lastTimedListenerNanos.entrySet().removeIf(entry -> entry.getValue().lastSeenGeneration != generation);
             }
             completePass = true;
         } catch (RuntimeException | LinkageError exception) {
@@ -359,37 +425,46 @@ public final class PluginLagWatcherModule {
                     "[PluginLagWatcher] Failed to enumerate Bukkit HandlerLists.", exception);
         } finally {
             if (completePass) {
+                presentPluginNameScratch.clear();
                 for (Plugin candidate : plugins) {
                     if (candidate == null || candidate == plugin) {
                         continue;
                     }
-                    String candidateName = candidate.getName();
-                    PluginMetrics metrics = metricsMap.get(candidateName);
-                    if (metrics == null || metrics.plugin != candidate) {
-                        metrics = new PluginMetrics(candidate);
-                        metricsMap.put(candidateName, metrics);
-                    }
+                    presentPluginNameScratch.add(candidate.getName());
+                    PluginMetrics metrics = ensureMetrics(candidate);
                     if (candidate.isEnabled()) {
-                        int[] counter = listenerCounts.get(candidate);
-                        metrics.updateListenerCount(counter == null ? 0 : counter[0]);
+                        ListenerCounter counter = listenerCountScratch.get(candidate);
+                        metrics.updateListenerCount(counter == null ? 0 : counter.value);
                     } else {
                         metrics.resetForDisabled();
                     }
                 }
+                metricsMap.keySet().removeIf(name -> !presentPluginNameScratch.contains(name));
+                lastAlertTimestamps.keySet().removeIf(key -> !presentPluginNameScratch.contains(key.pluginName()));
+                listenerCountScratch.keySet().removeIf(owner -> owner == null || !owner.isEnabled());
                 stayActive = updateTimingsAvailability(totalListeners, timedListeners);
             } else {
-                synchronized (listenerIndexLock) {
-                    lastTimedListenerNanos.keySet().removeIf(listener -> {
-                        Plugin owner = listener.getPlugin();
-                        return owner == null || !owner.isEnabled();
-                    });
-                }
+                lastTimedListenerNanos.keySet().removeIf(listener -> {
+                    Plugin owner = listener.getPlugin();
+                    return owner == null || !owner.isEnabled();
+                });
             }
         }
         return stayActive;
     }
 
-    private long timedDelta(RegisteredListener listener, TimedRegisteredListener timedListener, Plugin owner) {
+    private PluginMetrics ensureMetrics(Plugin owner) {
+        String name = owner.getName();
+        PluginMetrics metrics = metricsMap.get(name);
+        if (metrics == null || metrics.plugin != owner) {
+            metrics = new PluginMetrics(owner);
+            metricsMap.put(name, metrics);
+        }
+        return metrics;
+    }
+
+    private long timedDelta(RegisteredListener listener, TimedRegisteredListener timedListener,
+                            Plugin owner, long generation) {
         long currentNanos;
         try {
             currentNanos = timedListener.getTotalTime();
@@ -405,22 +480,17 @@ public final class PluginLagWatcherModule {
                     "[PluginLagWatcher] TimedRegisteredListener returned negative timing value; ignoring negative sample.", null);
             return 0L;
         }
-        Long previousNanos = lastTimedListenerNanos.put(listener, currentNanos);
-        if (previousNanos == null) {
+        TimedEntry entry = lastTimedListenerNanos.get(listener);
+        if (entry == null) {
+            entry = new TimedEntry(currentNanos, generation);
+            lastTimedListenerNanos.put(listener, entry);
             return 0L;
         }
+        long previousNanos = entry.lastNanos;
+        entry.lastNanos = currentNanos;
+        entry.lastSeenGeneration = generation;
         long delta = currentNanos >= previousNanos ? currentNanos - previousNanos : currentNanos;
         return delta > 0L ? delta : 0L;
-    }
-
-    private void recordTimedDelta(Plugin owner, long delta) {
-        String ownerName = owner.getName();
-        PluginMetrics metrics = metricsMap.get(ownerName);
-        if (metrics == null || metrics.plugin != owner) {
-            metrics = new PluginMetrics(owner);
-            metricsMap.put(ownerName, metrics);
-        }
-        metrics.recordTimedListenerNanos(delta);
     }
 
     private boolean updateTimingsAvailability(int totalListeners, int timedListeners) {
@@ -436,14 +506,19 @@ public final class PluginLagWatcherModule {
         if (requireTimings) {
             if (!timingsUnavailableWarned) {
                 timingsUnavailableWarned = true;
-                plugin.getLogger().warning("[PluginLagWatcher] TimedRegisteredListener timings are unavailable and require-timings is enabled; stopping watcher.");
+                plugin.getLogger().warning("[PluginLagWatcher] bukkit.yml settings.plugin-profiling is disabled "
+                        + "(TimedRegisteredListener unavailable) and require-timings is enabled; stopping watcher.");
             }
-            stop();
             return false;
         }
         if (!timingsUnavailableWarned) {
             timingsUnavailableWarned = true;
-            plugin.getLogger().warning("[PluginLagWatcher] Plugin timings (TimedRegisteredListener) are unavailable on this server; MSPT estimation is disabled and listener-count heuristics remain active.");
+            plugin.getLogger().warning("[PluginLagWatcher] Listener profiling (bukkit.yml -> settings.plugin-profiling: true) "
+                    + "is disabled by default, so per-plugin listener time cannot be measured. "
+                    + "Enabling plugin-profiling adds timing overhead to every Bukkit event and still excludes scheduler tasks/packets; "
+                    + (sparkAvailable
+                    ? "Spark is installed for full-server profiling, while listener-leak detection remains active."
+                    : "install Spark for full-server profiling. Listener-leak detection remains active."));
         }
         return true;
     }
@@ -465,16 +540,14 @@ public final class PluginLagWatcherModule {
         }
         String name = targetPlugin.getName();
         long now = System.nanoTime();
-        Long lastAlert = lastAlertTimestamps.get(name);
-        if (lastAlert != null && now - lastAlert < alertCooldownNanos) {
+        if (!shouldAllowAlert(lastAlertTimestamps, name, alertType, now, alertCooldownNanos)) {
             return;
         }
-        lastAlertTimestamps.put(name, now);
         String version = safeVersion(targetPlugin);
         if (notifyConsole) {
             plugin.getLogger().warning(String.format(
                     Locale.ROOT,
-                    "[PluginLagWatcher] PERFORMANCE WARNING: Plugin '%s' (v%s) may be contributing to performance degradation. Issue: %s | Estimated MSPT impact: %.2fms (Server MSPT: %s, TPS: %.2f) | Details: %s",
+                    "[PluginLagWatcher] PERFORMANCE WARNING: Plugin '%s' (v%s) | Issue: %s | Estimated listener time: %.2fms/tick (Server MSPT: %s, TPS: %.2f) | Details: %s",
                     name, version, alertType, msptImpact,
                     Double.isFinite(serverMspt) && serverMspt >= 0.0D
                             ? String.format(Locale.ROOT, "%.2fms", serverMspt) : "unavailable",
@@ -496,8 +569,8 @@ public final class PluginLagWatcherModule {
         Component line3 = prefix
                 .append(AdventureText.deserialize("&7• Detected issue: "))
                 .append(Component.text(alertType, NamedTextColor.RED));
-        Component line4 = prefix.append(AdventureText.deserialize("&7• Estimated MSPT impact: &e"
-                + String.format(Locale.ROOT, "~%.2f ms", msptImpact) + "&7 | Server TPS: "
+        Component line4 = prefix.append(AdventureText.deserialize("&7• Estimated listener time: &e"
+                + String.format(Locale.ROOT, "~%.2f ms/tick", msptImpact) + "&7 | Server TPS: "
                 + (serverTps < 18.0 ? "&c" : "&a") + String.format(Locale.ROOT, "%.2f", serverTps)));
         Component line5 = prefix
                 .append(AdventureText.deserialize("&7• Details: "))
@@ -514,9 +587,18 @@ public final class PluginLagWatcherModule {
                 .append(line6).append(Component.newline())
                 .append(separator);
         for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player.isOp() || player.hasPermission("nolag.admin") || player.hasPermission("nolag.plugins")) {
-                player.sendMessage(message);
+            if (player.hasPermission("nolag.admin") || player.hasPermission("nolag.plugins")) {
+                sendPlayerMessage(player, message);
             }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void sendPlayerMessage(Player player, Component message) {
+        if (HAS_ADVENTURE_PLAYER_SEND) {
+            player.sendMessage(message);
+        } else {
+            player.sendMessage(AdventureText.legacySection(message));
         }
     }
 
@@ -524,19 +606,84 @@ public final class PluginLagWatcherModule {
         return previousSampleNanos == 0L || nowNanos - previousSampleNanos <= 0L;
     }
 
+    @SuppressWarnings("deprecation")
     private static String safeVersion(Plugin target) {
-        try {
-            String version = target.getPluginMeta().getVersion();
-            if (version != null && !version.isBlank()) {
-                return version;
+        if (HAS_PLUGIN_META) {
+            try {
+                String version = target.getPluginMeta().getVersion();
+                if (version != null && !version.isBlank()) {
+                    return version;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
             }
-        } catch (RuntimeException | LinkageError ignored) {
         }
         try {
             String version = target.getDescription().getVersion();
             return (version == null || version.isBlank()) ? "?" : version;
         } catch (RuntimeException | LinkageError ignored) {
             return "?";
+        }
+    }
+
+    private static int readCurrentTick() {
+        if (!HAS_GET_CURRENT_TICK) {
+            return -1;
+        }
+        try {
+            return Bukkit.getCurrentTick();
+        } catch (RuntimeException | LinkageError ignored) {
+            return -1;
+        }
+    }
+
+    private static boolean hasMethod(Class<?> type, String name, Class<?>... params) {
+        try {
+            type.getMethod(name, params);
+            return true;
+        } catch (NoSuchMethodException | SecurityException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean detectSpark() {
+        try {
+            Plugin sparkPlugin = Bukkit.getPluginManager().getPlugin("spark");
+            if (sparkPlugin != null && sparkPlugin.isEnabled()) {
+                return true;
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        try {
+            Class.forName("me.lucko.spark.api.SparkProvider", false, PluginLagWatcherModule.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    private static double readSparkServerMspt() {
+        try {
+            Class<?> providerClass = Class.forName("me.lucko.spark.api.SparkProvider");
+            Method getMethod = providerClass.getMethod("get");
+            Object spark = getMethod.invoke(null);
+            if (spark == null) {
+                return Double.NaN;
+            }
+            Object msptStatistic = spark.getClass().getMethod("mspt").invoke(spark);
+            if (msptStatistic == null) {
+                return Double.NaN;
+            }
+            Class<?> windowEnum = Class.forName("me.lucko.spark.api.statistic.StatisticWindow$MillisPerTick");
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            Object window10s = Enum.valueOf((Class<? extends Enum>) windowEnum, "SECONDS_10");
+            Object info = msptStatistic.getClass().getMethod("poll", windowEnum).invoke(msptStatistic, window10s);
+            if (info == null) {
+                return Double.NaN;
+            }
+            Object meanValue = info.getClass().getMethod("mean").invoke(info);
+            return meanValue instanceof Number num ? num.doubleValue() : Double.NaN;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+            return Double.NaN;
         }
     }
 
@@ -594,15 +741,53 @@ public final class PluginLagWatcherModule {
         }
     }
 
+    static boolean shouldAllowAlert(ConcurrentMap<AlertKey, Long> timestamps,
+                                    String pluginName,
+                                    String alertType,
+                                    long nowNanos,
+                                    long cooldownNanos) {
+        AlertKey key = new AlertKey(pluginName, alertType);
+        Long lastAlert = timestamps.get(key);
+        if (lastAlert != null && nowNanos - lastAlert < cooldownNanos) {
+            return false;
+        }
+        timestamps.put(key, nowNanos);
+        return true;
+    }
+
+    record AlertKey(String pluginName, String alertType) {
+    }
+
+    private static final class ListenerCounter {
+        private int value;
+    }
+
+    private static final class TimedEntry {
+        private long lastNanos;
+        private long lastSeenGeneration;
+
+        private TimedEntry(long lastNanos, long lastSeenGeneration) {
+            this.lastNanos = lastNanos;
+            this.lastSeenGeneration = lastSeenGeneration;
+        }
+    }
+
+    private record ListenerSample(long timestampNanos, int count) {
+    }
+
+    private record ListenerTrendResult(int netGrowth, int increasingSteps) {
+    }
+
     private static final class PluginMetrics {
+        private static final int MAX_TREND_SAMPLES = 32;
+
         private final Plugin plugin;
         private final AtomicLong timedNanos = new AtomicLong();
+        private final Deque<ListenerSample> trendHistory = new ArrayDeque<>(MAX_TREND_SAMPLES);
         private volatile int listenerCount;
-        private volatile int previousListenerCount;
-        private volatile int listenerGrowthStreak;
-        private volatile boolean hasListenerSample;
         private volatile double estimatedMspt;
         private volatile double activityPercent;
+        private long lastTrendSampleNanos = Long.MIN_VALUE;
 
         private PluginMetrics(Plugin plugin) {
             this.plugin = plugin;
@@ -613,45 +798,71 @@ public final class PluginLagWatcherModule {
         }
 
         private void updateListenerCount(int count) {
-            if (!hasListenerSample) {
-                previousListenerCount = count;
-                listenerCount = count;
-                hasListenerSample = true;
-                return;
-            }
             listenerCount = count;
         }
 
-        private void commitListenerBaseline() {
-            previousListenerCount = listenerCount;
-            hasListenerSample = true;
+        private void recordListenerTrendSample(long nowNanos, long windowNanos) {
+            long minStepNanos = Math.max(5_000_000_000L, windowNanos / 12L);
+            if (lastTrendSampleNanos != Long.MIN_VALUE && nowNanos - lastTrendSampleNanos < minStepNanos) {
+                return;
+            }
+            lastTrendSampleNanos = nowNanos;
+            while (!trendHistory.isEmpty() && nowNanos - trendHistory.peekFirst().timestampNanos() > windowNanos) {
+                trendHistory.pollFirst();
+            }
+            if (trendHistory.size() >= MAX_TREND_SAMPLES) {
+                trendHistory.pollFirst();
+            }
+            trendHistory.addLast(new ListenerSample(nowNanos, listenerCount));
         }
 
-        private int updateListenerGrowthStreak(int growthThreshold) {
-            if (getListenerGrowth() >= growthThreshold) {
-                listenerGrowthStreak = Math.min(30, listenerGrowthStreak + 1);
-            } else {
-                listenerGrowthStreak = 0;
+        private ListenerTrendResult evaluateListenerLeakTrend(long nowNanos,
+                                                              long windowNanos,
+                                                              int minGrowth,
+                                                              int minCount,
+                                                              int minIncreasingSteps) {
+            if (listenerCount <= minCount || trendHistory.size() < Math.max(2, minIncreasingSteps)) {
+                return null;
             }
-            return listenerGrowthStreak;
+            ListenerSample oldest = trendHistory.peekFirst();
+            if (oldest == null || nowNanos - oldest.timestampNanos() < Math.min(windowNanos / 2L, 30_000_000_000L)) {
+                return null;
+            }
+            int netGrowth = listenerCount - oldest.count();
+            if (netGrowth < minGrowth) {
+                return null;
+            }
+            int increasingSteps = 0;
+            int prev = oldest.count();
+            int index = 0;
+            int lastIncreaseIndex = -1;
+            for (ListenerSample sample : trendHistory) {
+                if (sample.count() > prev) {
+                    increasingSteps++;
+                    lastIncreaseIndex = index;
+                } else if (sample.count() < prev) {
+                    increasingSteps = 0;
+                }
+                prev = sample.count();
+                index++;
+            }
+            if (increasingSteps >= minIncreasingSteps && lastIncreaseIndex >= index - 2) {
+                return new ListenerTrendResult(netGrowth, increasingSteps);
+            }
+            return null;
         }
 
         private void resetForDisabled() {
             timedNanos.set(0L);
             listenerCount = 0;
-            previousListenerCount = 0;
-            listenerGrowthStreak = 0;
-            hasListenerSample = false;
             estimatedMspt = 0.0D;
             activityPercent = 0.0D;
+            trendHistory.clear();
+            lastTrendSampleNanos = Long.MIN_VALUE;
         }
 
         private int getListenerCount() {
             return listenerCount;
-        }
-
-        private int getListenerGrowth() {
-            return Math.max(0, listenerCount - previousListenerCount);
         }
 
         private void resetTimedSample() {

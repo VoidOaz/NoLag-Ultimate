@@ -20,12 +20,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public final class NlacNettyBridge {
     public static final String HANDLER_NAME = "nolag_anticheat";
     private static final int MAX_RETRY_ATTEMPTS = 12;
+    private static final long PACKET_COUNT_FLUSH_BATCH = 32L;
 
     private static volatile boolean consoleAlertsEnabled = true;
     private static volatile boolean opAlertsEnabled = true;
@@ -132,6 +135,10 @@ public final class NlacNettyBridge {
         return OutboundPacketKind.OTHER;
     }
 
+    public boolean isPacketMonitoringSupported() {
+        return injector != null && injector.isInitialized();
+    }
+
     public boolean isInstalled(UUID playerId) {
         if (playerId == null) return false;
         PlayerChannelEntry entry = entries.get(playerId);
@@ -198,87 +205,70 @@ public final class NlacNettyBridge {
     }
 
     void registerAutoTotem(Player player, AutoTotemCheck check, AutoTotemCheck.Session session) {
-        while (true) {
-            PlayerChannelEntry entry = obtainEntry(player);
-            synchronized (entry) {
-                if (entry.retired || entries.get(entry.playerId) != entry) {
-                    continue;
-                }
-                entry.player = player;
-                entry.autoTotemCheck = check;
-                entry.autoTotemSession = session;
-                ensureInjectedLocked(entry);
-                return;
-            }
-        }
+        registerCheck(player, entry -> {
+            entry.autoTotemCheck = check;
+            entry.autoTotemSession = session;
+        });
     }
 
     void unregisterAutoTotem(UUID playerId, AutoTotemCheck.Session session) {
-        PlayerChannelEntry entry = entries.get(playerId);
-        if (entry == null) return;
-        synchronized (entry) {
-            if (entry.autoTotemSession != session) return;
+        unregisterCheck(playerId, entry -> {
+            if (entry.autoTotemSession != session) return false;
             entry.autoTotemSession = null;
             entry.autoTotemCheck = null;
-            cleanupIfUnusedLocked(entry);
-        }
+            return true;
+        });
     }
 
     void registerBoatFly(Player player, BoatFlyCheck check, BoatFlyCheck.Session session) {
-        while (true) {
-            PlayerChannelEntry entry = obtainEntry(player);
-            synchronized (entry) {
-                if (entry.retired || entries.get(entry.playerId) != entry) {
-                    continue;
-                }
-                entry.player = player;
-                entry.boatFlyCheck = check;
-                entry.boatFlySession = session;
-                ensureInjectedLocked(entry);
-                return;
-            }
-        }
+        registerCheck(player, entry -> {
+            entry.boatFlyCheck = check;
+            entry.boatFlySession = session;
+        });
     }
 
     void unregisterBoatFly(UUID playerId, BoatFlyCheck.Session session) {
-        PlayerChannelEntry entry = entries.get(playerId);
-        if (entry == null) return;
-        synchronized (entry) {
-            if (entry.boatFlySession != session) return;
+        unregisterCheck(playerId, entry -> {
+            if (entry.boatFlySession != session) return false;
             entry.boatFlySession = null;
             entry.boatFlyCheck = null;
-            cleanupIfUnusedLocked(entry);
-        }
+            return true;
+        });
     }
 
     void registerSpeed(Player player, SpeedCheck check, SpeedCheck.Session session) {
-        while (true) {
-            PlayerChannelEntry entry = obtainEntry(player);
-            synchronized (entry) {
-                if (entry.retired || entries.get(entry.playerId) != entry) {
-                    continue;
-                }
-                entry.player = player;
-                entry.speedCheck = check;
-                entry.speedSession = session;
-                ensureInjectedLocked(entry);
-                return;
-            }
-        }
+        registerCheck(player, entry -> {
+            entry.speedCheck = check;
+            entry.speedSession = session;
+        });
     }
 
     void unregisterSpeed(UUID playerId, SpeedCheck.Session session) {
-        PlayerChannelEntry entry = entries.get(playerId);
-        if (entry == null) return;
-        synchronized (entry) {
-            if (entry.speedSession != session) return;
+        unregisterCheck(playerId, entry -> {
+            if (entry.speedSession != session) return false;
             entry.speedSession = null;
             entry.speedCheck = null;
-            cleanupIfUnusedLocked(entry);
-        }
+            return true;
+        });
     }
 
     void registerReach(Player player, ReachCheck check, ReachCheck.PlayerData session) {
+        registerCheck(player, entry -> {
+            entry.reachCheck = check;
+            entry.reachSession = session;
+        });
+    }
+
+    void unregisterReach(UUID playerId, ReachCheck.PlayerData session) {
+        unregisterCheck(playerId, entry -> {
+            if (entry.reachSession != session) return false;
+            entry.reachSession = null;
+            entry.reachCheck = null;
+            return true;
+        });
+    }
+
+    private void registerCheck(Player player, Consumer<PlayerChannelEntry> binder) {
         while (true) {
             PlayerChannelEntry entry = obtainEntry(player);
             synchronized (entry) {
@@ -286,22 +276,20 @@ public final class NlacNettyBridge {
                     continue;
                 }
                 entry.player = player;
-                entry.reachCheck = check;
-                entry.reachSession = session;
+                binder.accept(entry);
                 ensureInjectedLocked(entry);
                 return;
             }
         }
     }
 
-    void unregisterReach(UUID playerId, ReachCheck.PlayerData session) {
+    private void unregisterCheck(UUID playerId, Predicate<PlayerChannelEntry> unbinder) {
         PlayerChannelEntry entry = entries.get(playerId);
         if (entry == null) return;
         synchronized (entry) {
-            if (entry.reachSession != session) return;
-            entry.reachSession = null;
-            entry.reachCheck = null;
-            cleanupIfUnusedLocked(entry);
+            if (unbinder.test(entry)) {
+                cleanupIfUnusedLocked(entry);
+            }
         }
     }
 
@@ -510,9 +498,10 @@ public final class NlacNettyBridge {
         ReachCheck.PlayerData reachSession;
 
         synchronized (entry) {
-            if (!entries.remove(entry.playerId, entry) && entry.retired) {
+            if (entry.retired) {
                 return;
             }
+            entries.remove(entry.playerId, entry);
             autoTotem = entry.autoTotemCheck;
             autoTotemSession = entry.autoTotemSession;
             boatFly = entry.boatFlyCheck;
@@ -549,6 +538,8 @@ public final class NlacNettyBridge {
 
     private final class BridgeHandler extends ChannelDuplexHandler {
         private final PlayerChannelEntry entry;
+        private long batchClassified;
+        private long batchUnclassified;
 
         private BridgeHandler(PlayerChannelEntry entry) {
             this.entry = entry;
@@ -559,13 +550,30 @@ public final class NlacNettyBridge {
             if (message != null && !entry.retired && entry.handler == this) {
                 InboundPacketKind kind = INBOUND_KINDS.get(message.getClass());
                 if (kind != InboundPacketKind.OTHER) {
-                    classifiedPackets.increment();
+                    if (++batchClassified >= PACKET_COUNT_FLUSH_BATCH) {
+                        classifiedPackets.add(batchClassified);
+                        batchClassified = 0L;
+                    }
                     dispatchInbound(kind, message);
                 } else {
-                    unclassifiedPackets.increment();
+                    if (++batchUnclassified >= PACKET_COUNT_FLUSH_BATCH) {
+                        unclassifiedPackets.add(batchUnclassified);
+                        batchUnclassified = 0L;
+                    }
                 }
             }
             super.channelRead(context, message);
+        }
+
+        private void flushCounters() {
+            if (batchClassified > 0L) {
+                classifiedPackets.add(batchClassified);
+                batchClassified = 0L;
+            }
+            if (batchUnclassified > 0L) {
+                unclassifiedPackets.add(batchUnclassified);
+                batchUnclassified = 0L;
+            }
         }
 
         @Override
@@ -624,12 +632,14 @@ public final class NlacNettyBridge {
 
         @Override
         public void channelInactive(ChannelHandlerContext context) throws Exception {
+            flushCounters();
             handleChannelClosed(entry);
             super.channelInactive(context);
         }
 
         @Override
         public void handlerRemoved(ChannelHandlerContext context) {
+            flushCounters();
             if (entry.handler == this) {
                 entry.installed = false;
                 entry.installationPending = false;

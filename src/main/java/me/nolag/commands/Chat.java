@@ -5,6 +5,7 @@ import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
 
 import java.util.Locale;
+import java.util.logging.Level;
 
 public final class Chat {
 
@@ -68,5 +69,31 @@ public final class Chat {
     public static double msptOf(NoLag plugin) {
         var monitor = plugin == null ? null : plugin.getTPSMonitor();
         return monitor == null ? Double.NaN : monitor.getMSPT();
+    }
+
+    public static String pluginVersion(NoLag plugin) {
+        if (plugin == null) {
+            return "unknown";
+        }
+        try {
+            String version = plugin.getPluginMeta().getVersion();
+            return version == null || version.isBlank() ? "unknown" : version;
+        } catch (RuntimeException | LinkageError exception) {
+            plugin.getLogger().log(Level.FINE, "Failed to read plugin meta version", exception);
+            return "unknown";
+        }
+    }
+
+    public static String readConfig(NoLag plugin, String key, String fallback) {
+        if (plugin == null || key == null) {
+            return fallback;
+        }
+        try {
+            String value = plugin.getConfig().getString(key, fallback);
+            return value == null || value.isEmpty() ? fallback : value;
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.FINE, "Failed to read config key '" + key + "'", exception);
+            return fallback;
+        }
     }
 }

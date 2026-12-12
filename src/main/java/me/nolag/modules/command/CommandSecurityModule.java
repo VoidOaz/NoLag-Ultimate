@@ -12,26 +12,40 @@ import me.nolag.NoLag;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.command.Command;
 import org.bukkit.command.BlockCommandSender;
 import org.bukkit.command.CommandMap;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
-import org.bukkit.command.RemoteConsoleCommandSender;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.command.ProxiedCommandSender;
+import org.bukkit.command.RemoteConsoleCommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityToggleGlideEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
 import org.bukkit.event.player.PlayerCommandSendEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.server.ServerCommandEvent;
 import org.bukkit.event.server.TabCompleteEvent;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.util.Vector;
 
 public final class CommandSecurityModule implements Listener {
+
+    private static final double THROTTLED_ELYTRA_HORIZONTAL_SPEED = 0.45D;
+    private static final double THROTTLED_ELYTRA_MAX_UPWARD_SPEED = 0.12D;
+    private static final Set<String> EXECUTE_SCORE_OPERATORS = Set.of("matches", "=", "<", ">", "<=", ">=");
+    private static final int MAX_EXECUTE_UNWRAP_DEPTH = 16;
 
     private final NoLag plugin;
     private final Map<UUID, Long> lastCommandWarningTime = new ConcurrentHashMap<>();
@@ -129,9 +143,13 @@ public final class CommandSecurityModule implements Listener {
 
         String cmdToken = extractCommandToken(trimmedLeading);
         if (hasArgumentWhitespace(trimmedLeading)) {
-            if (!cmdToken.isEmpty() && isCommandBlocked(cmdToken)) {
+            if (!cmdToken.isEmpty() && findBlockedCommand(trimmedLeading) != null) {
                 event.setCancelled(true);
                 event.getCompletions().clear();
+                return;
+            }
+            if (isCompletingExecuteRunCommand(trimmedLeading)) {
+                event.getCompletions().removeIf(this::isCommandBlocked);
             }
             return;
         }
@@ -150,19 +168,15 @@ public final class CommandSecurityModule implements Listener {
             return;
         }
 
-        String raw = event.getMessage().trim().toLowerCase(Locale.ROOT);
+        String raw = event.getMessage().trim();
         if (!raw.startsWith("/")) {
             return;
         }
 
-        String cmdOnly = extractCommandToken(raw);
-        if (cmdOnly.isEmpty()) {
-            return;
-        }
-
-        if (isCommandBlocked(cmdOnly)) {
+        String blockedCmd = findBlockedCommand(raw);
+        if (blockedCmd != null) {
             event.setCancelled(true);
-            notifyBlockedCommand(player, cmdOnly);
+            notifyBlockedCommand(player, blockedCmd);
         }
     }
 
@@ -172,25 +186,38 @@ public final class CommandSecurityModule implements Listener {
             return;
         }
         CommandSender sender = event.getSender();
-        if (sender instanceof ConsoleCommandSender
-                || sender instanceof RemoteConsoleCommandSender
-                || sender instanceof BlockCommandSender) {
-            return;
-        }
-        if (sender instanceof Player player && hasCommandFilterBypass(player)) {
+        if (isTrustedConsoleOrBypassSender(sender)) {
             return;
         }
 
-        String cmdOnly = extractCommandToken(event.getCommand());
-        if (!cmdOnly.isEmpty() && isCommandBlocked(cmdOnly)) {
+        String blockedCmd = findBlockedCommand(event.getCommand());
+        if (blockedCmd != null) {
             event.setCancelled(true);
             plugin.getLogger().warning("[CommandFilter] Blocked restricted server command /"
-                    + cmdOnly + " from " + sender.getName());
+                    + blockedCmd + " from " + sender.getName()
+                    + " (" + sender.getClass().getSimpleName() + ")");
         }
     }
 
-    private boolean hasCommandFilterBypass(Player player) {
-        return player.hasPermission("nolag.unsafe.bypass") || player.hasPermission("nolag.commandfilter.bypass");
+    private static boolean isTrustedConsoleOrBypassSender(CommandSender sender) {
+        if (sender instanceof ConsoleCommandSender || sender instanceof RemoteConsoleCommandSender) {
+            return true;
+        }
+        if (sender instanceof Player player) {
+            return hasCommandFilterBypass(player);
+        }
+        if (sender instanceof ProxiedCommandSender proxied) {
+            CommandSender caller = proxied.getCaller();
+            if (caller != null && caller != sender) {
+                return isTrustedConsoleOrBypassSender(caller);
+            }
+            return false;
+        }
+        return false;
+    }
+
+    private static boolean hasCommandFilterBypass(Player player) {
+        return player.hasPermission("nolag.commandfilter.bypass");
     }
 
     private void notifyBlockedCommand(Player player, String cmdOnly) {
@@ -238,6 +265,18 @@ public final class CommandSecurityModule implements Listener {
         } else {
             notifyOnlineAdmins.run();
         }
+    }
+
+    private String findBlockedCommand(String rawInput) {
+        if (blockedCommands.isEmpty() || rawInput == null) {
+            return null;
+        }
+        for (String token : extractCommandChainTokens(rawInput)) {
+            if (isCommandBlocked(token)) {
+                return token;
+            }
+        }
+        return null;
     }
 
     private boolean isCommandBlocked(String rawCommand) {
@@ -305,12 +344,73 @@ public final class CommandSecurityModule implements Listener {
         }
         Player player = event.getPlayer();
         if (player.isGliding()) {
-            enforceElytraProtection(player, cancel -> {
-                if (Boolean.TRUE.equals(cancel)) {
+            enforceElytraProtection(player, restricted -> {
+                if (Boolean.TRUE.equals(restricted) && isSafeToStopGliding(player)) {
                     player.setGliding(false);
                 }
             });
         }
+    }
+
+    @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
+    public void onElytraFireworkBoost(PlayerInteractEvent event) {
+        if (!elytraProtectionEnabled) {
+            return;
+        }
+        Action action = event.getAction();
+        if (action != Action.RIGHT_CLICK_AIR && action != Action.RIGHT_CLICK_BLOCK) {
+            return;
+        }
+        Player player = event.getPlayer();
+        if (!player.isGliding()) {
+            return;
+        }
+        ItemStack item = event.getItem();
+        if (item == null || item.getType() != Material.FIREWORK_ROCKET) {
+            return;
+        }
+        enforceElytraProtection(player, event::setCancelled);
+    }
+
+    private static boolean isSafeToStopGliding(Player player) {
+        Location loc = player.getLocation();
+        Block below = loc.getBlock();
+        for (int depth = 0; depth <= 3; depth++) {
+            Material type = below.getType();
+            if (type.isSolid() || type == Material.WATER || type == Material.LAVA
+                    || type == Material.COBWEB || type == Material.POWDER_SNOW) {
+                return true;
+            }
+            below = below.getRelative(BlockFace.DOWN);
+        }
+        return false;
+    }
+
+    static Vector clampGlidingVelocity(double vx, double vy, double vz,
+                                       double maxHorizontalSpeed, double maxUpwardSpeed) {
+        if (!Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+            return new Vector(0.0D, 0.0D, 0.0D);
+        }
+        double safeMaxHoriz = Math.max(0.0D, maxHorizontalSpeed);
+        double horizSq = vx * vx + vz * vz;
+        double maxHorizSq = safeMaxHoriz * safeMaxHoriz;
+        boolean modified = false;
+
+        double clampedX = vx;
+        double clampedY = vy;
+        double clampedZ = vz;
+
+        if (horizSq > maxHorizSq && horizSq > 0.0D) {
+            double scale = safeMaxHoriz / Math.sqrt(horizSq);
+            clampedX = vx * scale;
+            clampedZ = vz * scale;
+            modified = true;
+        }
+        if (clampedY > maxUpwardSpeed) {
+            clampedY = maxUpwardSpeed;
+            modified = true;
+        }
+        return modified ? new Vector(clampedX, clampedY, clampedZ) : null;
     }
 
     private void enforceElytraProtection(Player player, java.util.function.Consumer<Boolean> canceller) {
@@ -368,6 +468,135 @@ public final class CommandSecurityModule implements Listener {
             end++;
         }
         return trimmed.substring(start, end);
+    }
+
+    static List<String> extractCommandChainTokens(String rawInput) {
+        if (rawInput == null || rawInput.isEmpty()) {
+            return List.of();
+        }
+        String trimmed = rawInput.stripLeading().toLowerCase(Locale.ROOT);
+        int start = 0;
+        while (start < trimmed.length() && trimmed.charAt(start) == '/') {
+            start++;
+        }
+        if (start >= trimmed.length()) {
+            return List.of();
+        }
+
+        int firstEnd = advancePastToken(trimmed, start);
+        String firstToken = trimmed.substring(start, firstEnd);
+        if (firstToken.isEmpty()) {
+            return List.of();
+        }
+
+        List<String> tokens = new java.util.ArrayList<>(2);
+        tokens.add(firstToken);
+        if (!"execute".equals(stripCommandNamespace(firstToken))) {
+            return tokens;
+        }
+
+        int cursor = firstEnd;
+        int depth = 0;
+        while (cursor < trimmed.length() && depth < MAX_EXECUTE_UNWRAP_DEPTH) {
+            cursor = skipWhitespace(trimmed, cursor);
+            if (cursor >= trimmed.length()) {
+                break;
+            }
+            int tokenEnd = advancePastToken(trimmed, cursor);
+            String token = trimmed.substring(cursor, tokenEnd);
+            cursor = tokenEnd;
+            if (!"run".equals(token)) {
+                continue;
+            }
+            int nextStart = skipWhitespace(trimmed, cursor);
+            if (nextStart >= trimmed.length()) {
+                break;
+            }
+            int nextEnd = advancePastToken(trimmed, nextStart);
+            String nextRaw = trimmed.substring(nextStart, nextEnd);
+            if ("run".equals(nextRaw) || EXECUTE_SCORE_OPERATORS.contains(nextRaw)) {
+                continue;
+            }
+            String subCmd = extractCommandToken(nextRaw);
+            if (subCmd.isEmpty()) {
+                continue;
+            }
+            tokens.add(subCmd);
+            depth++;
+            cursor = nextEnd;
+            if (!"execute".equals(stripCommandNamespace(subCmd))) {
+                break;
+            }
+        }
+        return tokens;
+    }
+
+    static boolean isCompletingExecuteRunCommand(String trimmedLeadingBuffer) {
+        if (trimmedLeadingBuffer == null || trimmedLeadingBuffer.isEmpty()) {
+            return false;
+        }
+        String lowered = trimmedLeadingBuffer.stripLeading().toLowerCase(Locale.ROOT);
+        int start = 0;
+        while (start < lowered.length() && lowered.charAt(start) == '/') {
+            start++;
+        }
+        if (start >= lowered.length()) {
+            return false;
+        }
+        int firstEnd = advancePastToken(lowered, start);
+        if (!"execute".equals(stripCommandNamespace(lowered.substring(start, firstEnd)))) {
+            return false;
+        }
+        boolean trailingWhitespace = Character.isWhitespace(lowered.charAt(lowered.length() - 1));
+        int cursor = firstEnd;
+        int depth = 0;
+        while (cursor < lowered.length() && depth < MAX_EXECUTE_UNWRAP_DEPTH) {
+            cursor = skipWhitespace(lowered, cursor);
+            if (cursor >= lowered.length()) {
+                return false;
+            }
+            int tokenEnd = advancePastToken(lowered, cursor);
+            String token = lowered.substring(cursor, tokenEnd);
+            cursor = tokenEnd;
+            if (!"run".equals(token)) {
+                continue;
+            }
+            int nextStart = skipWhitespace(lowered, cursor);
+            if (nextStart >= lowered.length()) {
+                return trailingWhitespace;
+            }
+            int nextEnd = advancePastToken(lowered, nextStart);
+            String nextRaw = lowered.substring(nextStart, nextEnd);
+            if ("run".equals(nextRaw) || EXECUTE_SCORE_OPERATORS.contains(nextRaw)) {
+                continue;
+            }
+            if (nextEnd == lowered.length() && !trailingWhitespace) {
+                return true;
+            }
+            String subCmd = extractCommandToken(nextRaw);
+            if (!"execute".equals(stripCommandNamespace(subCmd))) {
+                return false;
+            }
+            depth++;
+            cursor = nextEnd;
+        }
+        return false;
+    }
+
+    private static int skipWhitespace(String text, int index) {
+        int i = index;
+        while (i < text.length() && Character.isWhitespace(text.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int advancePastToken(String text, int start) {
+        int end = start;
+        while (end < text.length() && !Character.isWhitespace(text.charAt(end))) {
+            end++;
+        }
+        return end;
     }
 
     static boolean hasArgumentWhitespace(String trimmedLeadingBuffer) {

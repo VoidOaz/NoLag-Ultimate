@@ -21,11 +21,13 @@ final class Paper1218PacketInspector {
     private static final int MAX_CRASH_COLLECTION_SIZE = 4_096;
     private static final int MAX_NESTED_DEPTH = 10;
     private static final int MAX_INSPECTED_NODES = 192;
-    private static final float MAX_SAFE_PITCH_DEGREES = 360.0f;
-    private static final float MAX_SAFE_YAW_DEGREES = 1.0e9f;
+    private static final float MAX_SAFE_PITCH_DEGREES = 90.1f;
+    private static final float MAX_SAFE_YAW_DEGREES = 100_000.0f;
     private static final MethodHandle[] NO_GETTERS = new MethodHandle[0];
-    private static final PacketProfile EMPTY_PROFILE = new PacketProfile(false, false, false, false, NO_GETTERS);
+    private static final PacketProfile EMPTY_PROFILE = new PacketProfile(false, false, false, false, false, NO_GETTERS);
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.publicLookup();
+    private static final MethodHandles.Lookup PRIVATE_CALLER_LOOKUP = MethodHandles.lookup();
+    private static final Object[] EMPTY_ARGS = new Object[0];
     private static final MethodType OBJECT_TO_DOUBLE = MethodType.methodType(double.class, Object.class);
     private static final MethodType OBJECT_TO_FLOAT = MethodType.methodType(float.class, Object.class);
     private static final MethodType OBJECT_TO_BOOLEAN = MethodType.methodType(boolean.class, Object.class);
@@ -38,6 +40,7 @@ final class Paper1218PacketInspector {
             boolean customPayload,
             boolean windowClick,
             boolean crashProne,
+            boolean criticalSync,
             MethodHandle[] crashCheckGetters
     ) {
     }
@@ -53,15 +56,16 @@ final class Paper1218PacketInspector {
                     || simpleName.contains("BEdit") || simpleName.contains("EditBook")
                     || customPayload || windowClick
                     || simpleName.contains("CreativeModeSlot") || simpleName.contains("CreativeSlot")
-                    || simpleName.contains("Command")
+                    || simpleName.contains("CommandBlock") || simpleName.contains("CommandMinecart")
                     || simpleName.contains("Jigsaw") || simpleName.contains("StructureBlock")
                     || simpleName.contains("RenameItem") || simpleName.contains("ItemName")
                     || simpleName.contains("SelectBundleItem") || simpleName.contains("Bundle")
                     || simpleName.contains("ResourcePack") || simpleName.contains("Cookie")
                     || simpleName.contains("ClientInformation") || simpleName.contains("Settings")
-                    || simpleName.contains("Chat") || tabComplete;
+                    || tabComplete;
+            boolean criticalSync = isCriticalSyncPacket(type, simpleName);
             MethodHandle[] getters = crashProne ? resolveCrashCheckGetters(type) : NO_GETTERS;
-            return new PacketProfile(tabComplete, customPayload, windowClick, crashProne, getters);
+            return new PacketProfile(tabComplete, customPayload, windowClick, crashProne, criticalSync, getters);
         }
     };
 
@@ -321,7 +325,6 @@ final class Paper1218PacketInspector {
 
     private static MethodHandle[] resolveCrashCheckGetters(Class<?> type) {
         List<MethodHandle> result = new ArrayList<>();
-        MethodHandles.Lookup privateLookup = MethodHandles.lookup();
         for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
             for (Field field : current.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers())) continue;
@@ -343,14 +346,40 @@ final class Paper1218PacketInspector {
                     continue;
                 }
                 try {
-                    if (field.trySetAccessible()) {
-                        result.add(privateLookup.unreflectGetter(field).asType(OBJECT_TO_OBJECT));
+                    MethodHandle getter = unreflectFieldGetter(field);
+                    if (getter != null) {
+                        result.add(getter.asType(OBJECT_TO_OBJECT));
                     }
                 } catch (IllegalAccessException | RuntimeException | LinkageError ignored) {
                 }
             }
         }
         return result.isEmpty() ? NO_GETTERS : result.toArray(MethodHandle[]::new);
+    }
+
+    private static boolean isCriticalSyncPacket(Class<?> type, String simpleName) {
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            String name = current.getSimpleName();
+            if (name.contains("KeepAlive")
+                    || name.contains("Pong")
+                    || name.equals("ServerboundMovePlayerPacket")
+                    || name.equals("PacketPlayInFlying")
+                    || name.equals("ServerboundMoveVehiclePacket")
+                    || name.equals("PacketPlayInVehicleMove")
+                    || name.contains("AcceptTeleportation")
+                    || name.contains("TeleportAccept")
+                    || name.contains("ClientTickEnd")
+                    || name.contains("ChunkBatchReceived")
+                    || name.contains("ConfigurationAcknowledged")
+                    || name.contains("FinishConfiguration")
+                    || name.contains("ContainerClose")
+                    || name.contains("CloseWindow")
+                    || name.contains("ResourcePack")
+                    || name.contains("CookieResponse")) {
+                return true;
+            }
+        }
+        return simpleName.contains("KeepAlive") || simpleName.contains("Pong");
     }
 
     private static boolean isNestedPayloadCandidate(Class<?> fieldType) {
@@ -505,7 +534,8 @@ final class Paper1218PacketInspector {
             return unreflectMethod(method).asType(OBJECT_TO_BOOLEAN);
         }
         Field field = findField(type, boolean.class, fieldNames);
-        return field == null ? null : MethodHandles.lookup().unreflectGetter(field).asType(OBJECT_TO_BOOLEAN);
+        MethodHandle getter = unreflectFieldGetter(field);
+        return getter == null ? null : getter.asType(OBJECT_TO_BOOLEAN);
     }
 
     private static MethodHandle numericGetter(Class<?> concreteType, Class<?> baseType, Class<?> resultType,
@@ -537,16 +567,74 @@ final class Paper1218PacketInspector {
         if (field == null && baseType != concreteType) {
             field = findField(baseType, resultType, fieldNames);
         }
-        return field == null ? null : MethodHandles.lookup().unreflectGetter(field)
+        MethodHandle getter = unreflectFieldGetter(field);
+        return getter == null ? null : getter
                 .asType(resultType == double.class ? OBJECT_TO_DOUBLE : OBJECT_TO_FLOAT);
+    }
+
+    private static MethodHandle unreflectFieldGetter(Field field) throws IllegalAccessException {
+        if (field == null) {
+            return null;
+        }
+        if (Modifier.isPublic(field.getModifiers()) && Modifier.isPublic(field.getDeclaringClass().getModifiers())) {
+            try {
+                return LOOKUP.unreflectGetter(field);
+            } catch (IllegalAccessException ignored) {
+            }
+        }
+        if (!field.trySetAccessible()) {
+            return null;
+        }
+        try {
+            return MethodHandles.privateLookupIn(field.getDeclaringClass(), PRIVATE_CALLER_LOOKUP)
+                    .unreflectGetter(field);
+        } catch (IllegalAccessException ignored) {
+        }
+        try {
+            return PRIVATE_CALLER_LOOKUP.unreflectGetter(field);
+        } catch (IllegalAccessException ignored) {
+        }
+        try {
+            MethodHandle reflectiveGet = PRIVATE_CALLER_LOOKUP.findVirtual(
+                    Field.class, "get", MethodType.methodType(Object.class, Object.class));
+            return reflectiveGet.bindTo(field);
+        } catch (NoSuchMethodException e) {
+            IllegalAccessException wrapper = new IllegalAccessException(e.getMessage());
+            wrapper.initCause(e);
+            throw wrapper;
+        }
     }
 
     private static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
         if (Modifier.isPublic(method.getModifiers()) && Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
-            return LOOKUP.unreflect(method);
+            try {
+                return LOOKUP.unreflect(method);
+            } catch (IllegalAccessException ignored) {
+            }
         }
         if (method.trySetAccessible()) {
-            return MethodHandles.lookup().unreflect(method);
+            try {
+                return MethodHandles.privateLookupIn(method.getDeclaringClass(), PRIVATE_CALLER_LOOKUP)
+                        .unreflect(method);
+            } catch (IllegalAccessException ignored) {
+            }
+            try {
+                return PRIVATE_CALLER_LOOKUP.unreflect(method);
+            } catch (IllegalAccessException ignored) {
+            }
+            try {
+                MethodHandle reflectiveInvoke = PRIVATE_CALLER_LOOKUP.findVirtual(
+                        Method.class, "invoke", MethodType.methodType(Object.class, Object.class, Object[].class))
+                        .bindTo(method);
+                if (method.getParameterCount() == 0) {
+                    return MethodHandles.insertArguments(reflectiveInvoke, 1, (Object) EMPTY_ARGS);
+                }
+                return reflectiveInvoke.asCollector(Object[].class, method.getParameterCount());
+            } catch (NoSuchMethodException e) {
+                IllegalAccessException wrapper = new IllegalAccessException(e.getMessage());
+                wrapper.initCause(e);
+                throw wrapper;
+            }
         }
         return LOOKUP.unreflect(method);
     }

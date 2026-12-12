@@ -3,6 +3,7 @@ package me.nolag.modules.physics;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RedstoneActivityWindowTest {
@@ -47,19 +48,25 @@ class RedstoneActivityWindowTest {
     }
 
     @Test
-    void retiresAfterExpiration() {
+    void retiresAfterExpirationIncludingEmptyWindow() {
         RedstoneActivityWindow window = new RedstoneActivityWindow();
         window.record(10L, WINDOW, 8);
         assertTrue(window.retireIfExpired(1_000L, 100L));
         assertEquals(-1, window.record(1_100L, WINDOW, 8));
+
+        RedstoneActivityWindow emptyWindow = new RedstoneActivityWindow(WINDOW);
+        assertFalse(emptyWindow.retireIfExpired(50L, 100L));
+        assertTrue(emptyWindow.retireIfExpired(200L, 100L));
     }
 
     @Test
-    void reportsRecentUpdateCount() {
+    void reportsRecentUpdateCountWithoutMutatingHistory() {
         RedstoneActivityWindow window = new RedstoneActivityWindow();
         window.record(10L, WINDOW, 8);
-        window.record(20L, WINDOW, 8);
-        assertEquals(2, window.getUpdates(30L, WINDOW));
+        window.record(260L, WINDOW, 8);
+        assertEquals(2, window.getUpdates(300L, WINDOW));
+        assertEquals(2, window.activeBuckets(300L, WINDOW));
         assertEquals(0, window.getUpdates(2_000L, WINDOW));
+        assertEquals(2, window.getUpdates(300L, WINDOW));
     }
 }

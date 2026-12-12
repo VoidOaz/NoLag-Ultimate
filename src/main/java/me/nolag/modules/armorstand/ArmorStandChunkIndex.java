@@ -9,13 +9,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public final class ArmorStandChunkIndex {
 
-    private final Map<ChunkKey, ChunkCounter> chunks = new LinkedHashMap<>();
+    private final Map<ChunkKey, ChunkCounter> chunks = new LinkedHashMap<>(64, 0.75f, true);
     private final Map<UUID, ChunkKey> entityChunks = new LinkedHashMap<>();
     private final Object lock = new Object();
+    private int emptyChunkCount;
 
     public int count(ChunkKey key) {
         if (key == null) {
@@ -31,13 +33,13 @@ public final class ArmorStandChunkIndex {
         if (key == null) {
             return 0;
         }
-        Collection<UUID> initial = initialEntities == null ? null : initialEntities.get();
         synchronized (lock) {
             ChunkCounter existing = chunks.get(key);
             if (existing != null && existing.initialized) {
                 return existing.entities.size();
             }
-            ChunkCounter counter = counter(key);
+            Collection<UUID> initial = initialEntities == null ? null : initialEntities.get();
+            ChunkCounter counter = counterLocked(key);
             if (initial != null) {
                 for (UUID entityId : initial) {
                     if (entityId != null) {
@@ -68,7 +70,8 @@ public final class ArmorStandChunkIndex {
                 ? Set.of()
                 : new HashSet<>(liveEntityIds);
         synchronized (lock) {
-            ChunkCounter counter = counter(key);
+            ChunkCounter counter = counterLocked(key);
+            boolean wasEmptyBeforeRemove = counter.entities.isEmpty();
             counter.entities.removeIf(trackedId -> {
                 if (live.contains(trackedId)) {
                     return false;
@@ -76,6 +79,9 @@ public final class ArmorStandChunkIndex {
                 entityChunks.remove(trackedId, key);
                 return true;
             });
+            if (!wasEmptyBeforeRemove && counter.entities.isEmpty()) {
+                emptyChunkCount++;
+            }
             for (UUID liveId : live) {
                 if (liveId != null) {
                     registerLocked(liveId, key);
@@ -119,10 +125,14 @@ public final class ArmorStandChunkIndex {
                 return 0;
             }
             int size = removed.entities.size();
-            for (UUID entityId : removed.entities) {
-                entityChunks.remove(entityId, key);
+            if (size == 0) {
+                emptyChunkCount = Math.max(0, emptyChunkCount - 1);
+            } else {
+                for (UUID entityId : removed.entities) {
+                    entityChunks.remove(entityId, key);
+                }
+                removed.entities.clear();
             }
-            removed.entities.clear();
             return size;
         }
     }
@@ -139,9 +149,15 @@ public final class ArmorStandChunkIndex {
                 ChunkKey key = entry.getKey();
                 if (worldId.equals(key.worldId())) {
                     ChunkCounter counter = entry.getValue();
-                    removed += counter.entities.size();
-                    for (UUID entityId : counter.entities) {
-                        entityChunks.remove(entityId, key);
+                    int count = counter.entities.size();
+                    if (count == 0) {
+                        emptyChunkCount = Math.max(0, emptyChunkCount - 1);
+                    } else {
+                        removed += count;
+                        for (UUID entityId : counter.entities) {
+                            entityChunks.remove(entityId, key);
+                        }
+                        counter.entities.clear();
                     }
                     iterator.remove();
                 }
@@ -154,12 +170,19 @@ public final class ArmorStandChunkIndex {
         synchronized (lock) {
             chunks.clear();
             entityChunks.clear();
+            emptyChunkCount = 0;
         }
     }
 
     public int trackedChunkCount() {
         synchronized (lock) {
             return chunks.size();
+        }
+    }
+
+    public int emptyChunkCount() {
+        synchronized (lock) {
+            return emptyChunkCount;
         }
     }
 
@@ -175,27 +198,64 @@ public final class ArmorStandChunkIndex {
         }
     }
 
+    public List<ChunkKey> nonEmptyChunkKeys() {
+        synchronized (lock) {
+            List<ChunkKey> result = new ArrayList<>();
+            for (Map.Entry<ChunkKey, ChunkCounter> entry : chunks.entrySet()) {
+                if (!entry.getValue().isEmpty()) {
+                    result.add(entry.getKey());
+                }
+            }
+            return result;
+        }
+    }
+
     public int trimToSize(int maxChunks) {
+        return trimToSize(maxChunks, null);
+    }
+
+    public int trimToSize(int maxChunks, Predicate<ChunkKey> loadedCheck) {
+        int limit = Math.max(0, maxChunks);
+        int maxEmptyAllowed = limit == 0 ? 0 : Math.min(limit, Math.max(64, limit / 4));
         int removed = 0;
         synchronized (lock) {
-            Iterator<Map.Entry<ChunkKey, ChunkCounter>> iterator = chunks.entrySet().iterator();
-            while (iterator.hasNext()) {
-                Map.Entry<ChunkKey, ChunkCounter> entry = iterator.next();
-                if (!entry.getValue().isEmpty()) {
-                    continue;
-                }
-                iterator.remove();
-                removed++;
+            if (chunks.size() <= limit && emptyChunkCount <= maxEmptyAllowed) {
+                return 0;
             }
-            int limit = Math.max(0, maxChunks);
-            if (limit > 0 && chunks.size() > limit) {
-                Iterator<Map.Entry<ChunkKey, ChunkCounter>> evict = chunks.entrySet().iterator();
-                while (evict.hasNext() && chunks.size() > limit) {
-                    Map.Entry<ChunkKey, ChunkCounter> entry = evict.next();
-                    for (UUID entityId : entry.getValue().entities) {
+            if (emptyChunkCount > maxEmptyAllowed || (limit > 0 && chunks.size() > limit && emptyChunkCount > 0)) {
+                int targetEmpty = (limit > 0 && chunks.size() > limit)
+                        ? Math.max(0, emptyChunkCount - (chunks.size() - limit))
+                        : maxEmptyAllowed;
+                int emptyCap = Math.min(maxEmptyAllowed, targetEmpty);
+                Iterator<Map.Entry<ChunkKey, ChunkCounter>> emptyIterator = chunks.entrySet().iterator();
+                while (emptyIterator.hasNext() && emptyChunkCount > emptyCap) {
+                    Map.Entry<ChunkKey, ChunkCounter> entry = emptyIterator.next();
+                    if (entry.getValue().isEmpty()) {
+                        emptyIterator.remove();
+                        emptyChunkCount = Math.max(0, emptyChunkCount - 1);
+                        removed++;
+                    }
+                }
+            }
+            if (chunks.size() > limit) {
+                Iterator<Map.Entry<ChunkKey, ChunkCounter>> lruIterator = chunks.entrySet().iterator();
+                while (lruIterator.hasNext() && chunks.size() > limit) {
+                    Map.Entry<ChunkKey, ChunkCounter> entry = lruIterator.next();
+                    ChunkCounter counter = entry.getValue();
+                    if (counter.isEmpty()) {
+                        emptyChunkCount = Math.max(0, emptyChunkCount - 1);
+                        lruIterator.remove();
+                        removed++;
+                        continue;
+                    }
+                    if (loadedCheck == null || loadedCheck.test(entry.getKey())) {
+                        continue;
+                    }
+                    for (UUID entityId : counter.entities) {
                         entityChunks.remove(entityId, entry.getKey());
                     }
-                    evict.remove();
+                    counter.entities.clear();
+                    lruIterator.remove();
                     removed++;
                 }
             }
@@ -208,7 +268,13 @@ public final class ArmorStandChunkIndex {
         if (previous != null && !previous.equals(key)) {
             detachLocked(entityId, previous);
         }
-        return counter(key).entities.add(entityId);
+        ChunkCounter target = counterLocked(key);
+        boolean wasEmpty = target.entities.isEmpty();
+        boolean added = target.entities.add(entityId);
+        if (added && wasEmpty) {
+            emptyChunkCount = Math.max(0, emptyChunkCount - 1);
+        }
+        return true;
     }
 
     private void detachLocked(UUID entityId, ChunkKey key) {
@@ -216,14 +282,25 @@ public final class ArmorStandChunkIndex {
         if (old == null) {
             return;
         }
-        old.entities.remove(entityId);
-        if (old.entities.isEmpty()) {
-            chunks.remove(key);
+        boolean removed = old.entities.remove(entityId);
+        if (removed && old.entities.isEmpty()) {
+            if (old.initialized) {
+                emptyChunkCount++;
+            } else {
+                chunks.remove(key);
+            }
         }
     }
 
-    private ChunkCounter counter(ChunkKey key) {
-        return chunks.computeIfAbsent(key, ignored -> new ChunkCounter());
+    private ChunkCounter counterLocked(ChunkKey key) {
+        ChunkCounter existing = chunks.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        ChunkCounter created = new ChunkCounter();
+        chunks.put(key, created);
+        emptyChunkCount++;
+        return created;
     }
 
     public static final class ChunkKey {

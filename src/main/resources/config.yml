@@ -12,7 +12,7 @@ settings:
   lag-spike-overrun-ms: 150.0
   # Maximum tracked redstone power updates per block before the count is considered excessive (range: 20 - 10000).
   max-redstone-updates: 100
-  # Maximum Armor Stands allowed per chunk (range: 1 - 5000).
+  # Maximum Armor Stands allowed per chunk (range: 0 - 5000; 0 disables the limiter).
   armor-stand-limit-per-chunk: 15
   # Entries kept in the per-player command cooldown table (range: 64 - 65536).
   # When full, expired entries go first and then the least recently used entry.
@@ -152,6 +152,15 @@ features:
     sampling-interval-ticks: 60
     # Command suggested in lag alerts for detailed inspection.
     inspect-command: "/nolag plugins"
+    listener-leak:
+      # Multi-minute trend window for listener leak detection (range: 30 - 1800 sec).
+      window-seconds: 180
+      # Minimum net new listeners over the window before alerting (range: 5 - 500).
+      min-growth: 20
+      # Minimum active listeners required to flag a leak (range: 10 - 2000).
+      min-count: 80
+      # Consecutive upward samples without drops required across the window (range: 2 - 30).
+      min-increasing-samples: 4
 
   item-expiry:
     enabled: true
@@ -160,6 +169,8 @@ features:
     # whenever the configured value differs from the vanilla timer.
     lifetime-seconds: 240
     protect-named-items: true
+    protect-enchanted-items: true
+    protect-custom-meta-items: false
 
   performance-analyzer:
     enabled: true
@@ -251,12 +262,15 @@ features:
     log-violations: false
     player-messages: true
     bypass-permission: "nolag.flood.bypass"
+    whitelisted-worlds: []
     # Flow-cell capacity & machine tracking bounds.
     max-flow-cells-per-world: 128          # range: 16 - 512
     max-dispenser-tracks: 4096             # range: 64 - 16384
     max-emergency-zone-chunks: 1024        # range: 64 - 8192
     max-watch-zone-chunks: 2048            # range: 64 - 16384
     machine-inspection-radius: 2           # range: 1 - 4
+    max-inspection-blocks: 96              # range: 32 - 256
+    max-deep-inspections-per-tick: 4       # range: 1 - 32
     machine-track-radius: 10               # range: 4 - 16
     max-machine-tracks: 48                 # range: 8 - 128
     machine-min-pulses: 3                  # range: 2 - 8
@@ -269,10 +283,10 @@ features:
     critical-source-burst-threshold: 20    # range: player-source-burst-threshold - 96
     compact-source-threshold: 8            # range: 3 - 32
     source-compact-radius-blocks: 4        # range: 2 - 8
-    minimum-dispenser-redstone-signals: 2  # range: 1 - 8
+    minimum-dispenser-redstone-signals: 1  # range: 1 - 8 (excludes the dispenser itself)
     dispenser-max-pulses: 10               # range: 6 - 32
-    flow-burst-confidence-bonus: 32        # range: 8 - 128
-    player-source-confidence-bonus: 12     # range: 4 - 64
+    flow-burst-signal-count: 3             # range: 1 - 16
+    player-source-signal-count: 2          # range: 1 - 16
     # Window & TTL durations in milliseconds.
     flow-analysis-interval-ms: 200         # range: 50 - 1000
     flow-window-ms: 1000                   # range: 250 - 5000
@@ -364,12 +378,16 @@ optimization:
     emergency-mspt: 55.0
 
 advanced-optimization:
-  # TPS below which rapid redstone updates are throttled when anti-lag-machine is active (range: 1.0 - 20.0).
+  # TPS below which rapid redstone updates are throttled when anti-lag-machine is active (range: 1.0 - 19.0).
   physics-freeze-tps: 15.0
 
-  # Forces redstone power increases back to their old value while TPS is below physics-freeze-tps.
-  # WARNING: this can permanently stall pistons, repeaters, comparators and observer circuits.
+  # Softly dampens sustained oscillating redstone signals while TPS is below physics-freeze-tps
+  # and queues automatic recovery when the throttle window closes.
   redstone-hard-throttle-enabled: false
+
+  # Permission and worlds exempt from physics redstone dampening.
+  physics-bypass-permission: "nolag.physics.bypass"
+  physics-whitelisted-worlds: []
 
   command-filter:
     enabled: true
@@ -394,11 +412,13 @@ advanced-optimization:
 tnt-protection:
   # Maximum primed TNT & explosive minecarts per chunk (range: 1 - 1000).
   max-primed-tnt-per-chunk: 25
-  # Block-list size above which the item drop yield is lowered (range: 1 - 10000).
+  # Block-list size above which the item drop yield is gradually lowered (range: 1 - 10000).
   # This only reduces item drops; blocks are still destroyed. It does not protect terrain.
-  drop-suppression-threshold: 50
-  # Yield applied above drop-suppression-threshold (range: 0.0 - 1.0).
-  drop-suppression-yield: 0.0
+  drop-suppression-threshold: 120
+  # Minimum yield applied above drop-suppression-threshold (range: 0.0 - 1.0).
+  drop-suppression-yield: 0.35
+  # Only suppress explosion drops at or below this TPS (0 disables the TPS gate).
+  drop-suppression-tps-gate: 18.5
   disable-explosion-fire: true
 
 messages:

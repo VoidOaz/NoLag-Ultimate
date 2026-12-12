@@ -2,12 +2,14 @@ package me.nolag.commands;
 
 import me.nolag.NoLag;
 import me.nolag.modules.netty.NettyProtectionModule;
+import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.logging.Level;
 
 public final class NettyCommand implements SubCommand {
 
@@ -86,17 +88,29 @@ public final class NettyCommand implements SubCommand {
         var scheduler = plugin.getSchedulerAdapter();
         if (scheduler == null) {
             if (Bukkit.isPrimaryThread()) {
-                action.run();
-                ctx.send(message);
+                executeNettyAction(ctx, action, message);
             } else {
                 ctx.prefixed("&cScheduler unavailable; Netty action was not executed.");
             }
             return;
         }
-        scheduler.runGlobal(() -> {
+        TaskHandle handle = scheduler.runGlobal(() -> executeNettyAction(ctx, action, message));
+        if (handle == null || handle.isCancelled()) {
+            ctx.prefixed("&cFailed to schedule Netty action; please try again.");
+        }
+    }
+
+    private void executeNettyAction(CommandContext ctx, Runnable action, Component successMessage) {
+        try {
             action.run();
-            ctx.sender().sendMessage(message);
-        });
+            ctx.send(successMessage);
+        } catch (RuntimeException | LinkageError exception) {
+            plugin.getLogger().log(Level.WARNING, "Netty command action failed", exception);
+            String reason = exception.getMessage() == null || exception.getMessage().isBlank()
+                    ? exception.getClass().getSimpleName()
+                    : exception.getMessage();
+            ctx.prefixed("&cNetty action failed: " + reason);
+        }
     }
 
     private void showStatus(CommandContext ctx, NettyProtectionModule netty) {

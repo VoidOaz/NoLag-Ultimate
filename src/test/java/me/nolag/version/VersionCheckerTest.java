@@ -29,6 +29,19 @@ class VersionCheckerTest {
         assertFalse(VersionChecker.isVersionSupported("1.21.9"));
         assertFalse(VersionChecker.isVersionSupported("1.20.4"));
         assertTrue(VersionChecker.isVersionInSupportedFamily(1, 21, 9));
+        assertTrue(VersionChecker.isVersionInSupportedFamily(26, 0, 0));
         assertFalse(VersionChecker.isVersionInSupportedFamily(1, 20, 4));
+        assertFalse(VersionChecker.isVersionInSupportedFamily(1, 22, 0));
+    }
+
+    @Test
+    void supportedVersionSetMatchesRangeConstants() {
+        var versions = VersionChecker.getSupportedVersions();
+        assertTrue(versions.contains("1.21"));
+        assertTrue(versions.contains("1.21.8"));
+        assertFalse(versions.contains("1.21.9"));
+        for (String version : versions) {
+            assertTrue(VersionChecker.isVersionSupported(version));
+        }
     }
 }

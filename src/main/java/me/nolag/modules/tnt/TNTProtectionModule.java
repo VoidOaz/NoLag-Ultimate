@@ -64,8 +64,9 @@ public final class TNTProtectionModule implements Listener {
     private volatile boolean tntProtectionEnabled = true;
     private volatile boolean antiTntChainEnabled = true;
     private volatile int maxPrimedTntPerChunk = 25;
-    private volatile int dropSuppressionThreshold = 50;
-    private volatile float dropSuppressionYield = 0.0F;
+    private volatile int dropSuppressionThreshold = 120;
+    private volatile float dropSuppressionYield = 0.35F;
+    private volatile double dropSuppressionTpsGate = 18.5D;
     private volatile boolean disableExplosionFire = true;
     private volatile boolean trackingDegraded;
 
@@ -84,11 +85,14 @@ public final class TNTProtectionModule implements Listener {
                 config.getInt("tnt-protection.max-primed-tnt-per-chunk", 25)));
         dropSuppressionThreshold = Math.max(1, Math.min(10_000,
                 config.getInt("tnt-protection.drop-suppression-threshold",
-                        config.getInt("tnt-protection.yield-zero-threshold", 50))));
+                        config.getInt("tnt-protection.yield-zero-threshold", 120))));
         double configuredYield = config.getDouble("tnt-protection.drop-suppression-yield",
-                config.getDouble("tnt-protection.yield-zero-value", 0.0D));
+                config.getDouble("tnt-protection.yield-zero-value", 0.35D));
         dropSuppressionYield = (float) (Double.isFinite(configuredYield)
-                ? Math.max(0.0D, Math.min(1.0D, configuredYield)) : 0.0D);
+                ? Math.max(0.0D, Math.min(1.0D, configuredYield)) : 0.35D);
+        double configuredTpsGate = config.getDouble("tnt-protection.drop-suppression-tps-gate", 18.5D);
+        dropSuppressionTpsGate = Double.isFinite(configuredTpsGate)
+                ? Math.max(0.0D, Math.min(20.0D, configuredTpsGate)) : 18.5D;
         disableExplosionFire = config.getBoolean("tnt-protection.disable-explosion-fire", true);
 
         if (tntProtectionEnabled) {
@@ -650,11 +654,41 @@ public final class TNTProtectionModule implements Listener {
             return;
         }
         explosionsObserved.increment();
-        if (event.blockList().size() >= dropSuppressionThreshold
-                && event.getYield() > dropSuppressionYield) {
-            event.setYield(dropSuppressionYield);
+        int blockCount = event.blockList().size();
+        if (blockCount < dropSuppressionThreshold || event.getYield() <= dropSuppressionYield) {
+            return;
+        }
+        if (dropSuppressionTpsGate > 0.0D) {
+            var monitor = plugin.getTPSMonitor();
+            if (monitor != null) {
+                double tps = monitor.getTPS();
+                if (Double.isFinite(tps) && tps > dropSuppressionTpsGate && blockCount < dropSuppressionThreshold * 2) {
+                    return;
+                }
+            }
+        }
+        float adjustedYield = computeAdjustedExplosionYield(
+                event.getYield(), blockCount, dropSuppressionThreshold, dropSuppressionYield);
+        if (adjustedYield < event.getYield()) {
+            event.setYield(adjustedYield);
             dropSuppressions.increment();
         }
+    }
+
+    static float computeAdjustedExplosionYield(float currentYield,
+                                               int brokenBlocks,
+                                               int threshold,
+                                               float configuredFloorYield) {
+        if (brokenBlocks < threshold || currentYield <= configuredFloorYield) {
+            return currentYield;
+        }
+        int severeThreshold = Math.max(threshold + 1, threshold * 2);
+        if (brokenBlocks >= severeThreshold) {
+            return configuredFloorYield;
+        }
+        double ratio = (double) (brokenBlocks - threshold) / (double) (severeThreshold - threshold);
+        double scaled = currentYield - (currentYield - configuredFloorYield) * ratio;
+        return (float) Math.max(configuredFloorYield, Math.min(currentYield, scaled));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)

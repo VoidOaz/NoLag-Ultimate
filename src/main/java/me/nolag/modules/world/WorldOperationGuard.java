@@ -4,20 +4,22 @@ import java.util.TreeMap;
 
 public final class WorldOperationGuard {
 
+    private static final long DEFAULT_HARD_CAP_NANOS = 120_000_000_000L;
+
     private final TreeMap<Long, Integer> activeStarts = new TreeMap<>();
     private int activeOperations;
     private long protectionUntilNanos = Long.MIN_VALUE;
 
     public synchronized void beginOperation(long startNanos) {
-        activeOperations++;
         activeStarts.merge(startNanos, 1, Integer::sum);
+        syncActiveOperationCount();
     }
 
     public synchronized void finishOperation(long startNanos, long nowNanos, long recoveryNanos) {
         if (!removeStart(startNanos)) {
             return;
         }
-        activeOperations--;
+        syncActiveOperationCount();
         if (activeOperations == 0) {
             protectFor(nowNanos, recoveryNanos);
         }
@@ -25,20 +27,30 @@ public final class WorldOperationGuard {
 
     public synchronized void cancelOperation(long startNanos) {
         if (removeStart(startNanos)) {
-            activeOperations--;
+            syncActiveOperationCount();
         }
     }
 
     public synchronized int abandonOlderThan(long nowNanos, long maxAgeNanos) {
+        return abandonOlderThan(nowNanos, maxAgeNanos, 0L);
+    }
+
+    public synchronized int abandonOlderThan(long nowNanos, long maxAgeNanos, long recoveryNanos) {
         int abandoned = 0;
         while (!activeStarts.isEmpty()) {
             long oldest = activeStarts.firstKey();
             if (nowNanos - oldest < maxAgeNanos) {
                 break;
             }
-            abandoned += activeStarts.remove(oldest);
+            Integer removedCount = activeStarts.remove(oldest);
+            if (removedCount != null && removedCount > 0) {
+                abandoned += removedCount;
+            }
         }
-        activeOperations -= abandoned;
+        syncActiveOperationCount();
+        if (abandoned > 0 && activeOperations == 0 && recoveryNanos > 0L) {
+            protectFor(nowNanos, recoveryNanos);
+        }
         return abandoned;
     }
 
@@ -62,7 +74,7 @@ public final class WorldOperationGuard {
     }
 
     public synchronized boolean isOperationRunning() {
-        return activeOperations > 0;
+        return activeOperations > 0 && !activeStarts.isEmpty();
     }
 
     public synchronized boolean isOperationRunning(long nowNanos, long hardCapNanos) {
@@ -70,7 +82,11 @@ public final class WorldOperationGuard {
     }
 
     public synchronized boolean isProtected(long nowNanos) {
-        return isOperationRunning() || getRemainingProtectionNanos(nowNanos) > 0L;
+        return isProtected(nowNanos, DEFAULT_HARD_CAP_NANOS);
+    }
+
+    public synchronized boolean isProtected(long nowNanos, long hardCapNanos) {
+        return isOperationRunning(nowNanos, hardCapNanos) || getRemainingProtectionNanos(nowNanos) > 0L;
     }
 
     public synchronized int getActiveOperationCount() {
@@ -78,7 +94,7 @@ public final class WorldOperationGuard {
     }
 
     public synchronized long getOldestOperationStartNanos() {
-        return activeStarts.isEmpty() ? 0L : activeStarts.firstKey();
+        return activeStarts.isEmpty() ? Long.MIN_VALUE : activeStarts.firstKey();
     }
 
     public synchronized long getRemainingProtectionNanos(long nowNanos) {
@@ -93,9 +109,19 @@ public final class WorldOperationGuard {
         return remaining;
     }
 
+    private void syncActiveOperationCount() {
+        int total = 0;
+        for (Integer count : activeStarts.values()) {
+            if (count != null && count > 0) {
+                total += count;
+            }
+        }
+        activeOperations = total;
+    }
+
     private boolean removeStart(long startNanos) {
         Integer count = activeStarts.remove(startNanos);
-        if (count == null) {
+        if (count == null || count <= 0) {
             return false;
         }
         if (count > 1) {

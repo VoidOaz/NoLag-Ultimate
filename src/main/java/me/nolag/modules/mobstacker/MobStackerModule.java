@@ -48,6 +48,7 @@ import org.bukkit.persistence.PersistentDataType;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -67,6 +68,7 @@ public final class MobStackerModule implements Listener {
             EquipmentSlot.FEET,
             EquipmentSlot.OFF_HAND
     };
+    private static final Attribute[] SNAPSHOT_ATTRIBUTES = resolveSnapshotAttributes();
 
     private final NoLag plugin;
     private final NamespacedKey stackAmountKey;
@@ -87,6 +89,12 @@ public final class MobStackerModule implements Listener {
     private int entityCursorOffset;
     private UUID cachedWorldId;
     private Chunk[] cachedWorldChunks;
+    private UUID activeChunkWorldId;
+    private int activeChunkX = Integer.MIN_VALUE;
+    private int activeChunkZ = Integer.MIN_VALUE;
+    private List<LivingEntity> activeChunkCandidates;
+    private Map<EntityType, List<LivingEntity>> activeChunkPeers;
+    private final Set<UUID> activeChunkMergedIds = new HashSet<>();
 
     private final AtomicLong totalMergedMobs = new AtomicLong();
 
@@ -152,6 +160,16 @@ public final class MobStackerModule implements Listener {
     private void clearChunkSnapshot() {
         cachedWorldId = null;
         cachedWorldChunks = null;
+        clearActiveChunkSnapshot();
+    }
+
+    private void clearActiveChunkSnapshot() {
+        activeChunkWorldId = null;
+        activeChunkX = Integer.MIN_VALUE;
+        activeChunkZ = Integer.MIN_VALUE;
+        activeChunkCandidates = null;
+        activeChunkPeers = null;
+        activeChunkMergedIds.clear();
     }
 
     private Chunk[] getLoadedChunksCached(World world) {
@@ -215,9 +233,12 @@ public final class MobStackerModule implements Listener {
                         hasMoreWork = true;
                         break;
                     }
+                } else {
+                    clearActiveChunkSnapshot();
                 }
                 chunkCursorIndex++;
                 entityCursorOffset = 0;
+                clearActiveChunkSnapshot();
                 if (System.nanoTime() - started >= sliceBudgetNanos) {
                     hasMoreWork = chunkCursorIndex < chunks.length || worldCursorIndex + 1 < worlds.size();
                     break;
@@ -247,55 +268,84 @@ public final class MobStackerModule implements Listener {
     }
 
     private boolean processChunkEntities(Chunk chunk, long sliceStartNanos) {
-        Entity[] rawEntities = chunk.getEntities();
-        if (rawEntities.length < minMobsToStack) {
-            return true;
-        }
+        UUID worldId = chunk.getWorld().getUID();
+        int chunkX = chunk.getX();
+        int chunkZ = chunk.getZ();
+        boolean sameSnapshot = activeChunkCandidates != null
+                && worldId.equals(activeChunkWorldId)
+                && chunkX == activeChunkX
+                && chunkZ == activeChunkZ;
 
-        List<LivingEntity> candidates = new ArrayList<>();
-        Map<EntityType, List<LivingEntity>> candidatesByType = new EnumMap<>(EntityType.class);
-        for (Entity entity : rawEntities) {
-            if (entity instanceof LivingEntity living && isStackCandidate(living)) {
-                candidates.add(living);
-                candidatesByType.computeIfAbsent(living.getType(), unused -> new ArrayList<>()).add(living);
+        if (!sameSnapshot || entityCursorOffset <= 0) {
+            clearActiveChunkSnapshot();
+            Entity[] rawEntities = chunk.getEntities();
+            if (rawEntities.length < minMobsToStack) {
+                entityCursorOffset = 0;
+                return true;
             }
+            List<LivingEntity> candidates = new ArrayList<>();
+            Map<EntityType, List<LivingEntity>> candidatesByType = new EnumMap<>(EntityType.class);
+            for (Entity entity : rawEntities) {
+                if (entity instanceof LivingEntity living && isStackCandidate(living)) {
+                    candidates.add(living);
+                    candidatesByType.computeIfAbsent(living.getType(), unused -> new ArrayList<>()).add(living);
+                }
+            }
+            if (candidates.size() < 2) {
+                entityCursorOffset = 0;
+                return true;
+            }
+            activeChunkWorldId = worldId;
+            activeChunkX = chunkX;
+            activeChunkZ = chunkZ;
+            activeChunkCandidates = candidates;
+            activeChunkPeers = candidatesByType;
+            entityCursorOffset = 0;
         }
 
+        List<LivingEntity> candidates = activeChunkCandidates;
+        Map<EntityType, List<LivingEntity>> candidatesByType = activeChunkPeers;
         int total = candidates.size();
-        if (total < 2) {
+        int index = Math.max(0, entityCursorOffset);
+        if (index >= total) {
+            clearActiveChunkSnapshot();
+            entityCursorOffset = 0;
             return true;
         }
 
-        int currentOffset = entityCursorOffset;
-        int start = MobScanCursor.startIndex(currentOffset, total);
         int inspected = 0;
         double radiusSq = radius * radius;
         Location reusableOrigin = new Location(null, 0.0D, 0.0D, 0.0D);
         Location reusableOther = new Location(null, 0.0D, 0.0D, 0.0D);
 
-        for (int i = 0; i < total; i++) {
+        while (index < total) {
             if (inspected > 0 && (System.nanoTime() - sliceStartNanos) >= sliceBudgetNanos) {
-                entityCursorOffset = MobScanCursor.nextOffset(start, i, total);
+                entityCursorOffset = index;
                 return false;
             }
-            LivingEntity primary = candidates.get((start + i) % total);
-            if (!primary.isValid() || primary.isDead()) {
+            LivingEntity primary = candidates.get(index);
+            if (!primary.isValid() || primary.isDead()
+                    || activeChunkMergedIds.contains(primary.getUniqueId())) {
+                index++;
                 continue;
             }
             inspected++;
 
             List<LivingEntity> typePeers = candidatesByType.get(primary.getType());
             if (typePeers == null || typePeers.size() < 2) {
+                index++;
                 continue;
             }
 
             int currentAmount = getStackAmount(primary);
             if (currentAmount >= maxStackSize) {
+                index++;
                 continue;
             }
 
             Location origin = primary.getLocation(reusableOrigin);
             if (origin.getWorld() == null) {
+                index++;
                 continue;
             }
             List<MergeTarget> compatible = new ArrayList<>();
@@ -304,7 +354,8 @@ public final class MobStackerModule implements Listener {
             int peerChecks = 0;
 
             for (LivingEntity other : typePeers) {
-                if (other == primary || !other.isValid() || other.isDead()) {
+                if (other == primary || !other.isValid() || other.isDead()
+                        || activeChunkMergedIds.contains(other.getUniqueId())) {
                     continue;
                 }
                 if (inspected > 1 && (peerChecks & 15) == 0
@@ -336,19 +387,21 @@ public final class MobStackerModule implements Listener {
                     LivingEntity other = target.entity();
                     int otherAmount = target.amount();
                     currentAmount = MobStackAmount.normalize(currentAmount + otherAmount);
+                    activeChunkMergedIds.add(other.getUniqueId());
                     other.remove();
-                    typePeers.remove(other);
                     totalMergedMobs.addAndGet(otherAmount);
                 }
                 applyStackMetadata(primary, currentAmount);
             }
 
+            index++;
             if (budgetExceeded) {
-                entityCursorOffset = MobScanCursor.nextOffset(start, i + 1, total);
+                entityCursorOffset = index;
                 return false;
             }
         }
 
+        clearActiveChunkSnapshot();
         entityCursorOffset = 0;
         return true;
     }
@@ -472,15 +525,37 @@ public final class MobStackerModule implements Listener {
     }
 
     private MobSnapshot createSnapshot(LivingEntity source, String originalName, boolean originalVisible) {
-        Map<Attribute, AttributeSnapshot> attrs = new HashMap<>();
-        for (Attribute attr : org.bukkit.Registry.ATTRIBUTE) {
+        Map<Attribute, AttributeSnapshot> attrs = null;
+        for (Attribute attr : SNAPSHOT_ATTRIBUTES) {
             var inst = source.getAttribute(attr);
-            if (inst != null) {
-                attrs.put(attr, new AttributeSnapshot(inst.getBaseValue(), Set.copyOf(inst.getModifiers())));
+            if (inst == null) {
+                continue;
             }
+            var modifiers = inst.getModifiers();
+            double baseValue = inst.getBaseValue();
+            boolean hasModifiers = !modifiers.isEmpty();
+            boolean nonDefaultBase = Math.abs(baseValue - inst.getDefaultValue()) > 1.0E-6D;
+            if (!hasModifiers && !nonDefaultBase) {
+                continue;
+            }
+            if (attrs == null) {
+                attrs = new HashMap<>(4);
+            }
+            attrs.put(attr, new AttributeSnapshot(baseValue, hasModifiers ? Set.copyOf(modifiers) : Set.of()));
         }
         double maxHealth = MobSnapshot.resolveMaxHealth(source);
-        return new MobSnapshot(source, attrs, maxHealth, originalName, originalVisible);
+        return new MobSnapshot(source, attrs == null ? Map.of() : attrs, maxHealth, originalName, originalVisible);
+    }
+
+    private static Attribute[] resolveSnapshotAttributes() {
+        List<Attribute> attrs = new ArrayList<>();
+        try {
+            for (Attribute attr : org.bukkit.Registry.ATTRIBUTE) {
+                attrs.add(attr);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return attrs.toArray(Attribute[]::new);
     }
 
     private void captureOriginalNameIfAbsent(LivingEntity entity) {

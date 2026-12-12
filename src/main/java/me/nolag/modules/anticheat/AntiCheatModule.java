@@ -85,6 +85,14 @@ public final class AntiCheatModule {
         nettyBridge.shutdown();
     }
 
+    public void registerListeners(org.bukkit.plugin.PluginManager pluginManager) {
+        Objects.requireNonNull(pluginManager, "pluginManager cannot be null");
+        pluginManager.registerEvents(autoTotemCheck, plugin);
+        pluginManager.registerEvents(boatFlyCheck, plugin);
+        pluginManager.registerEvents(speedCheck, plugin);
+        pluginManager.registerEvents(reachCheck, plugin);
+    }
+
     public boolean isEnabled() {
         return enabled && (autoTotemCheck.isEnabled() || boatFlyCheck.isEnabled()
                 || speedCheck.isEnabled() || reachCheck.isEnabled());

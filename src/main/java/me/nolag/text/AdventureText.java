@@ -6,16 +6,19 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class AdventureText {
 
-    private static final int CACHE_LIMIT = 256;
-    private static final Map<String, Component> CACHE = new ConcurrentHashMap<>();
+    private static final int CACHE_LIMIT = 512;
+    private static final int MAX_CACHED_INPUT_LENGTH = 512;
+    private static final ConcurrentMap<String, Component> CACHE = new ConcurrentHashMap<>(256);
+    private static final ConcurrentLinkedQueue<String> CACHE_ORDER = new ConcurrentLinkedQueue<>();
     private static final MiniMessage MINI_MESSAGE = MiniMessage.builder().strict(false).build();
     private static final LegacyComponentSerializer AMPERSAND = LegacyComponentSerializer.builder()
             .character('&')
@@ -26,7 +29,8 @@ public final class AdventureText {
             .hexColors()
             .build();
     private static final PlainTextComponentSerializer PLAIN = PlainTextComponentSerializer.plainText();
-    private static final Pattern AMPERSAND_FORMAT = Pattern.compile("(?i)&(?:[0-9A-FK-OR]|#[0-9A-F]{6})");
+    private static final Pattern AMPERSAND_FORMAT = Pattern.compile("(?i)&(?:[0-9A-FK-OR]|#[0-9A-F]{6}|x(?:&[0-9A-F]){6})");
+    private static final Pattern BUNGEE_HEX_TOKEN = Pattern.compile("(?i)(?:&x(?:&[0-9A-F]){6}|\u00a7x(?:\u00a7[0-9A-F]){6})");
     private static final Pattern LEGACY_TOKEN = Pattern.compile("(?i)[&\u00a7](?:([0-9A-FK-OR])|#([0-9A-F]{6}))");
     private static final Pattern MINI_MESSAGE_TAG = Pattern.compile("<(/?!?)([a-zA-Z][a-zA-Z0-9_-]*|#[0-9a-fA-F]{6})(?::[^<>]*)?>");
     private static final Set<String> KNOWN_MINIMESSAGE_TAGS = Set.of(
@@ -63,11 +67,26 @@ public final class AdventureText {
             return cached;
         }
         Component parsed = parse(input);
-        if (CACHE.size() >= CACHE_LIMIT) {
-            CACHE.clear();
+        if (input.length() <= MAX_CACHED_INPUT_LENGTH) {
+            Component existing = CACHE.putIfAbsent(input, parsed);
+            if (existing != null) {
+                return existing;
+            }
+            CACHE_ORDER.offer(input);
+            while (CACHE.size() > CACHE_LIMIT) {
+                String eldest = CACHE_ORDER.poll();
+                if (eldest == null) {
+                    break;
+                }
+                CACHE.remove(eldest);
+            }
         }
-        CACHE.put(input, parsed);
         return parsed;
+    }
+
+    public static void clearCache() {
+        CACHE.clear();
+        CACHE_ORDER.clear();
     }
 
     private static Component parse(String input) {
@@ -164,16 +183,9 @@ public final class AdventureText {
         if (input == null || input.isEmpty()) {
             return "";
         }
-        StringBuilder out = new StringBuilder(input.length() + 8);
-        for (int i = 0; i < input.length(); i++) {
-            char c = input.charAt(i);
-            if (c == '&') {
-                out.append("&&");
-            } else {
-                out.append(c);
-            }
-        }
-        return out.toString();
+        String withoutBungeeHex = BUNGEE_HEX_TOKEN.matcher(input).replaceAll("");
+        String stripped = LEGACY_TOKEN.matcher(withoutBungeeHex).replaceAll("");
+        return stripped.indexOf('\u00a7') >= 0 ? stripped.replace("\u00a7", "") : stripped;
     }
 
     public static Component literal(String input) {

@@ -1,5 +1,7 @@
 package me.nolag.version;
 
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -20,8 +22,17 @@ public final class VersionChecker {
     public static final int MIN_VERIFIED_PATCH = 0;
     public static final int MAX_VERIFIED_PATCH = 8;
 
-    private static final Set<String> SUPPORTED_VERSIONS = Set.of(
-            "1.21", "1.21.1", "1.21.2", "1.21.3", "1.21.4", "1.21.5", "1.21.6", "1.21.7", "1.21.8");
+    private static final Set<String> SUPPORTED_VERSIONS = buildSupportedVersions();
+
+    private static Set<String> buildSupportedVersions() {
+        Set<String> versions = new LinkedHashSet<>();
+        for (int patch = MIN_VERIFIED_PATCH; patch <= MAX_VERIFIED_PATCH; patch++) {
+            versions.add(patch == 0
+                    ? SUPPORTED_MAJOR + "." + SUPPORTED_MINOR
+                    : SUPPORTED_MAJOR + "." + SUPPORTED_MINOR + "." + patch);
+        }
+        return Collections.unmodifiableSet(versions);
+    }
 
     private final String serverVersionString;
     private final int major;
@@ -120,7 +131,8 @@ public final class VersionChecker {
     }
 
     public static boolean isVersionInSupportedFamily(int major, int minor, int patch) {
-        return major == SUPPORTED_MAJOR && minor == SUPPORTED_MINOR && patch >= MIN_VERIFIED_PATCH;
+        return (major == SUPPORTED_MAJOR && minor == SUPPORTED_MINOR && patch >= MIN_VERIFIED_PATCH)
+                || (major == 26 && minor >= 0 && patch >= 0);
     }
 
     public static String resolveAdapterProfile(int major, int minor, int patch) {

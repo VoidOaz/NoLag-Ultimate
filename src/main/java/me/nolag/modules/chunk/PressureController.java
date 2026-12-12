@@ -54,22 +54,9 @@ final class PressureController {
         } else if (mspt >= settings.msptHigh() || tps < settings.tpsHigh()) {
             raise(1, cycle);
         } else if (mspt <= settings.msptRecover() && tps >= settings.tpsRecover()) {
-            int nextStreak = healthyStreak + 1;
-            if (canRecover(nextStreak, cycle)) {
-                int step = nextStreak >= settings.healthyChecksToRecover() * 2 ? 2 : 1;
-                pressureLevel = Math.max(0, pressureLevel - step);
-                healthyStreak = pressureLevel == 0 ? 0 : nextStreak;
-            } else {
-                healthyStreak = nextStreak >= settings.healthyChecksToRecover() ? 0 : nextStreak;
-            }
+            applyRecovery(cycle, true);
         } else if (mspt <= settings.msptStable() && tps >= settings.tpsStable()) {
-            int nextStreak = healthyStreak + 1;
-            if (canRecover(nextStreak, cycle)) {
-                pressureLevel = Math.max(0, pressureLevel - 1);
-                healthyStreak = 0;
-            } else {
-                healthyStreak = nextStreak >= settings.healthyChecksToRecover() ? 0 : nextStreak;
-            }
+            applyRecovery(cycle, false);
         } else {
             healthyStreak = 0;
         }
@@ -83,12 +70,20 @@ final class PressureController {
     }
 
     private void raise(int steps, long cycle) {
-        int next = Math.min(PressureSettings.MAX_PRESSURE_LEVEL, pressureLevel + Math.max(1, steps));
-        if (next != pressureLevel) {
-            pressureLevel = next;
-            lastReductionCycle = cycle;
-        }
+        pressureLevel = Math.min(PressureSettings.MAX_PRESSURE_LEVEL, pressureLevel + Math.max(1, steps));
+        lastReductionCycle = cycle;
         healthyStreak = 0;
+    }
+
+    private void applyRecovery(long cycle, boolean fastRecover) {
+        int nextStreak = healthyStreak + 1;
+        if (canRecover(nextStreak, cycle)) {
+            int step = fastRecover && nextStreak >= settings.healthyChecksToRecover() * 2 ? 2 : 1;
+            pressureLevel = Math.max(0, pressureLevel - step);
+            healthyStreak = (fastRecover && pressureLevel > 0) ? nextStreak : 0;
+        } else {
+            healthyStreak = nextStreak >= settings.healthyChecksToRecover() ? 0 : nextStreak;
+        }
     }
 
     private boolean canRecover(int nextStreak, long cycle) {

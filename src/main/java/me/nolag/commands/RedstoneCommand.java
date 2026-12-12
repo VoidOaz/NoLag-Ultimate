@@ -52,7 +52,9 @@ public final class RedstoneCommand implements SubCommand {
         if (args.length == 2) {
             return List.of("status", "unfreeze", "exempt", "unexempt");
         }
-        if (args.length == 3 && !"status".equalsIgnoreCase(args[1])) {
+        if (args.length == 3 && ("unfreeze".equalsIgnoreCase(args[1])
+                || "exempt".equalsIgnoreCase(args[1])
+                || "unexempt".equalsIgnoreCase(args[1]))) {
             List<String> names = new java.util.ArrayList<>();
             for (World world : Bukkit.getWorlds()) {
                 names.add(world.getName());
@@ -71,7 +73,13 @@ public final class RedstoneCommand implements SubCommand {
         }
         String action = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "status";
         switch (action) {
-            case "status" -> sendStatus(ctx, module);
+            case "status" -> {
+                if (args.length > 2) {
+                    ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
+                    return;
+                }
+                sendStatus(ctx, module);
+            }
             case "unfreeze" -> unfreeze(ctx, module, args);
             case "exempt" -> setExempt(ctx, module, args, true);
             case "unexempt" -> setExempt(ctx, module, args, false);
@@ -105,15 +113,23 @@ public final class RedstoneCommand implements SubCommand {
     }
 
     private void unfreeze(CommandContext ctx, RedstoneLagDetectorModule module, String[] args) {
-        Block target = resolveBlock(ctx, args);
-        if (target == null) {
-            ctx.prefixed("&cLook at a block within " + TARGET_RANGE
-                    + " blocks, or give &f<world> <x> <y> <z>&c.");
+        if (args.length == 2) {
+            withTargetBlock(ctx, target -> {
+                module.unfreeze(target);
+                ctx.prefixed("&aFreeze lifted for &f" + describe(target)
+                        + "&a and its redstone evidence was cleared.");
+            });
             return;
         }
-        module.unfreeze(target);
-        ctx.prefixed("&aFreeze lifted for &f" + describe(target)
-                + "&a and its redstone evidence was cleared.");
+        if (args.length == 6) {
+            executeAtCoordinates(ctx, args, target -> {
+                module.unfreeze(target);
+                ctx.prefixed("&aFreeze lifted for &f" + describe(target)
+                        + "&a and its redstone evidence was cleared.");
+            });
+            return;
+        }
+        ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
     }
 
     private void setExempt(CommandContext ctx, RedstoneLagDetectorModule module, String[] args, boolean exempt) {
@@ -133,43 +149,106 @@ public final class RedstoneCommand implements SubCommand {
             return;
         }
 
-        Block target = resolveBlock(ctx, args);
+        if (args.length == 2) {
+            withTargetBlock(ctx, target -> {
+                if (exempt) {
+                    module.exemptBlock(target);
+                } else {
+                    module.unexemptBlock(target);
+                }
+                ctx.prefixed((exempt ? "&aExempted &f" : "&aRemoved exemption for &f") + describe(target));
+            });
+            return;
+        }
+
+        if (args.length == 6) {
+            executeAtCoordinates(ctx, args, target -> {
+                if (exempt) {
+                    module.exemptBlock(target);
+                } else {
+                    module.unexemptBlock(target);
+                }
+                ctx.prefixed((exempt ? "&aExempted &f" : "&aRemoved exemption for &f") + describe(target));
+            });
+            return;
+        }
+
+        ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
+    }
+
+    private void withTargetBlock(CommandContext ctx, java.util.function.Consumer<Block> action) {
+        CommandSender sender = ctx.sender();
+        if (!(sender instanceof Player player)) {
+            ctx.prefixed("&cSpecify &f<world> <x> <y> <z>&c from console.");
+            return;
+        }
+        var scheduler = plugin.getSchedulerAdapter();
+        if (scheduler != null && (scheduler.isFolia() || !Bukkit.isPrimaryThread())) {
+            var handle = scheduler.runEntity(player, () -> {
+                if (!player.isOnline()) {
+                    return;
+                }
+                applyTargetBlockAction(ctx, player, action);
+            }, () -> ctx.prefixed("&cPlayer is no longer available."));
+            if (handle == null || handle.isCancelled()) {
+                ctx.prefixed("&cScheduler unavailable; could not inspect your targeted block.");
+            }
+            return;
+        }
+        if (!Bukkit.isPrimaryThread()) {
+            ctx.prefixed("&cScheduler unavailable; could not inspect your targeted block safely.");
+            return;
+        }
+        applyTargetBlockAction(ctx, player, action);
+    }
+
+    private void applyTargetBlockAction(CommandContext ctx, Player player,
+                                        java.util.function.Consumer<Block> action) {
+        Block target = resolveTargetBlock(player);
         if (target == null) {
             ctx.prefixed("&cLook at a block within " + TARGET_RANGE
                     + " blocks, or give &f<world> <x> <y> <z>&c.");
             return;
         }
-        if (exempt) {
-            module.exemptBlock(target);
-        } else {
-            module.unexemptBlock(target);
-        }
-        ctx.prefixed((exempt ? "&aExempted &f" : "&aRemoved exemption for &f") + describe(target));
+        action.accept(target);
     }
 
-    private Block resolveBlock(CommandContext ctx, String[] args) {
-        if (args.length >= 6) {
-            World world = Bukkit.getWorld(args[2]);
-            if (world == null) {
-                return null;
-            }
-            try {
-                return world.getBlockAt(Integer.parseInt(args[3]),
-                        Integer.parseInt(args[4]), Integer.parseInt(args[5]));
-            } catch (NumberFormatException notANumber) {
-                return null;
-            }
+    private void executeAtCoordinates(CommandContext ctx, String[] args, java.util.function.Consumer<Block> action) {
+        World world = Bukkit.getWorld(args[2]);
+        if (world == null) {
+            ctx.prefixed("&cUnknown world: &f" + args[2]);
+            return;
         }
-        CommandSender sender = ctx.sender();
-        if (sender instanceof Player player) {
-            Block target = player.getTargetBlockExact(TARGET_RANGE);
-            if (target != null) {
-                return target;
-            }
-            Location location = player.getLocation();
-            return location.getWorld() == null ? null : location.getBlock();
+        int x;
+        int y;
+        int z;
+        try {
+            x = Integer.parseInt(args[3]);
+            y = Integer.parseInt(args[4]);
+            z = Integer.parseInt(args[5]);
+        } catch (NumberFormatException notANumber) {
+            ctx.prefixed("&cInvalid coordinates. Usage: &f" + usage(ctx.label()));
+            return;
         }
-        return null;
+        Location targetLocation = new Location(world, x, y, z);
+        var scheduler = plugin.getSchedulerAdapter();
+        if (scheduler != null) {
+            var handle = scheduler.runRegion(targetLocation, () -> action.accept(world.getBlockAt(x, y, z)));
+            if (handle == null || handle.isCancelled()) {
+                ctx.prefixed("&cScheduler unavailable; could not access block at &f"
+                        + world.getName() + " " + x + " " + y + " " + z + "&c.");
+            }
+            return;
+        }
+        if (Bukkit.isPrimaryThread()) {
+            action.accept(world.getBlockAt(x, y, z));
+        } else {
+            ctx.prefixed("&cScheduler unavailable; could not access block safely.");
+        }
+    }
+
+    static Block resolveTargetBlock(Player player) {
+        return player == null ? null : player.getTargetBlockExact(TARGET_RANGE);
     }
 
     private static String describe(Block block) {

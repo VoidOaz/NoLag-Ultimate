@@ -19,12 +19,6 @@ final class NativeChunkApi {
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.publicLookup();
 
     private final Logger logger;
-    private final MethodHandle worldGetView;
-    private final MethodHandle worldSetView;
-    private final MethodHandle worldGetSendView;
-    private final MethodHandle worldSetSendView;
-    private final MethodHandle worldGetSimulation;
-    private final MethodHandle worldSetSimulation;
     private final MethodHandle playerGetView;
     private final MethodHandle playerSetView;
     private final MethodHandle asyncChunkRequest;
@@ -33,12 +27,6 @@ final class NativeChunkApi {
 
     NativeChunkApi(Logger logger) {
         this.logger = logger;
-        worldGetView = find(World.class, "getViewDistance");
-        worldSetView = find(World.class, "setViewDistance", int.class);
-        worldGetSendView = find(World.class, "getSendViewDistance");
-        worldSetSendView = find(World.class, "setSendViewDistance", int.class);
-        worldGetSimulation = find(World.class, "getSimulationDistance");
-        worldSetSimulation = find(World.class, "setSimulationDistance", int.class);
         playerGetView = find(Player.class, "getViewDistance");
         playerSetView = find(Player.class, "setViewDistance", int.class);
 
@@ -68,27 +56,90 @@ final class NativeChunkApi {
     }
 
     int getWorldViewDistance(World world, int fallback) {
-        return readInt(worldGetView, "World#getViewDistance", world, fallback);
+        if (world == null) {
+            return fallback;
+        }
+        try {
+            return world.getViewDistance();
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#getViewDistance", "Could not read World#getViewDistance; using fallback.", failure);
+            return fallback;
+        }
     }
 
     int getWorldSendViewDistance(World world, int fallback) {
-        return readInt(worldGetSendView, "World#getSendViewDistance", world, fallback);
+        if (world == null) {
+            return fallback;
+        }
+        try {
+            return world.getSendViewDistance();
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#getSendViewDistance", "Could not read World#getSendViewDistance; using fallback.", failure);
+            return fallback;
+        }
     }
 
     int getWorldSimulationDistance(World world, int fallback) {
-        return readInt(worldGetSimulation, "World#getSimulationDistance", world, fallback);
+        if (world == null) {
+            return fallback;
+        }
+        try {
+            return world.getSimulationDistance();
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#getSimulationDistance", "Could not read World#getSimulationDistance; using fallback.", failure);
+            return fallback;
+        }
     }
 
     boolean setWorldViewDistance(World world, int value) {
-        return writeInt(worldSetView, world, value, "World#setViewDistance");
+        if (world == null) {
+            return false;
+        }
+        try {
+            world.setViewDistance(value);
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#setViewDistance", "Could not apply World#setViewDistance.", failure);
+            return false;
+        }
     }
 
     boolean setWorldSendViewDistance(World world, int value) {
-        return writeInt(worldSetSendView, world, value, "World#setSendViewDistance");
+        if (world == null) {
+            return false;
+        }
+        try {
+            world.setSendViewDistance(value);
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#setSendViewDistance", "Could not apply World#setSendViewDistance.", failure);
+            return false;
+        }
     }
 
     boolean setWorldSimulationDistance(World world, int value) {
-        return writeInt(worldSetSimulation, world, value, "World#setSimulationDistance");
+        if (world == null) {
+            return false;
+        }
+        try {
+            world.setSimulationDistance(value);
+            return true;
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#setSimulationDistance", "Could not apply World#setSimulationDistance.", failure);
+            return false;
+        }
+    }
+
+    boolean isChunkGenerated(World world, int x, int z) {
+        if (world == null) {
+            return false;
+        }
+        try {
+            return world.isChunkGenerated(x, z);
+        } catch (RuntimeException | LinkageError failure) {
+            warnOnce("World#isChunkGenerated", "Could not check World#isChunkGenerated.", failure);
+            return false;
+        }
     }
 
     int getPlayerViewDistance(Player player, int fallback) {

@@ -1,5 +1,6 @@
 package me.nolag.modules.chunk;
 
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -63,5 +64,42 @@ class PressureControllerTest {
         assertEquals(PressureSettings.MAX_PRESSURE_LEVEL, controller.pressureLevel());
         assertEquals(6, controller.currentViewReduction());
         assertEquals(8, controller.currentSimulationReduction());
+    }
+
+    @Test
+    void sustainedCriticalLoadAtMaxPressureRefreshesCooldown() {
+        PressureController controller = new PressureController(settings());
+        for (long cycle = 1; cycle <= 6; cycle++) {
+            controller.update(5.0D, 200.0D, cycle, 4);
+        }
+        assertEquals(PressureSettings.MAX_PRESSURE_LEVEL, controller.pressureLevel());
+
+        assertEquals(8, controller.update(20.0D, 10.0D, 7L, 4));
+        assertEquals(8, controller.update(20.0D, 10.0D, 8L, 4));
+        assertEquals(8, controller.update(20.0D, 10.0D, 9L, 4));
+        assertEquals(7, controller.update(20.0D, 10.0D, 10L, 4));
+    }
+
+    @Test
+    void settingsEnforcesMinimumControlIntervalAndValidPrefetchLookahead() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("chunk-optimizer.control-interval-ticks", 1L);
+        PressureSettings loaded = PressureSettings.load(config);
+        assertEquals(PressureSettings.MIN_CONTROL_INTERVAL_TICKS, loaded.controlIntervalTicks());
+        assertEquals(8, ChunkOptimizationModule.resolvePrefetchLookahead(8));
+        assertEquals(2, ChunkOptimizationModule.resolvePrefetchLookahead(1));
+    }
+
+    @Test
+    void simulationDistanceKeepsSafeMinimumFloorAndConservativeExternalYield() {
+        assertEquals(4, ChunkOptimizationModule.boundedSimulationDistance(10, 8));
+        assertEquals(6, ChunkOptimizationModule.boundedSimulationDistance(10, 4));
+        assertEquals(3, ChunkOptimizationModule.boundedSimulationDistance(3, 5));
+
+        ChunkOptimizationModule.AxisCheckResult externalChange =
+                ChunkOptimizationModule.resolveConservativeExternalAxis(false, true, 6, 8, true);
+        assertEquals(true, externalChange.external());
+        assertEquals(true, ChunkOptimizationModule.resolveConservativeExternalAxis(true, false, 8, 8, true).external());
+        assertEquals(false, ChunkOptimizationModule.resolveConservativeExternalAxis(true, false, 8, 8, false).external());
     }
 }

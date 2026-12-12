@@ -59,7 +59,8 @@ import java.util.logging.Logger;
 public final class BoatFlyCheck implements Listener {
     private static final String BYPASS_PERMISSION = "nolag.anticheat.bypass";
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1L);
-    private static final long BYPASS_CACHE_NANOS = TimeUnit.SECONDS.toNanos(2L);
+    private static final long ENV_CACHE_NANOS = TimeUnit.MILLISECONDS.toNanos(200L);
+    private static final long SNAPSHOT_EVENT_MIN_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(80L);
     private static final long AIRTIME_LIMIT_NANOS = SECOND;
     private static final long TELEPORT_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2L);
     private static final long IMPULSE_GRACE_NANOS = TimeUnit.SECONDS.toNanos(2L);
@@ -89,12 +90,15 @@ public final class BoatFlyCheck implements Listener {
     );
     private static final Set<Material> TALL_SUPPORT_MATERIALS = buildTallSupportMaterials();
     private static final Set<Material> CARPET_MATERIALS = buildCarpetMaterials();
+    private static volatile EnumSet<Material> waterloggableMaterials;
 
     private static Set<Material> buildTallSupportMaterials() {
         EnumSet<Material> materials = EnumSet.noneOf(Material.class);
-        materials.addAll(Tag.FENCES.getValues());
-        materials.addAll(Tag.WALLS.getValues());
-        materials.addAll(Tag.FENCE_GATES.getValues());
+        if (Bukkit.getServer() != null) {
+            materials.addAll(Tag.FENCES.getValues());
+            materials.addAll(Tag.WALLS.getValues());
+            materials.addAll(Tag.FENCE_GATES.getValues());
+        }
         for (Material material : Material.values()) {
             String name = material.name();
             if (name.endsWith("_FENCE") || name.endsWith("_WALL") || name.endsWith("_FENCE_GATE")) {
@@ -106,13 +110,37 @@ public final class BoatFlyCheck implements Listener {
 
     private static Set<Material> buildCarpetMaterials() {
         EnumSet<Material> materials = EnumSet.noneOf(Material.class);
-        materials.addAll(Tag.CARPETS.getValues());
+        if (Bukkit.getServer() != null) {
+            materials.addAll(Tag.CARPETS.getValues());
+        }
         for (Material material : Material.values()) {
             if (material.name().endsWith("_CARPET")) {
                 materials.add(material);
             }
         }
         return materials;
+    }
+
+    private static boolean isPotentiallyWaterlogged(Material material) {
+        if (material.isAir() || Bukkit.getServer() == null) {
+            return false;
+        }
+        EnumSet<Material> set = waterloggableMaterials;
+        if (set == null) {
+            EnumSet<Material> computed = EnumSet.noneOf(Material.class);
+            for (Material candidate : Material.values()) {
+                if (candidate.isLegacy() || candidate.isAir() || !candidate.isBlock()) continue;
+                try {
+                    if (candidate.createBlockData() instanceof Waterlogged) {
+                        computed.add(candidate);
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+            }
+            waterloggableMaterials = computed;
+            set = computed;
+        }
+        return set.contains(material);
     }
 
     private static final ClassValue<PacketAccessors> PACKET_ACCESSORS = new ClassValue<>() {
@@ -183,10 +211,6 @@ public final class BoatFlyCheck implements Listener {
     private volatile boolean enabled;
     private volatile SchedulerAdapter.TaskHandle snapshotRefreshTask;
 
-    public BoatFlyCheck(NoLag plugin) {
-        this(plugin, new NlacNettyBridge(plugin), new NlacLagGuard());
-    }
-
     BoatFlyCheck(NoLag plugin, NlacNettyBridge nettyBridge, NlacLagGuard lagGuard) {
         this.scheduler = plugin.getSchedulerAdapter();
         this.nettyBridge = Objects.requireNonNull(nettyBridge, "nettyBridge cannot be null");
@@ -206,7 +230,7 @@ public final class BoatFlyCheck implements Listener {
                 scheduler.runEntity(player, () -> track(player));
             }
         });
-        snapshotRefreshTask = scheduler.runGlobalTimer(this::refreshActiveSnapshots, 8L, 8L);
+        snapshotRefreshTask = scheduler.runGlobalTimer(this::refreshActiveSnapshots, 10L, 10L);
     }
 
     public synchronized void stop() {
@@ -294,7 +318,9 @@ public final class BoatFlyCheck implements Listener {
         Location to = event.getTo();
         Session session = sessions.get(player.getUniqueId());
         if (session != null && session.active) {
-            updateSnapshot(session);
+            if (shouldRefreshSnapshotOnEvent(session, to, now)) {
+                updateSnapshot(session);
+            }
             if (nettyBridge.isBukkitFallbackActive(player.getUniqueId())) {
                 inspectBukkitMove(session, from, to, now);
             }
@@ -303,11 +329,28 @@ public final class BoatFlyCheck implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerMove(PlayerMoveEvent event) {
-        if (!event.hasChangedPosition() || !(event.getPlayer().getVehicle() instanceof Boat)) return;
+        if (!event.hasChangedPosition() || !(event.getPlayer().getVehicle() instanceof Boat boat)) return;
         Session session = sessions.get(event.getPlayer().getUniqueId());
-        if (session != null && session.active) {
+        if (session != null && session.active && shouldRefreshSnapshotOnEvent(session, boat.getLocation(), System.nanoTime())) {
             updateSnapshot(session);
         }
+    }
+
+    private static boolean shouldRefreshSnapshotOnEvent(Session session, Location location, long now) {
+        Snapshot snap = session.snapshot;
+        if (snap == null || !snap.active() || !snap.environmentKnown()) {
+            return true;
+        }
+        if (now - snap.capturedAtNanos() >= SNAPSHOT_EVENT_MIN_INTERVAL_NANOS) {
+            return true;
+        }
+        World world = location.getWorld();
+        if (world == null || !world.getUID().equals(snap.worldId())) {
+            return true;
+        }
+        return NlacUtils.floor(location.getX()) != NlacUtils.floor(snap.x())
+                || NlacUtils.floor(location.getY()) != NlacUtils.floor(snap.y())
+                || NlacUtils.floor(location.getZ()) != NlacUtils.floor(snap.z());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -390,6 +433,7 @@ public final class BoatFlyCheck implements Listener {
         if (!event.isCancelled()) return;
         Session session = sessions.get(event.getPlayer().getUniqueId());
         if (session != null) {
+            session.lastKickCancelled = true;
             session.kickScheduled.set(false);
         }
     }
@@ -409,9 +453,25 @@ public final class BoatFlyCheck implements Listener {
 
     private void markImpulseGraceNearBlocks(Block origin, List<Block> movedBlocks, double maxDistSq) {
         if (sessions.isEmpty()) return;
-        markImpulseGraceNearLocation(origin.getLocation(), maxDistSq);
-        for (Block moved : movedBlocks) {
-            markImpulseGraceNearLocation(moved.getLocation(), maxDistSq);
+        UUID worldId = origin.getWorld().getUID();
+        double ox = origin.getX() + 0.5D;
+        double oy = origin.getY() + 0.5D;
+        double oz = origin.getZ() + 0.5D;
+        for (Session session : sessions.values()) {
+            if (!session.active) continue;
+            Snapshot snapshot = session.snapshot;
+            if (snapshot == null || !snapshot.active() || !worldId.equals(snapshot.worldId())) continue;
+            if (withinDistanceSq(snapshot, ox, oy, oz, maxDistSq)) {
+                markImpulseGrace(session.player, IMPULSE_GRACE_NANOS, true);
+                continue;
+            }
+            for (int i = 0, size = movedBlocks.size(); i < size; i++) {
+                Block moved = movedBlocks.get(i);
+                if (withinDistanceSq(snapshot, moved.getX() + 0.5D, moved.getY() + 0.5D, moved.getZ() + 0.5D, maxDistSq)) {
+                    markImpulseGrace(session.player, IMPULSE_GRACE_NANOS, true);
+                    break;
+                }
+            }
         }
     }
 
@@ -425,13 +485,17 @@ public final class BoatFlyCheck implements Listener {
             if (!session.active) continue;
             Snapshot snapshot = session.snapshot;
             if (snapshot == null || !snapshot.active() || !worldId.equals(snapshot.worldId())) continue;
-            double dx = snapshot.x() - ox;
-            double dy = snapshot.y() - oy;
-            double dz = snapshot.z() - oz;
-            if (dx * dx + dy * dy + dz * dz <= maxDistSq) {
+            if (withinDistanceSq(snapshot, ox, oy, oz, maxDistSq)) {
                 markImpulseGrace(session.player, IMPULSE_GRACE_NANOS, true);
             }
         }
+    }
+
+    private static boolean withinDistanceSq(Snapshot snapshot, double x, double y, double z, double maxDistSq) {
+        double dx = snapshot.x() - x;
+        double dy = snapshot.y() - y;
+        double dz = snapshot.z() - z;
+        return dx * dx + dy * dy + dz * dz <= maxDistSq;
     }
 
     private static boolean isKnockbackDamageCause(EntityDamageEvent.DamageCause cause) {
@@ -514,15 +578,6 @@ public final class BoatFlyCheck implements Listener {
         nettyBridge.registerBoatFly(player, this, session);
     }
 
-    private static boolean isBypassed(Player player, Session session, long now) {
-        long checkedAt = session.bypassCheckedAtNanos;
-        if (checkedAt == Long.MIN_VALUE || now - checkedAt > BYPASS_CACHE_NANOS) {
-            session.bypass = player.hasPermission(BYPASS_PERMISSION);
-            session.bypassCheckedAtNanos = now;
-        }
-        return session.bypass;
-    }
-
     private void updateSnapshot(Session session) {
         if (!current(session)) return;
         Player player = session.player;
@@ -535,11 +590,12 @@ public final class BoatFlyCheck implements Listener {
         long now = System.nanoTime();
         NlacUtils.clearExpiredGrace(session.graceState, now);
 
-        if (isBypassed(player, session, now)
+        if (player.hasPermission(BYPASS_PERMISSION)
                 || player.getGameMode() == GameMode.CREATIVE
                 || player.getGameMode() == GameMode.SPECTATOR) {
             Snapshot previous = session.snapshot;
             long graceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+            session.envCacheValid = false;
             session.snapshot = Snapshot.inactive(now, graceUntil);
             if (previous == null || previous.active()) resetMovementState(session);
             return;
@@ -550,6 +606,7 @@ public final class BoatFlyCheck implements Listener {
             session.inBoat = false;
             Snapshot previous = session.snapshot;
             long graceUntil = NlacUtils.activeGraceUntil(session.graceState.get(), now);
+            session.envCacheValid = false;
             session.snapshot = Snapshot.inactive(now, graceUntil);
             if (previous == null || previous.active()) resetMovementState(session);
             return;
@@ -562,7 +619,7 @@ public final class BoatFlyCheck implements Listener {
         double x = location.getX();
         double y = location.getY();
         double z = location.getZ();
-        Environment environment = inspectEnvironment(world, boat, x, y, z);
+        Environment environment = inspectEnvironment(world, session, boat, x, y, z, now);
         now = System.nanoTime();
         NlacUtils.clearExpiredGrace(session.graceState, now);
         NlacUtils.GraceState currentGrace = session.graceState.get();
@@ -596,7 +653,9 @@ public final class BoatFlyCheck implements Listener {
         }
     }
 
-    private Environment inspectEnvironment(World world, Boat boat, double x, double y, double z) {
+    private Environment inspectEnvironment(World world, Session session, Boat boat,
+                                           double x, double y, double z, long now) {
+        UUID worldId = world.getUID();
         int centerX = NlacUtils.floor(x);
         int minHeight = world.getMinHeight();
         int maxHeight = world.getMaxHeight() - 1;
@@ -605,13 +664,9 @@ public final class BoatFlyCheck implements Listener {
         int tallMinimumY = Math.max(minHeight, Math.min(standardMinimumY, NlacUtils.floor(y - 1.05D)));
         int centerZ = NlacUtils.floor(z);
         if (!world.isChunkLoaded(centerX >> 4, centerZ >> 4)) {
+            session.envCacheValid = false;
             return new Environment(false, false, false, false);
         }
-
-        boolean waterOrBubble = false;
-        boolean solidOrLiquid = false;
-        boolean slimeBounce = false;
-        boolean known = false;
 
         int bx0 = centerX;
         int bx1 = NlacUtils.floor(x + ENV_OFFSETS[1]);
@@ -620,6 +675,23 @@ public final class BoatFlyCheck implements Listener {
         int bz1 = NlacUtils.floor(z + ENV_OFFSETS[1]);
         int bz2 = NlacUtils.floor(z + ENV_OFFSETS[2]);
 
+        Environment cached = session.cachedEnvironment;
+        if (session.envCacheValid && cached != null && cached.known()
+                && now - session.envCacheNanos < ENV_CACHE_NANOS
+                && worldId.equals(session.envCacheWorld)
+                && session.envCacheBx0 == bx0 && session.envCacheBx1 == bx1 && session.envCacheBx2 == bx2
+                && session.envCacheCenterY == centerY && session.envCacheStandardMinY == standardMinimumY
+                && session.envCacheTallMinY == tallMinimumY
+                && session.envCacheBz0 == bz0 && session.envCacheBz1 == bz1 && session.envCacheBz2 == bz2) {
+            return cached;
+        }
+
+        boolean waterOrBubble = false;
+        boolean solidOrLiquid = false;
+        boolean slimeBounce = false;
+        boolean known = false;
+
+        outer:
         for (int xi = 0; xi < 3; xi++) {
             int blockX = xi == 0 ? bx0 : (xi == 1 ? bx1 : bx2);
             if ((xi == 1 && bx1 == bx0) || (xi == 2 && (bx2 == bx0 || bx2 == bx1))) {
@@ -639,7 +711,7 @@ public final class BoatFlyCheck implements Listener {
                         if (isTallBoatSupportMaterial(material)) {
                             solidOrLiquid = true;
                             if (waterOrBubble) {
-                                return new Environment(true, true, slimeBounce, true);
+                                break outer;
                             }
                         }
                         continue;
@@ -650,14 +722,17 @@ public final class BoatFlyCheck implements Listener {
                     if (material == Material.SLIME_BLOCK) {
                         slimeBounce = true;
                     }
-                    if (!water && (!waterOrBubble || (!solid && !liquid))) {
+                    if (!water && isPotentiallyWaterlogged(material)
+                            && (!waterOrBubble || (!solid && !liquid))) {
                         boolean waterlogged = block.getBlockData() instanceof Waterlogged data && data.isWaterlogged();
                         water = waterlogged;
                         liquid |= waterlogged;
                     }
                     waterOrBubble |= water;
                     solidOrLiquid |= solid || liquid;
-                    if (waterOrBubble && solidOrLiquid) return new Environment(true, true, slimeBounce, true);
+                    if (waterOrBubble && solidOrLiquid) {
+                        break outer;
+                    }
                 }
             }
         }
@@ -674,7 +749,21 @@ public final class BoatFlyCheck implements Listener {
             }
         }
 
-        return new Environment(waterOrBubble, solidOrLiquid, slimeBounce, known);
+        Environment result = new Environment(waterOrBubble, solidOrLiquid, slimeBounce, known);
+        session.envCacheWorld = worldId;
+        session.envCacheBx0 = bx0;
+        session.envCacheBx1 = bx1;
+        session.envCacheBx2 = bx2;
+        session.envCacheCenterY = centerY;
+        session.envCacheStandardMinY = standardMinimumY;
+        session.envCacheTallMinY = tallMinimumY;
+        session.envCacheBz0 = bz0;
+        session.envCacheBz1 = bz1;
+        session.envCacheBz2 = bz2;
+        session.envCacheNanos = now;
+        session.cachedEnvironment = result;
+        session.envCacheValid = known;
+        return result;
     }
 
     private static boolean isWaterMaterial(Material material) {
@@ -1099,9 +1188,12 @@ public final class BoatFlyCheck implements Listener {
             }
             boolean kicked = false;
             try {
-                kicks.increment();
+                session.lastKickCancelled = false;
                 session.player.kick(reason);
-                kicked = true;
+                if (!session.lastKickCancelled) {
+                    kicks.increment();
+                    kicked = true;
+                }
             } finally {
                 if (!kicked) {
                     session.kickScheduled.set(false);
@@ -1134,7 +1226,7 @@ public final class BoatFlyCheck implements Listener {
                 return true;
             }
         }
-        return !type.isRecord();
+        return false;
     }
 
     private static ObjectAccessor findObjectAccessor(Class<?> type, String[] methodNames, String[] fieldNames)
@@ -1244,9 +1336,21 @@ public final class BoatFlyCheck implements Listener {
         private final AtomicReference<NlacUtils.GraceState> graceState = new AtomicReference<>(NlacUtils.GraceState.NONE);
         private volatile boolean active = true;
         private volatile boolean inBoat;
-        private volatile boolean bypass;
-        private volatile long bypassCheckedAtNanos = Long.MIN_VALUE;
+        private volatile boolean lastKickCancelled;
         private volatile Snapshot snapshot;
+        private UUID envCacheWorld;
+        private int envCacheBx0;
+        private int envCacheBx1;
+        private int envCacheBx2;
+        private int envCacheCenterY;
+        private int envCacheStandardMinY;
+        private int envCacheTallMinY;
+        private int envCacheBz0;
+        private int envCacheBz1;
+        private int envCacheBz2;
+        private long envCacheNanos = Long.MIN_VALUE;
+        private Environment cachedEnvironment;
+        private boolean envCacheValid;
         private long appliedResetGeneration;
         private int lastInspectionMode;
         private volatile long lastViolationAtNanos = Long.MIN_VALUE;

@@ -12,9 +12,8 @@ softdepend: [Multiverse-Core]
 commands:
   nolag:
     description: "Main command for NoLag-Ultimate management and diagnostics."
-    usage: "/nolag <reload|cleanup|ramfix|tps|world|dashboard|stats|performance|items|plugins|netty|nlac|dupe|flood|status|version>"
+    usage: "/nolag <reload|cleanup|ramfix|tps|world|dashboard|stats|performance|items|plugins|redstone|physics|tnt|armorstand|netty|nlac|dupe|flood|status|version>"
     aliases: [nl, antilag]
-    permission: nolag.use
 
 permissions:
   nolag.use:
@@ -25,6 +24,7 @@ permissions:
     description: "Allows access to all NoLag administrative features."
     default: op
     children:
+      nolag.use: true
       nolag.reload: true
       nolag.cleanup: true
       nolag.tps: true
@@ -42,10 +42,8 @@ permissions:
       nolag.netty.bypass: true
       nolag.antidupe: true
       nolag.antidupe.admin: true
-      nolag.commandfilter.bypass: true
       nolag.commandfilter.notify: true
       nolag.elytra.bypass: true
-      nolag.unsafe.bypass: true
       nolag.armorstand.bypass: true
       nolag.tnt.bypass: true
       nolag.netherchunk.bypass: true
@@ -53,6 +51,8 @@ permissions:
       nolag.flood.admin: true
       nolag.flood.bypass: true
       nolag.redstone: true
+      nolag.physics: true
+      nolag.physics.bypass: true
       nolag.tnt: true
       nolag.armorstand: true
       nolag.version: true
@@ -71,6 +71,14 @@ permissions:
 
   nolag.redstone:
     description: "Allows inspecting the redstone lag detector and lifting freezes or exemptions."
+    default: op
+
+  nolag.physics:
+    description: "Allows inspecting physics anti-lag status and restoring dampened redstone blocks."
+    default: op
+
+  nolag.physics.bypass:
+    description: "Grants temporary chunk bypass grace for physics redstone dampening."
     default: op
 
   nolag.tnt:
@@ -106,8 +114,8 @@ permissions:
     default: op
 
   nolag.commandfilter.bypass:
-    description: "Bypasses NoLag command-filter restrictions."
-    default: op
+    description: "Bypasses NoLag command-filter restrictions; not granted by default."
+    default: false
 
   nolag.commandfilter.notify:
     description: "Receives notifications when players attempt blocked commands."
@@ -118,8 +126,8 @@ permissions:
     default: op
 
   nolag.unsafe.bypass:
-    description: "Bypasses unsafe action restrictions enforced by NoLag."
-    default: op
+    description: "Bypasses unsafe action restrictions enforced by NoLag; not granted by default."
+    default: false
 
   nolag.armorstand.bypass:
     description: "Bypasses the Armor Stand placement limit."
@@ -131,6 +139,14 @@ permissions:
 
   nolag.netherchunk.bypass:
     description: "Bypasses Nether chunk traversal protection."
+    default: op
+
+  nolag.flood:
+    description: "Allows viewing fluid flood protection status."
+    default: op
+
+  nolag.flood.admin:
+    description: "Allows resetting fluid flood protection statistics."
     default: op
 
   nolag.flood.bypass:
@@ -180,6 +196,3 @@ permissions:
   nolag.version:
     description: "Allows viewing NoLag-Ultimate and server platform version details."
     default: op
-
-channels:
-  - "BungeeCord"

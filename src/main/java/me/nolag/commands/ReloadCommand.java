@@ -22,25 +22,20 @@ public final class ReloadCommand implements SubCommand {
 
     @Override
     public void execute(CommandContext ctx, String[] args) {
+        if (!plugin.isEnabled() || plugin.getSchedulerAdapter() == null) {
+            ctx.prefixed("&cConfiguration reload failed: scheduler is unavailable.");
+            return;
+        }
         ctx.prefixed("&eReloading configuration...");
         plugin.reloadPluginConfigAsync(reloaded -> {
             if (!plugin.isEnabled()) {
                 return;
             }
-            String prefix = readConfig("messages.prefix", Chat.DEFAULT_PREFIX);
+            var messages = plugin.getMessageSettings();
             String body = reloaded
-                    ? readConfig("messages.reload-success", "&aConfiguration successfully reloaded!")
+                    ? messages.reloadSuccess()
                     : "&cConfiguration reload failed or is already in progress. Check server logs.";
-            ctx.sender().sendMessage(Chat.prefixed(prefix, body));
+            ctx.sender().sendMessage(Chat.prefixed(messages.prefix(), body));
         });
-    }
-
-    private String readConfig(String key, String fallback) {
-        try {
-            String value = plugin.getConfig().getString(key, fallback);
-            return value == null || value.isEmpty() ? fallback : value;
-        } catch (RuntimeException exception) {
-            return fallback;
-        }
     }
 }

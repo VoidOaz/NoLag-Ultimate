@@ -99,16 +99,18 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             return;
         }
 
-        if (!consumePacketToken(nowNanos)) {
-            module.incrementFloodPacketsBlocked();
-            if (module.isWarningLogDue(nowNanos)) {
-                module.logWarning("Packet rate exceeded for " + playerName);
-            }
-            ReferenceCountUtil.release(msg);
-            return;
-        }
-
         Paper1218PacketInspector.PacketProfile profile = profileFor(msg);
+
+        if (!consumePacketToken(nowNanos)) {
+            if (!profile.criticalSync()) {
+                module.incrementFloodPacketsBlocked();
+                if (module.isWarningLogDue(nowNanos)) {
+                    module.logWarning("Packet rate exceeded for " + playerName);
+                }
+                ReferenceCountUtil.release(msg);
+                return;
+            }
+        }
 
         if (module.isProtectTabCompleteFlood() && profile.tabComplete()) {
             tabCompleteCount++;

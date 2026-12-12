@@ -55,11 +55,15 @@ public final class PerformanceCommand implements SubCommand {
 
     @Override
     public void execute(CommandContext ctx, String[] args) {
+        if (args.length > 1 && !"reset".equalsIgnoreCase(args[1])) {
+            ctx.prefixed("&cUsage: &f" + usage(ctx.label()));
+            return;
+        }
         if (!CommandCooldowns.allow(ctx.sender(), "performance", 1500L)) {
             ctx.prefixed("&ePlease wait a moment before running this command again.");
             return;
         }
-        if (args.length > 1 && "reset".equalsIgnoreCase(args[1])) {
+        if (args.length > 1) {
             if (!ctx.has("nolag.admin")) {
                 ctx.prefixed("&cYou do not have permission to reset performance statistics!");
                 return;

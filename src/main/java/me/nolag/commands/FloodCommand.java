@@ -82,10 +82,14 @@ public final class FloodCommand implements SubCommand {
 
     @Override
     public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length != 2) {
+            return List.of();
+        }
         List<String> options = new ArrayList<>(SUBCOMMANDS.size());
-        options.add("status");
-        if (ctx.has("nolag.flood.admin")) {
-            options.add("reset");
+        for (String sub : SUBCOMMANDS) {
+            if (!"reset".equals(sub) || ctx.has("nolag.flood.admin")) {
+                options.add(sub);
+            }
         }
         return options;
     }

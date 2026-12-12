@@ -3,12 +3,12 @@ package me.nolag.performance;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -50,15 +50,20 @@ public final class PerformanceImpactAnalyzer {
     private static final Map<String, String> ALIASES = buildAliases();
     private static final int MAX_CATEGORIES = 32;
     private static final long FLUSH_PERIOD_TICKS = 20L;
-    private static final double FLUSH_PERIOD_TICKS_D = 20.0D;
+    private static final double EXPECTED_TICK_MILLIS = 50.0D;
     private static final long SANE_MAX_RECORD_NANOS = 5_000_000_000L;
     private static final Timing DISABLED_TIMING = new Timing(null, 0L, null);
 
+    private record CachedSnapshot(long version, boolean enabled, Map<String, SystemSample> samples) { }
+
     private final NoLag plugin;
     private final Map<String, CategoryStats> categoryStats = new ConcurrentHashMap<>();
+    private final List<String> orderedCategories = new CopyOnWriteArrayList<>(ORDER);
     private final AtomicLong lastFlushNano = new AtomicLong(System.nanoTime());
+    private final LongAdder mutationVersion = new LongAdder();
     private final AtomicBoolean schedulerWarningLogged = new AtomicBoolean();
 
+    private volatile CachedSnapshot cachedSnapshot;
     private TaskHandle sampleTask;
     private volatile boolean enabled = true;
 
@@ -69,7 +74,7 @@ public final class PerformanceImpactAnalyzer {
             categoryStats.put(category, new CategoryStats(category));
         }
 
-        start();
+        reload();
     }
 
     PerformanceImpactAnalyzer() {
@@ -97,6 +102,7 @@ public final class PerformanceImpactAnalyzer {
 
     synchronized void applyConfiguredEnabled(boolean configuredEnabled) {
         enabled = configuredEnabled;
+        invalidateSnapshot();
 
         if (!enabled) {
             stopTask();
@@ -145,6 +151,12 @@ public final class PerformanceImpactAnalyzer {
             stats.resetWindow();
         }
         lastFlushNano.set(System.nanoTime());
+        invalidateSnapshot();
+    }
+
+    private void invalidateSnapshot() {
+        mutationVersion.increment();
+        cachedSnapshot = null;
     }
 
     public boolean isEnabled() {
@@ -160,6 +172,7 @@ public final class PerformanceImpactAnalyzer {
         for (CategoryStats stats : categoryStats.values()) {
             stats.resetTotals();
         }
+        invalidateSnapshot();
     }
 
     public void record(String categoryKey, long elapsedNanos) {
@@ -178,6 +191,7 @@ public final class PerformanceImpactAnalyzer {
         }
 
         stats.record(Math.min(elapsedNanos, SANE_MAX_RECORD_NANOS), callCount);
+        mutationVersion.increment();
     }
 
     private CategoryStats resolveStats(String key) {
@@ -195,6 +209,9 @@ public final class PerformanceImpactAnalyzer {
             }
             CategoryStats created = new CategoryStats(key);
             categoryStats.put(key, created);
+            if (!orderedCategories.contains(key)) {
+                orderedCategories.add(key);
+            }
             return created;
         }
     }
@@ -207,34 +224,45 @@ public final class PerformanceImpactAnalyzer {
     }
 
     public Map<String, SystemSample> snapshot() {
-        Map<String, SystemSample> result = new LinkedHashMap<>();
+        boolean currentEnabled = enabled;
+        long versionBefore = mutationVersion.sum();
+        CachedSnapshot cached = cachedSnapshot;
+        if (cached != null && cached.version() == versionBefore && cached.enabled() == currentEnabled) {
+            return cached.samples();
+        }
 
-        Set<String> keys = new LinkedHashSet<>(ORDER);
-        keys.addAll(categoryStats.keySet());
-
-        for (String key : keys) {
+        Map<String, SystemSample> result = new LinkedHashMap<>(orderedCategories.size());
+        for (String key : orderedCategories) {
             CategoryStats stats = categoryStats.get(key);
+            if (stats == null) {
+                continue;
+            }
             SystemSample sample = stats.snapshot();
-            if (!enabled) {
+            if (!currentEnabled) {
                 sample = new SystemSample(sample.category(), sample.calls(),
                         sample.averageMs(), sample.totalMs(), 0.0D, 0.0D);
             }
             result.put(key, sample);
         }
 
-        return Collections.unmodifiableMap(result);
+        Map<String, SystemSample> unmodifiable = Collections.unmodifiableMap(result);
+        if (mutationVersion.sum() == versionBefore && enabled == currentEnabled) {
+            cachedSnapshot = new CachedSnapshot(versionBefore, currentEnabled, unmodifiable);
+        }
+        return unmodifiable;
     }
 
     public void flushWindow() {
         long now = System.nanoTime();
         long last = lastFlushNano.getAndSet(now);
-        double elapsedSeconds = Math.max(0.0D, (now - last) / 1_000_000_000.0D);
+        long elapsedNanos = Math.max(0L, now - last);
+        double elapsedMs = elapsedNanos / 1_000_000.0D;
 
-        double ticks = FLUSH_PERIOD_TICKS_D;
-        double tickDurationMs = Math.max(1.0D, (elapsedSeconds * 1000.0D) / ticks);
+        double actualTicks = Math.max(1.0D, elapsedMs / EXPECTED_TICK_MILLIS);
         for (CategoryStats stats : categoryStats.values()) {
-            stats.rollWindow(ticks, tickDurationMs);
+            stats.rollWindow(actualTicks, EXPECTED_TICK_MILLIS);
         }
+        invalidateSnapshot();
     }
 
     private static Map<String, String> buildAliases() {

@@ -227,27 +227,35 @@ public final class TPSMonitor {
                 || (prevWarning != Long.MIN_VALUE && now - prevWarning < LOW_TPS_WARNING_COOLDOWN_NANOS)) {
             return;
         }
+        if (!lastLowTpsWarningNanos.compareAndSet(prevWarning, now)) {
+            return;
+        }
 
         try {
             String tpsText = String.format(Locale.ROOT, "%.2f", currentTPS);
             Component message = AdventureText.deserialize(lowTpsWarningTemplate.replace("%tps%", tpsText));
             plugin.getLogger().warning(AdventureText.plain(message));
 
+            var onlinePlayers = Bukkit.getOnlinePlayers();
+            if (onlinePlayers.isEmpty()) {
+                return;
+            }
             SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
             boolean folia = scheduler != null && scheduler.isFolia();
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                Runnable notifyPlayer = () -> {
-                    if (player.isOnline() && (player.isOp() || player.hasPermission("nolag.admin"))) {
-                        player.sendMessage(message);
-                    }
-                };
+            for (Player player : onlinePlayers) {
+                if (!player.isOnline() || (!player.isOp() && !player.hasPermission("nolag.admin"))) {
+                    continue;
+                }
                 if (folia) {
-                    scheduler.runEntity(player, notifyPlayer);
+                    scheduler.runEntity(player, () -> {
+                        if (player.isOnline() && (player.isOp() || player.hasPermission("nolag.admin"))) {
+                            player.sendMessage(message);
+                        }
+                    });
                 } else {
-                    notifyPlayer.run();
+                    player.sendMessage(message);
                 }
             }
-            lastLowTpsWarningNanos.compareAndSet(prevWarning, now);
         } catch (RuntimeException | LinkageError failure) {
             plugin.getLogger().warning("[NoLag] Low TPS warning could not be sent: " + failure);
         }
@@ -260,7 +268,7 @@ public final class TPSMonitor {
         return Math.max(0L, Math.round(intervalMillis - EXPECTED_TICK_MILLIS));
     }
 
-    private void handleLagSpike(long overrunMs, long intervalMs, long now) {
+    private void handleLagSpike(long overrunMs, long worstTickMs, long now) {
         long prevSpike = lastLagSpikeLogNanos.get();
         if (prevSpike != Long.MIN_VALUE && now - prevSpike < SPIKE_LOG_COOLDOWN_NANOS) {
             return;
@@ -270,8 +278,8 @@ public final class TPSMonitor {
         }
 
         plugin.getLogger().warning(String.format(Locale.ROOT,
-                "[NoLag] Lag spike: tick overran its 50ms budget by %dms (scheduler interval %dms). Use spark/JFR to inspect the cause off the hot path.",
-                overrunMs, intervalMs));
+                "[NoLag] Lag spike: tick overran its 50ms budget by %dms (worst tick %dms). Use spark/JFR to inspect the cause off the hot path.",
+                overrunMs, worstTickMs));
     }
 
     public static int getEntityCountSafe(World world) {
@@ -279,11 +287,7 @@ public final class TPSMonitor {
         try {
             return world.getEntityCount();
         } catch (RuntimeException | LinkageError ignored) {
-            try {
-                return world.getEntities().size();
-            } catch (RuntimeException | LinkageError ignoredAgain) {
-                return 0;
-            }
+            return 0;
         }
     }
 
@@ -292,11 +296,7 @@ public final class TPSMonitor {
         try {
             return world.getChunkCount();
         } catch (RuntimeException | LinkageError ignored) {
-            try {
-                return world.getLoadedChunks().length;
-            } catch (RuntimeException | LinkageError ignoredAgain) {
-                return 0;
-            }
+            return 0;
         }
     }
 

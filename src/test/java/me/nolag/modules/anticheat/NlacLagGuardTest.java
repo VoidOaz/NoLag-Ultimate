@@ -95,4 +95,19 @@ class NlacLagGuardTest {
         }
         assertFalse(guard.isUnstable(now), "a steady 15 TPS server is checked, not silenced");
     }
+
+    @Test
+    void minorSamplerJitterDoesNotSuppressChecks() {
+        NlacLagGuard guard = new NlacLagGuard();
+        guard.configure(new NlacLagGuard.Config(true, 3.0D, 1.6D, 40.0D,
+                TimeUnit.MILLISECONDS.toNanos(500L),
+                TimeUnit.MILLISECONDS.toNanos(3_000L),
+                TimeUnit.SECONDS.toNanos(15L)));
+        long lastSample = warm(guard);
+
+        assertFalse(guard.shouldSuppress(lastSample + TimeUnit.MILLISECONDS.toNanos(1_300L)),
+                "1300ms sampler jitter must stay below the overdue grace threshold");
+        assertTrue(guard.shouldSuppress(lastSample + TimeUnit.MILLISECONDS.toNanos(2_000L)),
+                "sustained overdue sampler freezes still trigger suppression");
+    }
 }

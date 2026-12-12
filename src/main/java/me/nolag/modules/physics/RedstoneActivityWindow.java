@@ -1,50 +1,70 @@
 package me.nolag.modules.physics;
 
-import java.util.Arrays;
+import me.nolag.util.WeightedRollingCounter;
 
 public final class RedstoneActivityWindow {
 
     private static final int BUCKET_COUNT = 8;
+    private static final long DEFAULT_WINDOW_NANOS = 2_000_000_000L;
 
-    private final long[] bucketIds = new long[BUCKET_COUNT];
-    private final int[] bucketCounts = new int[BUCKET_COUNT];
-    private long bucketNanos;
+    private WeightedRollingCounter counter;
+    private long configuredWindowNanos;
     private long lastSeenNanos;
+    private long firstObservedEmptyNanos = Long.MIN_VALUE;
     private boolean retired;
     private boolean hasSample;
 
     public RedstoneActivityWindow() {
-        Arrays.fill(bucketIds, Long.MIN_VALUE);
+        this.counter = null;
+        this.configuredWindowNanos = DEFAULT_WINDOW_NANOS;
+    }
+
+    public RedstoneActivityWindow(long windowNanos) {
+        long clamped = Math.max(BUCKET_COUNT, windowNanos);
+        this.configuredWindowNanos = clamped;
+        this.counter = new WeightedRollingCounter(BUCKET_COUNT, Math.max(1L, clamped / BUCKET_COUNT));
+    }
+
+    public synchronized void reset(long nowNanos) {
+        if (counter != null) {
+            counter.reset();
+        }
+        lastSeenNanos = nowNanos;
+        firstObservedEmptyNanos = Long.MIN_VALUE;
+        retired = false;
+        hasSample = false;
     }
 
     public synchronized int record(long nowNanos, long windowNanos, int maximumUpdates) {
         if (retired) {
             return -1;
         }
+        if (counter == null) {
+            long effectiveInitWindow = windowNanos > 0L ? Math.max(BUCKET_COUNT, windowNanos) : configuredWindowNanos;
+            configuredWindowNanos = effectiveInitWindow;
+            counter = new WeightedRollingCounter(BUCKET_COUNT, Math.max(1L, effectiveInitWindow / BUCKET_COUNT));
+        }
         int cap = saturatingCap(maximumUpdates);
-        long bucketWidth = bucketWidth(windowNanos);
-        long currentBucket = Math.floorDiv(nowNanos, bucketWidth);
-        evictStaleBuckets(currentBucket);
-
-        int index = (int) Math.floorMod(currentBucket, BUCKET_COUNT);
-        if (bucketIds[index] != currentBucket) {
-            bucketIds[index] = currentBucket;
-            bucketCounts[index] = 0;
-        }
-        if (bucketCounts[index] < cap) {
-            bucketCounts[index]++;
-        }
+        long effectiveWindow = effectiveWindow(windowNanos);
+        counter.recordCapped(nowNanos, 1, cap);
         lastSeenNanos = nowNanos;
+        firstObservedEmptyNanos = Long.MIN_VALUE;
         hasSample = true;
-        return totalFor(currentBucket, cap);
+        return Math.min(cap, counter.total(nowNanos, effectiveWindow));
     }
 
     public synchronized int getUpdates(long nowNanos, long windowNanos) {
-        if (retired || !hasSample) {
+        if (retired || !hasSample || counter == null) {
             return 0;
         }
-        long bucketWidth = bucketWidth(windowNanos);
-        return totalFor(Math.floorDiv(nowNanos, bucketWidth), Integer.MAX_VALUE);
+        return counter.total(nowNanos, effectiveWindow(windowNanos));
+    }
+
+    public synchronized int activeBuckets(long nowNanos, long windowNanos) {
+        if (retired || !hasSample || counter == null) {
+            return 0;
+        }
+        return counter.activeBucketCount(nowNanos, effectiveWindow(windowNanos));
     }
 
     public synchronized long getLastSeenNanos() {
@@ -60,6 +80,15 @@ public final class RedstoneActivityWindow {
             return true;
         }
         if (!hasSample) {
+            if (firstObservedEmptyNanos == Long.MIN_VALUE) {
+                firstObservedEmptyNanos = nowNanos;
+                return false;
+            }
+            long emptyAge = nowNanos - firstObservedEmptyNanos;
+            if (emptyAge > expirationNanos) {
+                retired = true;
+                return true;
+            }
             return false;
         }
         long age = nowNanos - lastSeenNanos;
@@ -70,40 +99,12 @@ public final class RedstoneActivityWindow {
         return true;
     }
 
-    private long bucketWidth(long windowNanos) {
-        long width = Math.max(1L, windowNanos / BUCKET_COUNT);
-        if (bucketNanos != width) {
-            bucketNanos = width;
-            Arrays.fill(bucketIds, Long.MIN_VALUE);
-            Arrays.fill(bucketCounts, 0);
-            hasSample = false;
+    private long effectiveWindow(long windowNanos) {
+        if (windowNanos <= 0L) {
+            return configuredWindowNanos;
         }
-        return bucketNanos;
-    }
-
-    private void evictStaleBuckets(long currentBucket) {
-        for (int i = 0; i < BUCKET_COUNT; i++) {
-            long id = bucketIds[i];
-            if (id == Long.MIN_VALUE) {
-                continue;
-            }
-            if (id > currentBucket || currentBucket - id >= BUCKET_COUNT) {
-                bucketIds[i] = Long.MIN_VALUE;
-                bucketCounts[i] = 0;
-            }
-        }
-    }
-
-    private int totalFor(long currentBucket, int cap) {
-        long total = 0L;
-        for (int i = 0; i < BUCKET_COUNT; i++) {
-            long id = bucketIds[i];
-            if (id == Long.MIN_VALUE || id > currentBucket || currentBucket - id >= BUCKET_COUNT) {
-                continue;
-            }
-            total += bucketCounts[i];
-        }
-        return (int) Math.min(cap, total);
+        long maxCovered = counter.bucketNanos() * BUCKET_COUNT;
+        return Math.min(windowNanos, maxCovered);
     }
 
     private static int saturatingCap(int maximumUpdates) {

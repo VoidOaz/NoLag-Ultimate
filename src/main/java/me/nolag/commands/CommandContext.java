@@ -15,29 +15,25 @@ public final class CommandContext {
     private final String noPermissionRaw;
 
     private CommandContext(NoLag plugin, CommandSender sender, String label,
-                           String prefixRaw, String noPermissionRaw) {
+                           String prefixRaw, Component prefix, String noPermissionRaw) {
         this.plugin = plugin;
         this.sender = sender;
         this.label = label;
         this.prefixRaw = prefixRaw;
-        this.prefix = AdventureText.deserialize(prefixRaw);
+        this.prefix = prefix;
         this.noPermissionRaw = noPermissionRaw;
     }
 
     public static CommandContext create(NoLag plugin, CommandSender sender, String label) {
-        String prefix = readConfig(plugin, "messages.prefix", Chat.DEFAULT_PREFIX);
-        String noPermission = readConfig(plugin, "messages.no-permission", Chat.DEFAULT_NO_PERMISSION);
+        String prefix = Chat.readConfig(plugin, "messages.prefix", Chat.DEFAULT_PREFIX);
+        String noPermission = Chat.readConfig(plugin, "messages.no-permission", Chat.DEFAULT_NO_PERMISSION);
         String safeLabel = label == null || label.isBlank() ? "nolag" : label;
-        return new CommandContext(plugin, sender, safeLabel, prefix, noPermission);
+        return new CommandContext(plugin, sender, safeLabel, prefix, AdventureText.deserialize(prefix), noPermission);
     }
 
-    private static String readConfig(NoLag plugin, String key, String fallback) {
-        try {
-            String value = plugin.getConfig().getString(key, fallback);
-            return value == null || value.isEmpty() ? fallback : value;
-        } catch (RuntimeException exception) {
-            return fallback;
-        }
+    public static CommandContext createForTabComplete(NoLag plugin, CommandSender sender, String label) {
+        String safeLabel = label == null || label.isBlank() ? "nolag" : label;
+        return new CommandContext(plugin, sender, safeLabel, "", Component.empty(), "");
     }
 
     public NoLag plugin() {

@@ -38,6 +38,7 @@ public final class SchedulerAdapter {
     private final boolean foliaDetected;
     private final boolean foliaEnabled;
     private final Set<TaskHandle> activeTasks = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     private final Object globalRegionScheduler;
     private final Object regionScheduler;
@@ -62,6 +63,7 @@ public final class SchedulerAdapter {
 
     private final MethodHandle scheduledCancel;
     private final MethodHandle scheduledIsCancelled;
+    private final MethodHandle globalTickThreadCheck;
 
     private volatile boolean foliaBindingWarningLogged;
 
@@ -93,6 +95,7 @@ public final class SchedulerAdapter {
             entityRunAtFixedRate = null;
             scheduledCancel = null;
             scheduledIsCancelled = null;
+            globalTickThreadCheck = null;
             foliaEnabled = false;
             return;
         }
@@ -116,6 +119,7 @@ public final class SchedulerAdapter {
         entityRunAtFixedRate = bindings.entityRunAtFixedRate;
         scheduledCancel = bindings.scheduledCancel;
         scheduledIsCancelled = bindings.scheduledIsCancelled;
+        globalTickThreadCheck = bindings.globalTickThreadCheck;
         foliaEnabled = bindings.valid;
     }
 
@@ -199,6 +203,12 @@ public final class SchedulerAdapter {
             MethodHandle scheduledIsCancelled = adapt(
                     unreflect(scheduledTaskType.getMethod("isCancelled")),
                     MethodType.methodType(boolean.class, Object.class));
+            MethodHandle globalTickThreadCheck = null;
+            try {
+                globalTickThreadCheck = adapt(
+                        unreflect(Bukkit.class.getMethod("isGlobalTickThread")),
+                        MethodType.methodType(boolean.class));
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {}
 
             return new FoliaBindings(
                     true,
@@ -219,7 +229,8 @@ public final class SchedulerAdapter {
                     entityRunDelayed,
                     entityRunAtFixedRate,
                     scheduledCancel,
-                    scheduledIsCancelled
+                    scheduledIsCancelled,
+                    globalTickThreadCheck
             );
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             logFoliaBindingFailure(e.getClass().getSimpleName() + ": " + safeMessage(e));
@@ -267,139 +278,146 @@ public final class SchedulerAdapter {
         return foliaDetected && foliaEnabled;
     }
 
-    public TaskHandle runGlobal(Runnable runnable) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
-
+    public boolean isGlobalThread() {
         if (!foliaDetected) {
-            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
+            return Bukkit.isPrimaryThread();
         }
-        if (!foliaEnabled || globalRun == null) return TaskHandle.EMPTY;
-
-        Object scheduled = invokeGlobalRun(new Callback(runnable));
-        return scheduled == null ? TaskHandle.EMPTY
-                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        if (globalTickThreadCheck == null) {
+            return false;
+        }
+        try {
+            return (boolean) globalTickThreadCheck.invokeExact();
+        } catch (Throwable error) {
+            if (error instanceof Error err) {
+                throw err;
+            }
+            return false;
+        }
     }
 
-    public TaskHandle runGlobalLater(Runnable runnable, long delayTicks) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
-        long safeDelay = Math.max(1L, delayTicks);
+    public TaskHandle runGlobal(Runnable runnable) {
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
 
-        final AtomicBoolean completed = new AtomicBoolean(false);
-        final AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
-        final Runnable trackedRunnable = () -> {
-            try {
-                runnable.run();
-            } finally {
-                completed.set(true);
-                TaskHandle tracked = handleRef.get();
-                if (tracked != null) {
-                    activeTasks.remove(tracked);
-                }
-            }
-        };
-
+        OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, trackedRunnable, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, task));
         } else {
-            if (!foliaEnabled || globalRunDelayed == null) return TaskHandle.EMPTY;
+            if (!foliaEnabled || globalRun == null) return TaskHandle.EMPTY;
 
-            Object scheduled = invokeGlobalRunDelayed(new Callback(trackedRunnable), safeDelay);
+            Object scheduled = invokeGlobalRun(task);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
-        trackOneShot(handle, handleRef, completed);
+        trackOneShot(handle, task);
+        return handle;
+    }
+
+    public TaskHandle runGlobalLater(Runnable runnable, long delayTicks) {
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
+        long safeDelay = Math.max(1L, delayTicks);
+
+        OneShotTask task = new OneShotTask(runnable);
+        final TaskHandle handle;
+        if (!foliaDetected) {
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, task, safeDelay));
+        } else {
+            if (!foliaEnabled || globalRunDelayed == null) return TaskHandle.EMPTY;
+
+            Object scheduled = invokeGlobalRunDelayed(task, safeDelay);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        }
+
+        trackOneShot(handle, task);
         return handle;
     }
 
     public TaskHandle runGlobalTimer(Runnable runnable, long initialDelayTicks, long periodTicks) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
         long initial = Math.max(1L, initialDelayTicks);
         long period = Math.max(1L, periodTicks);
 
+        TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, runnable, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, timerTask, initial, period));
         } else {
             if (!foliaEnabled || globalRunAtFixedRate == null) return TaskHandle.EMPTY;
-            Object scheduled = invokeGlobalRunAtFixedRate(new Callback(runnable), initial, period);
+            Object scheduled = invokeGlobalRunAtFixedRate(timerTask, initial, period);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
+        timerTask.handleRef.set(handle);
         track(handle);
         return handle;
     }
 
     public TaskHandle runRegion(Location location, Runnable runnable) {
-        if (runnable == null || !plugin.isEnabled() || location == null || location.getWorld() == null) {
+        if (runnable == null || isShutdownOrDisabled() || location == null || location.getWorld() == null) {
             return TaskHandle.EMPTY;
         }
 
-        if (!foliaDetected) {
-            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, runnable));
-        }
-        if (!foliaEnabled || regionRun == null) return TaskHandle.EMPTY;
-
-        Object scheduled = invokeRegionRun(location, new Callback(runnable));
-        return scheduled == null ? TaskHandle.EMPTY
-                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
-    }
-
-    public TaskHandle runRegionLater(Location location, Runnable runnable, long delayTicks) {
-        if (runnable == null || !plugin.isEnabled() || location == null || location.getWorld() == null) {
-            return TaskHandle.EMPTY;
-        }
-        long safeDelay = Math.max(1L, delayTicks);
-
-        final AtomicBoolean completed = new AtomicBoolean(false);
-        final AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
-        final Runnable trackedRunnable = () -> {
-            try {
-                runnable.run();
-            } finally {
-                completed.set(true);
-                TaskHandle tracked = handleRef.get();
-                if (tracked != null) {
-                    activeTasks.remove(tracked);
-                }
-            }
-        };
-
+        OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, trackedRunnable, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, task));
         } else {
-            if (!foliaEnabled || regionRunDelayed == null) return TaskHandle.EMPTY;
+            if (!foliaEnabled || regionRun == null) return TaskHandle.EMPTY;
 
-            Object scheduled = invokeRegionRunDelayed(location, new Callback(trackedRunnable), safeDelay);
+            Object scheduled = invokeRegionRun(location, task);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
-        trackOneShot(handle, handleRef, completed);
+        trackOneShot(handle, task);
+        return handle;
+    }
+
+    public TaskHandle runRegionLater(Location location, Runnable runnable, long delayTicks) {
+        if (runnable == null || isShutdownOrDisabled() || location == null || location.getWorld() == null) {
+            return TaskHandle.EMPTY;
+        }
+        long safeDelay = Math.max(1L, delayTicks);
+
+        OneShotTask task = new OneShotTask(runnable);
+        final TaskHandle handle;
+        if (!foliaDetected) {
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, task, safeDelay));
+        } else {
+            if (!foliaEnabled || regionRunDelayed == null) return TaskHandle.EMPTY;
+
+            Object scheduled = invokeRegionRunDelayed(location, task, safeDelay);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        }
+
+        trackOneShot(handle, task);
         return handle;
     }
 
     public TaskHandle runRegionTimer(Location location, Runnable runnable, long initialDelayTicks, long periodTicks) {
-        if (runnable == null || !plugin.isEnabled() || location == null || location.getWorld() == null) {
+        if (runnable == null || isShutdownOrDisabled() || location == null || location.getWorld() == null) {
             return TaskHandle.EMPTY;
         }
         long initial = Math.max(1L, initialDelayTicks);
         long period = Math.max(1L, periodTicks);
 
+        TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, runnable, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, timerTask, initial, period));
         } else {
             if (!foliaEnabled || regionRunAtFixedRate == null) return TaskHandle.EMPTY;
 
-            Object scheduled = invokeRegionRunAtFixedRate(location, new Callback(runnable), initial, period);
+            Object scheduled = invokeRegionRunAtFixedRate(location, timerTask, initial, period);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
+        timerTask.handleRef.set(handle);
         track(handle);
         return handle;
     }
@@ -409,26 +427,64 @@ public final class SchedulerAdapter {
     }
 
     public TaskHandle runEntity(Entity entity, Runnable runnable, Runnable retiredCallback) {
-        if (runnable == null || entity == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || entity == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
 
+        final AtomicBoolean completed = new AtomicBoolean(false);
+        final AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
+        final Runnable cleanup = () -> {
+            completed.set(true);
+            TaskHandle tracked = handleRef.get();
+            if (tracked != null) {
+                activeTasks.remove(tracked);
+            }
+        };
+
+        final TaskHandle handle;
         if (!foliaDetected) {
-            Runnable guarded = () -> {
-                if (entity.isValid()) {
-                    runnable.run();
-                } else if (retiredCallback != null) {
-                    retiredCallback.run();
+            Runnable trackedRunnable = () -> {
+                try {
+                    if (isShutdownOrDisabled()) {
+                        return;
+                    }
+                    if (entity.isValid()) {
+                        runnable.run();
+                    } else if (retiredCallback != null) {
+                        retiredCallback.run();
+                    }
+                } finally {
+                    cleanup.run();
                 }
             };
-            return runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, guarded));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, trackedRunnable));
+        } else {
+            if (!foliaEnabled || entityGetScheduler == null || entityRun == null) return TaskHandle.EMPTY;
+
+            Object scheduler = invokeEntityGetScheduler(entity);
+            if (scheduler == null) return TaskHandle.EMPTY;
+
+            Runnable guardedRunnable = () -> {
+                if (!isShutdownOrDisabled()) {
+                    runnable.run();
+                }
+            };
+            Runnable trackedRunnable = asConsumerRunnable(guardedRunnable, cleanup);
+            Consumer<Object> trackedCallback = asConsumer(trackedRunnable);
+            Runnable trackedRetired = () -> {
+                try {
+                    if (retiredCallback != null && !isShutdownOrDisabled()) {
+                        retiredCallback.run();
+                    }
+                } finally {
+                    cleanup.run();
+                }
+            };
+            Object scheduled = invokeEntityRun(scheduler, trackedCallback, trackedRetired);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
-        if (!foliaEnabled || entityGetScheduler == null || entityRun == null) return TaskHandle.EMPTY;
 
-        Object scheduler = invokeEntityGetScheduler(entity);
-        if (scheduler == null) return TaskHandle.EMPTY;
-
-        Object scheduled = invokeEntityRun(scheduler, new Callback(runnable), retiredCallback);
-        return scheduled == null ? TaskHandle.EMPTY
-                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        trackOneShot(handle, handleRef, completed);
+        return handle;
     }
 
     public TaskHandle runEntityLater(Entity entity, Runnable runnable, long delayTicks) {
@@ -436,7 +492,7 @@ public final class SchedulerAdapter {
     }
 
     public TaskHandle runEntityLater(Entity entity, Runnable runnable, Runnable retiredCallback, long delayTicks) {
-        if (runnable == null || entity == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || entity == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
         long safeDelay = Math.max(1L, delayTicks);
 
         final AtomicBoolean completed = new AtomicBoolean(false);
@@ -453,6 +509,9 @@ public final class SchedulerAdapter {
         if (!foliaDetected) {
             Runnable trackedRunnable = () -> {
                 try {
+                    if (isShutdownOrDisabled()) {
+                        return;
+                    }
                     if (entity.isValid()) {
                         runnable.run();
                     } else if (retiredCallback != null) {
@@ -469,23 +528,23 @@ public final class SchedulerAdapter {
             Object scheduler = invokeEntityGetScheduler(entity);
             if (scheduler == null) return TaskHandle.EMPTY;
 
-            Runnable trackedRunnable = () -> {
-                try {
+            Runnable guardedRunnable = () -> {
+                if (!isShutdownOrDisabled()) {
                     runnable.run();
-                } finally {
-                    cleanup.run();
                 }
             };
+            Runnable trackedRunnable = asConsumerRunnable(guardedRunnable, cleanup);
+            Consumer<Object> trackedCallback = asConsumer(trackedRunnable);
             Runnable trackedRetired = () -> {
                 try {
-                    if (retiredCallback != null) {
+                    if (retiredCallback != null && !isShutdownOrDisabled()) {
                         retiredCallback.run();
                     }
                 } finally {
                     cleanup.run();
                 }
             };
-            Object scheduled = invokeEntityRunDelayed(scheduler, new Callback(trackedRunnable), trackedRetired, safeDelay);
+            Object scheduled = invokeEntityRunDelayed(scheduler, trackedCallback, trackedRetired, safeDelay);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
@@ -500,7 +559,7 @@ public final class SchedulerAdapter {
 
     public TaskHandle runEntityTimer(Entity entity, Runnable runnable, Runnable retiredCallback,
                                      long initialDelayTicks, long periodTicks) {
-        if (runnable == null || entity == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || entity == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
         long initial = Math.max(1L, initialDelayTicks);
         long period = Math.max(1L, periodTicks);
 
@@ -508,14 +567,14 @@ public final class SchedulerAdapter {
         final TaskHandle handle;
         if (!foliaDetected) {
             Runnable guarded = () -> {
+                if (isShutdownOrDisabled()) {
+                    cancelAndUntrack(handleRef.get());
+                    return;
+                }
                 if (entity.isValid()) {
                     runnable.run();
                 } else {
-                    TaskHandle tracked = handleRef.get();
-                    if (tracked != null) {
-                        tracked.cancel();
-                        activeTasks.remove(tracked);
-                    }
+                    cancelAndUntrack(handleRef.get());
                     if (retiredCallback != null) {
                         retiredCallback.run();
                     }
@@ -528,9 +587,10 @@ public final class SchedulerAdapter {
             Object scheduler = invokeEntityGetScheduler(entity);
             if (scheduler == null) return TaskHandle.EMPTY;
 
+            TimerTask timerTask = new TimerTask(runnable, handleRef);
             Runnable trackedRetired = () -> {
                 try {
-                    if (retiredCallback != null) {
+                    if (retiredCallback != null && !isShutdownOrDisabled()) {
                         retiredCallback.run();
                     }
                 } finally {
@@ -540,7 +600,7 @@ public final class SchedulerAdapter {
                     }
                 }
             };
-            Object scheduled = invokeEntityRunAtFixedRate(scheduler, new Callback(runnable),
+            Object scheduled = invokeEntityRunAtFixedRate(scheduler, timerTask,
                     trackedRetired, initial, period);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
@@ -555,68 +615,109 @@ public final class SchedulerAdapter {
     }
 
     public TaskHandle runAsync(Runnable runnable) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
 
-        if (!foliaDetected) {
-            return runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, runnable));
-        }
-        if (!foliaEnabled || asyncRunNow == null) return TaskHandle.EMPTY;
-
-        Object scheduled = invokeAsyncRunNow(new Callback(runnable));
-        return scheduled == null ? TaskHandle.EMPTY
-                : new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
-    }
-
-    public TaskHandle runAsyncLater(Runnable runnable, long delayTicks) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
-        long safeDelay = Math.max(1L, delayTicks);
-
-        final AtomicBoolean completed = new AtomicBoolean(false);
-        final AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
-        final Runnable trackedRunnable = () -> {
-            try {
-                runnable.run();
-            } finally {
-                completed.set(true);
-                TaskHandle tracked = handleRef.get();
-                if (tracked != null) {
-                    activeTasks.remove(tracked);
-                }
-            }
-        };
-
+        OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, trackedRunnable, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, task));
         } else {
-            if (!foliaEnabled || asyncRunDelayed == null) return TaskHandle.EMPTY;
+            if (!foliaEnabled || asyncRunNow == null) return TaskHandle.EMPTY;
 
-            Object scheduled = invokeAsyncRunDelayed(new Callback(trackedRunnable), ticksToMillis(safeDelay), TimeUnit.MILLISECONDS);
+            Object scheduled = invokeAsyncRunNow(task);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
-        trackOneShot(handle, handleRef, completed);
+        trackOneShot(handle, task);
+        return handle;
+    }
+
+    public TaskHandle runAsyncLater(Runnable runnable, long delayTicks) {
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
+        long safeDelay = Math.max(1L, delayTicks);
+
+        OneShotTask task = new OneShotTask(runnable);
+        final TaskHandle handle;
+        if (!foliaDetected) {
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, safeDelay));
+        } else {
+            if (!foliaEnabled || asyncRunDelayed == null) return TaskHandle.EMPTY;
+
+            Object scheduled = invokeAsyncRunDelayed(task, ticksToMillisForLoad(safeDelay), TimeUnit.MILLISECONDS);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        }
+
+        trackOneShot(handle, task);
+        return handle;
+    }
+
+    public TaskHandle runAsyncLaterMillis(Runnable runnable, long delayMillis) {
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
+        long safeMillis = Math.max(1L, delayMillis);
+
+        OneShotTask task = new OneShotTask(runnable);
+        final TaskHandle handle;
+        if (!foliaDetected) {
+            long delayTicks = Math.max(1L, (safeMillis + 49L) / 50L);
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delayTicks));
+        } else {
+            if (!foliaEnabled || asyncRunDelayed == null) return TaskHandle.EMPTY;
+
+            Object scheduled = invokeAsyncRunDelayed(task, safeMillis, TimeUnit.MILLISECONDS);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        }
+
+        trackOneShot(handle, task);
         return handle;
     }
 
     public TaskHandle runAsyncTimer(Runnable runnable, long initialDelayTicks, long periodTicks) {
-        if (runnable == null || !plugin.isEnabled()) return TaskHandle.EMPTY;
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
         long initial = Math.max(1L, initialDelayTicks);
         long period = Math.max(1L, periodTicks);
 
+        TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, runnable, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, timerTask, initial, period));
         } else {
             if (!foliaEnabled || asyncRunAtFixedRate == null) return TaskHandle.EMPTY;
 
-            Object scheduled = invokeAsyncRunAtFixedRate(new Callback(runnable),
-                    ticksToMillis(initial), ticksToMillis(period), TimeUnit.MILLISECONDS);
+            Object scheduled = invokeAsyncRunAtFixedRate(timerTask,
+                    ticksToMillisForLoad(initial), ticksToMillisForLoad(period), TimeUnit.MILLISECONDS);
             if (scheduled == null) return TaskHandle.EMPTY;
             handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
         }
 
+        timerTask.handleRef.set(handle);
+        track(handle);
+        return handle;
+    }
+
+    public TaskHandle runAsyncTimerMillis(Runnable runnable, long initialDelayMillis, long periodMillis) {
+        if (runnable == null || isShutdownOrDisabled()) return TaskHandle.EMPTY;
+        long initialMillis = Math.max(1L, initialDelayMillis);
+        long safePeriodMillis = Math.max(1L, periodMillis);
+
+        TimerTask timerTask = new TimerTask(runnable);
+        final TaskHandle handle;
+        if (!foliaDetected) {
+            long initialTicks = Math.max(1L, (initialMillis + 49L) / 50L);
+            long periodTicks = Math.max(1L, (safePeriodMillis + 49L) / 50L);
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(
+                    plugin, timerTask, initialTicks, periodTicks));
+        } else {
+            if (!foliaEnabled || asyncRunAtFixedRate == null) return TaskHandle.EMPTY;
+
+            Object scheduled = invokeAsyncRunAtFixedRate(timerTask, initialMillis, safePeriodMillis, TimeUnit.MILLISECONDS);
+            if (scheduled == null) return TaskHandle.EMPTY;
+            handle = new FoliaTaskHandle(scheduled, scheduledCancel, scheduledIsCancelled);
+        }
+
+        timerTask.handleRef.set(handle);
         track(handle);
         return handle;
     }
@@ -630,9 +731,23 @@ public final class SchedulerAdapter {
         }
     }
 
-    private static long ticksToMillis(long ticks) {
-        long clamped = Math.max(1L, Math.min(ticks, Long.MAX_VALUE / 50L));
-        return clamped * 50L;
+    private long ticksToMillisForLoad(long ticks) {
+        var monitor = plugin.getTPSMonitor();
+        double tps = monitor == null ? 20.0D : monitor.getTPS();
+        return ticksToMillis(ticks, tps);
+    }
+
+    public static long ticksToMillis(long ticks, double estimatedTps) {
+        long clampedTicks = Math.max(1L, ticks);
+        double effectiveTps = (!Double.isFinite(estimatedTps) || estimatedTps <= 0.0D)
+                ? 20.0D
+                : Math.max(5.0D, Math.min(20.0D, estimatedTps));
+        double msPerTick = 1000.0D / effectiveTps;
+        double rawMillis = clampedTicks * msPerTick;
+        if (!Double.isFinite(rawMillis) || rawMillis >= Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        return Math.max(1L, Math.round(rawMillis));
     }
 
     private Object invokeGlobalRun(Consumer<Object> callback) {
@@ -750,6 +865,25 @@ public final class SchedulerAdapter {
         return null;
     }
 
+    private boolean isShutdownOrDisabled() {
+        return shuttingDown.get() || !plugin.isEnabled();
+    }
+
+    private void cancelAndUntrack(TaskHandle handle) {
+        if (handle == null) {
+            return;
+        }
+        activeTasks.remove(handle);
+        try {
+            handle.cancel();
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+    }
+
+    private void trackOneShot(TaskHandle handle, OneShotTask task) {
+        trackOneShot(handle, task.handleRef, task.completed);
+    }
+
     private void trackOneShot(TaskHandle handle, AtomicReference<TaskHandle> handleRef, AtomicBoolean completed) {
         if (handle == null || handle.isCancelled()) return;
         handleRef.set(handle);
@@ -766,11 +900,17 @@ public final class SchedulerAdapter {
     private void track(TaskHandle handle) {
         if (handle == null || handle.isCancelled()) return;
 
-        activeTasks.removeIf(TaskHandle::isCancelled);
+        if (activeTasks.size() > 128) {
+            activeTasks.removeIf(TaskHandle::isCancelled);
+        }
         activeTasks.add(handle);
+        if (isShutdownOrDisabled()) {
+            cancelAndUntrack(handle);
+        }
     }
 
     public void cancelAll() {
+        shuttingDown.set(true);
         for (TaskHandle handle : activeTasks) {
             try {
                 handle.cancel();
@@ -811,16 +951,97 @@ public final class SchedulerAdapter {
         }
     }
 
-    private static final class Callback implements Consumer<Object> {
-        private final Runnable runnable;
+    @SuppressWarnings("unchecked")
+    private static Consumer<Object> asConsumer(Runnable runnable) {
+        if (runnable instanceof Consumer<?> consumer) {
+            return (Consumer<Object>) consumer;
+        }
+        return new Callback(runnable);
+    }
 
-        private Callback(Runnable runnable) {
+    private static Runnable asConsumerRunnable(Runnable runnable, Runnable cleanup) {
+        return new CleanupConsumerRunnable(runnable, cleanup);
+    }
+
+    private static final class CleanupConsumerRunnable implements Runnable, Consumer<Object> {
+        private final Runnable runnable;
+        private final Runnable cleanup;
+
+        private CleanupConsumerRunnable(Runnable runnable, Runnable cleanup) {
             this.runnable = runnable;
+            this.cleanup = cleanup;
         }
 
         @Override
         public void accept(Object ignored) {
-            runnable.run();
+            run();
+        }
+
+        @Override
+        public void run() {
+            try {
+                runnable.run();
+            } finally {
+                cleanup.run();
+            }
+        }
+    }
+
+    private final class OneShotTask implements Runnable, Consumer<Object> {
+        private final Runnable action;
+        private final AtomicBoolean completed = new AtomicBoolean(false);
+        private final AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
+
+        private OneShotTask(Runnable action) {
+            this.action = action;
+        }
+
+        @Override
+        public void accept(Object ignored) {
+            run();
+        }
+
+        @Override
+        public void run() {
+            try {
+                if (!isShutdownOrDisabled()) {
+                    action.run();
+                }
+            } finally {
+                completed.set(true);
+                TaskHandle tracked = handleRef.get();
+                if (tracked != null) {
+                    activeTasks.remove(tracked);
+                }
+            }
+        }
+    }
+
+    private final class TimerTask implements Runnable, Consumer<Object> {
+        private final Runnable action;
+        private final AtomicReference<TaskHandle> handleRef;
+
+        private TimerTask(Runnable action) {
+            this(action, new AtomicReference<>());
+        }
+
+        private TimerTask(Runnable action, AtomicReference<TaskHandle> handleRef) {
+            this.action = action;
+            this.handleRef = handleRef;
+        }
+
+        @Override
+        public void accept(Object ignored) {
+            run();
+        }
+
+        @Override
+        public void run() {
+            if (isShutdownOrDisabled()) {
+                cancelAndUntrack(handleRef.get());
+                return;
+            }
+            action.run();
         }
     }
 
@@ -891,7 +1112,8 @@ public final class SchedulerAdapter {
             MethodHandle entityRunDelayed,
             MethodHandle entityRunAtFixedRate,
             MethodHandle scheduledCancel,
-            MethodHandle scheduledIsCancelled
+            MethodHandle scheduledIsCancelled,
+            MethodHandle globalTickThreadCheck
     ) {
         static FoliaBindings invalid() {
             return new FoliaBindings(
@@ -900,7 +1122,7 @@ public final class SchedulerAdapter {
                     null, null, null,
                     null, null, null,
                     null, null, null, null,
-                    null, null
+                    null, null, null
             );
         }
     }

@@ -31,6 +31,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
                 new StatsCommand(plugin),
                 new PluginsCommand(plugin),
                 new RedstoneCommand(plugin),
+                new PhysicsCommand(plugin),
                 new TntCommand(plugin),
                 new ArmorStandCommand(plugin),
                 new NettyCommand(plugin),
@@ -68,13 +69,17 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
                 return true;
             }
             sub.execute(ctx, args);
+        } catch (Error error) {
+            throw error;
         } catch (Throwable failure) {
             plugin.getLogger().log(Level.SEVERE,
                     "Command /" + label + " failed to execute", failure);
             try {
                 sender.sendMessage(Chat.color(
                         "&cInternal error while running this command. Check the console."));
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException sendFailure) {
+                plugin.getLogger().log(Level.FINE,
+                        "Failed to send command error message to " + sender.getName(), sendFailure);
             }
         }
         return true;
@@ -89,7 +94,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
         Component message = Chat.separator().append(Component.newline());
         if (ctx.has("nolag.version")) {
             message = message.append(ctx.message("&6&lNoLag-Ultimate &7v"))
-                    .append(Component.text(pluginVersion()))
+                    .append(Component.text(Chat.pluginVersion(plugin)))
                     .append(ctx.message(" &8| &eServer Optimizer"));
         } else {
             message = message.append(ctx.message("&6&lNoLag-Ultimate &8| &eServer Optimizer"));
@@ -119,56 +124,46 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
                 + " <" + String.join("|", permitted) + ">");
     }
 
-    private String pluginVersion() {
-        try {
-            String version = plugin.getPluginMeta().getVersion();
-            if (version != null && !version.isBlank()) {
-                return version;
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-        }
-        try {
-            return plugin.getDescription().getVersion();
-        } catch (RuntimeException exception) {
-            return "unknown";
-        }
-    }
-
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (args.length == 0) {
             return List.of();
         }
         try {
-            CommandContext ctx = CommandContext.create(plugin, sender, alias);
             String query = args[args.length - 1] == null
                     ? "" : args[args.length - 1].toLowerCase(Locale.ROOT);
             if (args.length == 1) {
                 List<String> permitted = registry.permittedNames(sender);
                 List<String> result = new ArrayList<>(permitted.size());
                 for (String name : permitted) {
-                    if (name.startsWith(query)) {
+                    if (name != null && name.toLowerCase(Locale.ROOT).startsWith(query)) {
                         result.add(name);
                     }
                 }
                 return result;
             }
             SubCommand sub = registry.find(args[0]);
-            if (sub == null || !ctx.has(sub.permission())) {
+            if (sub == null || !(sender.hasPermission("nolag.admin")
+                    || (sub.permission() == null || sub.permission().isBlank() || sender.hasPermission(sub.permission())))) {
                 return List.of();
             }
             if (args.length - 1 > sub.maxArgs()) {
                 return List.of();
             }
+            CommandContext ctx = CommandContext.createForTabComplete(plugin, sender, alias);
             List<String> options = sub.complete(ctx, args);
             List<String> result = new ArrayList<>(options.size());
             for (String option : options) {
-                if (option != null && option.startsWith(query)) {
+                if (option != null && option.toLowerCase(Locale.ROOT).startsWith(query)) {
                     result.add(option);
                 }
             }
             return result;
+        } catch (Error error) {
+            throw error;
         } catch (Throwable failure) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Tab completion failed for /" + alias, failure);
             return List.of();
         }
     }

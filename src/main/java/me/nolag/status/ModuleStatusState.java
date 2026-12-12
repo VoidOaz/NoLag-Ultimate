@@ -23,8 +23,8 @@ public enum ModuleStatusState {
         return legacyColor;
     }
 
-    public record StatusInput(boolean configured, boolean unsupportedOnFolia, boolean available,
-                              boolean missingDependency, boolean folia) {
+    public record StatusInput(boolean configured, boolean unsupportedOnPlatform, boolean available,
+                              boolean missingDependency) {
     }
 
     static ModuleStatusState resolve(StatusInput input) {
@@ -34,7 +34,7 @@ public enum ModuleStatusState {
         if (!input.configured()) {
             return DISABLED_BY_CONFIGURATION;
         }
-        if (input.folia() && input.unsupportedOnFolia()) {
+        if (input.unsupportedOnPlatform()) {
             return UNSUPPORTED_ON_FOLIA;
         }
         if (input.missingDependency()) {

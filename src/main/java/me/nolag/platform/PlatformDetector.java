@@ -22,12 +22,12 @@ public final class PlatformDetector {
         UNKNOWN
     }
 
-    private static volatile Platform CACHED_PLATFORM = null;
-    private static volatile WeakReference<Server> CACHED_SERVER = new WeakReference<>(null);
+    private record CachedPlatform(WeakReference<Server> serverRef, Platform platform) { }
+
+    private static volatile CachedPlatform CACHED_STATE = null;
 
     public static void resetCache() {
-        CACHED_PLATFORM = null;
-        CACHED_SERVER = new WeakReference<>(null);
+        CACHED_STATE = null;
     }
 
     public static Platform detect() {
@@ -38,9 +38,9 @@ public final class PlatformDetector {
                 return Platform.UNKNOWN;
             }
 
-            Platform cached = CACHED_PLATFORM;
-            if (cached != null && CACHED_SERVER.get() == server) {
-                return cached;
+            CachedPlatform cached = CACHED_STATE;
+            if (cached != null && cached.serverRef().get() == server) {
+                return cached.platform();
             }
 
             String serverName = safeLower(server.getName());
@@ -79,8 +79,7 @@ public final class PlatformDetector {
                 detected = Platform.UNKNOWN;
             }
 
-            CACHED_SERVER = new WeakReference<>(server);
-            CACHED_PLATFORM = detected;
+            CACHED_STATE = new CachedPlatform(new WeakReference<>(server), detected);
             return detected;
         } catch (RuntimeException | LinkageError ignored) {
             return Platform.UNKNOWN;

@@ -6,6 +6,7 @@ import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import org.bukkit.Chunk;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
+import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
 import org.bukkit.event.EventHandler;
@@ -33,6 +34,7 @@ public final class ItemExpiryModule implements Listener {
 
     public static final int VANILLA_LIFETIME_SECONDS = 300;
     public static final int DEFAULT_LIFETIME_SECONDS = VANILLA_LIFETIME_SECONDS;
+    private static final long VANILLA_DESPAWN_GRACE_MILLIS = 5_000L;
 
     private final NoLag plugin;
     private final NamespacedKey expireKey;
@@ -49,6 +51,8 @@ public final class ItemExpiryModule implements Listener {
     private static final long MAX_LIFETIME_SECONDS = 31_536_000L;
     private volatile int lifetimeSeconds = DEFAULT_LIFETIME_SECONDS;
     private volatile boolean protectNamedItems = true;
+    private volatile boolean protectEnchantedItems = true;
+    private volatile boolean protectCustomMetaItems = false;
 
     public ItemExpiryModule(NoLag plugin) {
         this.plugin = plugin;
@@ -93,7 +97,7 @@ public final class ItemExpiryModule implements Listener {
             if (updatedExpiry == current.expireAtMillis()) {
                 continue;
             }
-            ExpiryEntry replacement = new ExpiryEntry(new WeakReference<>(item), updatedExpiry);
+            ExpiryEntry replacement = new ExpiryEntry(new WeakReference<>(item), updatedExpiry, true);
             if (trackedItems.replace(id, current, replacement)) {
                 syncItemPersistentExpiry(item, updatedExpiry);
             }
@@ -135,15 +139,21 @@ public final class ItemExpiryModule implements Listener {
             this.lifetimeSeconds = clampLifetimeSeconds(
                     cfg.getInt("features.item-expiry.lifetime-seconds", DEFAULT_LIFETIME_SECONDS));
             this.protectNamedItems = cfg.getBoolean("features.item-expiry.protect-named-items", true);
+            this.protectEnchantedItems = cfg.getBoolean("features.item-expiry.protect-enchanted-items", true);
+            this.protectCustomMetaItems = cfg.getBoolean("features.item-expiry.protect-custom-meta-items", false);
         } else if (cfg.isConfigurationSection("item-expiry")) {
             this.enabled = cfg.getBoolean("item-expiry.enabled", true);
             this.lifetimeSeconds = clampLifetimeSeconds(
                     cfg.getInt("item-expiry.lifetime-seconds", DEFAULT_LIFETIME_SECONDS));
             this.protectNamedItems = cfg.getBoolean("item-expiry.protect-named-items", true);
+            this.protectEnchantedItems = cfg.getBoolean("item-expiry.protect-enchanted-items", true);
+            this.protectCustomMetaItems = cfg.getBoolean("item-expiry.protect-custom-meta-items", false);
         } else {
             this.enabled = true;
             this.lifetimeSeconds = DEFAULT_LIFETIME_SECONDS;
             this.protectNamedItems = true;
+            this.protectEnchantedItems = true;
+            this.protectCustomMetaItems = false;
         }
         if (this.enabled && this.lifetimeSeconds != VANILLA_LIFETIME_SECONDS) {
             plugin.getLogger().info("[ItemExpiry] Dropped items despawn after " + lifetimeSeconds
@@ -356,19 +366,16 @@ public final class ItemExpiryModule implements Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onItemSpawn(ItemSpawnEvent event) {
         if (!enabled) return;
-        Item item = event.getEntity();
-
-        TaskHandle handle = plugin.getSchedulerAdapter().runEntityLater(item, () -> registerSpawnedItem(item), 1L);
-        if (handle == null || handle.isCancelled()) {
-            registerSpawnedItem(item);
-        }
+        registerSpawnedItem(event.getEntity());
     }
 
     private void registerSpawnedItem(Item item) {
         if (!enabled || isProtected(item)) return;
         long now = System.currentTimeMillis();
+        long fallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(item));
         long stored = getStoredExpiry(item, 0L);
-        registerItemAt(item, stored > 0 ? stored : now + getConfiguredLifetimeMillis());
+        boolean hasStored = stored > 0L;
+        registerItemAt(item, hasStored ? stored : fallback, false, hasStored);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -376,34 +383,51 @@ public final class ItemExpiryModule implements Listener {
         if (!enabled) return;
 
         for (Entity entity : event.getEntities()) {
-            if (!(entity instanceof Item item) || !item.isValid() || item.isDead()) {
+            if (!(entity instanceof Item item) || item.isDead()) {
                 continue;
             }
-            if (isProtected(item)) {
+            if (isProtectedItemStack(item.getItemStack(), protectNamedItems,
+                    protectEnchantedItems, protectCustomMetaItems, expireKey)) {
                 continue;
             }
-
-            long now = System.currentTimeMillis();
-            long expiry = getStoredExpiry(item, now + getConfiguredLifetimeMillis());
-
-            if (now >= expiry) {
-                try {
-                    item.remove();
-                } catch (RuntimeException ignored) {
-                }
-                continue;
-            }
-
-            registerItemAt(item, expiry);
+            registerOrExpireLoadedItem(item);
         }
+    }
+
+    private void registerOrExpireLoadedItem(Item item) {
+        if (!enabled || isProtected(item)) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long fallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(item));
+        long stored = getStoredExpiry(item, 0L);
+        boolean hasStored = stored > 0L;
+        long expiry = hasStored ? stored : fallback;
+        if (now >= expiry) {
+            unregisterItem(item.getUniqueId());
+            try {
+                item.remove();
+            } catch (RuntimeException ignored) {
+            }
+            return;
+        }
+        registerItemAt(item, expiry, false, hasStored);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkUnload(EntitiesUnloadEvent event) {
         for (Entity entity : event.getEntities()) {
             if (entity instanceof Item item) {
-
-                unregisterItem(item.getUniqueId());
+                ExpiryEntry entry = trackedItems.remove(item.getUniqueId());
+                pendingExpirations.remove(item.getUniqueId());
+                if (enabled && entry != null && entry.needsPdcFlush()
+                        && (lifetimeSeconds != VANILLA_LIFETIME_SECONDS || entry.explicitCustom())
+                        && item.isValid() && !item.isDead() && !isProtected(item)) {
+                    try {
+                        item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, entry.expireAtMillis());
+                    } catch (RuntimeException ignored) {
+                    }
+                }
             }
         }
     }
@@ -425,22 +449,64 @@ public final class ItemExpiryModule implements Listener {
         int maxStackSize = Math.max(1, targetStack.getMaxStackSize());
         int targetRemainingCapacity = Math.max(0, maxStackSize - targetStack.getAmount());
         boolean fullyConsumed = sourceStack.getAmount() <= targetRemainingCapacity;
+        handleMerge(source, target, fullyConsumed);
+    }
 
+    public void onItemsMerged(Item source, Item target, boolean sourceFullyConsumed) {
+        if (!enabled || source == null || target == null) {
+            return;
+        }
+        handleMerge(source, target, sourceFullyConsumed);
+    }
+
+    private void handleMerge(Item source, Item target, boolean fullyConsumed) {
         long now = System.currentTimeMillis();
-        long lifetime = getConfiguredLifetimeMillis();
-        long fallback = now > Long.MAX_VALUE - lifetime ? Long.MAX_VALUE : now + lifetime;
-        long sourceExpiry = getStoredExpiry(source, fallback);
-        long mergedExpiry = Math.max(sourceExpiry, getStoredExpiry(target, fallback));
+        long sourceFallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(source));
+        long targetFallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(target));
+        long sourceExpiry = resolveKnownExpiry(source, sourceFallback);
+        long targetExpiry = resolveKnownExpiry(target, targetFallback);
+        long mergedExpiry = computeMergedExpiry(sourceExpiry, targetExpiry);
         if (fullyConsumed || isProtected(source)) {
             unregisterItem(source.getUniqueId());
         } else {
-            registerItemAt(source, sourceExpiry);
+            registerItemAt(source, sourceExpiry, false, false);
         }
         if (isProtected(target)) {
             unregisterItem(target.getUniqueId());
         } else {
-            registerItemAt(target, mergedExpiry);
+            registerItemAt(target, mergedExpiry, false, true);
         }
+    }
+
+    static long computeMergedExpiry(long sourceExpiryMillis, long targetExpiryMillis) {
+        return Math.min(sourceExpiryMillis, targetExpiryMillis);
+    }
+
+    static long computeInitialExpiryMillis(long nowMillis, int configuredLifetimeSeconds, int ticksLived) {
+        long lifetimeMillis = Math.max(1L, configuredLifetimeSeconds) * 1_000L;
+        long livedMillis = Math.max(0, ticksLived) * 50L;
+        long remainingMillis = Math.max(0L, lifetimeMillis - livedMillis);
+        if (configuredLifetimeSeconds >= VANILLA_LIFETIME_SECONDS) {
+            remainingMillis = remainingMillis > Long.MAX_VALUE - VANILLA_DESPAWN_GRACE_MILLIS
+                    ? Long.MAX_VALUE : remainingMillis + VANILLA_DESPAWN_GRACE_MILLIS;
+        }
+        return nowMillis > Long.MAX_VALUE - remainingMillis ? Long.MAX_VALUE : nowMillis + remainingMillis;
+    }
+
+    private static int readSafeTicksLived(Item item) {
+        try {
+            return Math.max(0, item.getTicksLived());
+        } catch (RuntimeException | LinkageError ignored) {
+            return 0;
+        }
+    }
+
+    private long resolveKnownExpiry(Item item, long fallback) {
+        ExpiryEntry tracked = trackedItems.get(item.getUniqueId());
+        if (tracked != null) {
+            return tracked.expireAtMillis();
+        }
+        return getStoredExpiry(item, fallback);
     }
 
     public boolean isEnabled() {
@@ -467,18 +533,33 @@ public final class ItemExpiryModule implements Listener {
         return protectNamedItems;
     }
 
+    public boolean isProtectEnchantedItems() {
+        return protectEnchantedItems;
+    }
+
+    public boolean isProtectCustomMetaItems() {
+        return protectCustomMetaItems;
+    }
+
     public boolean isProtected(Item item) {
         if (item == null || !item.isValid() || item.isDead()) {
             return true;
         }
-        return isProtectedItemStack(item.getItemStack(), protectNamedItems, expireKey);
+        return isProtectedItemStack(item.getItemStack(), protectNamedItems,
+                protectEnchantedItems, protectCustomMetaItems, expireKey);
     }
 
     static boolean isProtectedItemStack(ItemStack stack, boolean protectNamedItems) {
-        return isProtectedItemStack(stack, protectNamedItems, null);
+        return isProtectedItemStack(stack, protectNamedItems, true, false, null);
     }
 
     static boolean isProtectedItemStack(ItemStack stack, boolean protectNamedItems, NamespacedKey ignoredPdcKey) {
+        return isProtectedItemStack(stack, protectNamedItems, true, false, ignoredPdcKey);
+    }
+
+    static boolean isProtectedItemStack(ItemStack stack, boolean protectNamedItems,
+                                        boolean protectEnchantedItems, boolean protectCustomMetaItems,
+                                        NamespacedKey ignoredPdcKey) {
         if (stack == null || stack.getType().isAir()) {
             return true;
         }
@@ -496,8 +577,13 @@ public final class ItemExpiryModule implements Listener {
         if (protectNamedItems && meta.hasDisplayName()) {
             return true;
         }
-        if (meta.hasLore() || meta.hasEnchants() || meta.hasAttributeModifiers()
-                || !meta.getItemFlags().isEmpty()) {
+        if (protectEnchantedItems && hasNonCurseEnchantment(meta)) {
+            return true;
+        }
+        if (!protectCustomMetaItems) {
+            return false;
+        }
+        if (meta.hasLore() || meta.hasAttributeModifiers() || !meta.getItemFlags().isEmpty()) {
             return true;
         }
         if (meta.getPersistentDataContainer().isEmpty()) {
@@ -508,6 +594,27 @@ public final class ItemExpiryModule implements Listener {
         }
         for (NamespacedKey key : meta.getPersistentDataContainer().getKeys()) {
             if (!key.equals(ignoredPdcKey)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean hasNonCurseEnchantment(ItemMeta meta) {
+        if (meta == null || !meta.hasEnchants()) {
+            return false;
+        }
+        return hasNonCurseEnchantments(meta.getEnchants().keySet());
+    }
+
+    static boolean hasNonCurseEnchantments(Iterable<Enchantment> enchantments) {
+        if (enchantments == null) {
+            return false;
+        }
+        for (Enchantment enchantment : enchantments) {
+            if (enchantment != null
+                    && !enchantment.equals(Enchantment.BINDING_CURSE)
+                    && !enchantment.equals(Enchantment.VANISHING_CURSE)) {
                 return true;
             }
         }
@@ -557,7 +664,7 @@ public final class ItemExpiryModule implements Listener {
         long now = System.currentTimeMillis();
         long expiry = now > Long.MAX_VALUE - lifetimeMillis
                 ? Long.MAX_VALUE : now + lifetimeMillis;
-        registerItemAt(item, expiry);
+        registerItemAt(item, expiry, true, true);
     }
 
     static int clampLifetimeSeconds(int configuredSeconds) {
@@ -570,14 +677,16 @@ public final class ItemExpiryModule implements Listener {
             unregisterItem(item.getUniqueId());
             return;
         }
-        registerItemAt(item, expiryAtMillis);
+        registerItemAt(item, expiryAtMillis, true, true);
     }
 
-    private void registerItemAt(Item item, long expiryAtMillis) {
+    private void registerItemAt(Item item, long expiryAtMillis, boolean writePdc, boolean explicitCustom) {
         if (!enabled || isProtected(item)) return;
-        item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, expiryAtMillis);
+        if (writePdc) {
+            item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, expiryAtMillis);
+        }
         UUID id = item.getUniqueId();
-        ExpiryEntry entry = new ExpiryEntry(new WeakReference<>(item), expiryAtMillis);
+        ExpiryEntry entry = new ExpiryEntry(new WeakReference<>(item), expiryAtMillis, explicitCustom, !writePdc);
         trackedItems.put(id, entry);
     }
 
@@ -595,7 +704,7 @@ public final class ItemExpiryModule implements Listener {
 
         long stored = getStoredExpiry(item, entry.expireAtMillis());
         if (stored != entry.expireAtMillis()) {
-            registerItemAt(item, stored);
+            registerItemAt(item, stored, false, true);
             return;
         }
         long remaining = entry.expireAtMillis() - System.currentTimeMillis();
@@ -611,6 +720,9 @@ public final class ItemExpiryModule implements Listener {
 
     private long getStoredExpiry(Item item, long fallback) {
         try {
+            if (!item.getPersistentDataContainer().has(expireKey, PersistentDataType.LONG)) {
+                return fallback;
+            }
             Long stored = item.getPersistentDataContainer().get(expireKey, PersistentDataType.LONG);
             return stored == null || stored <= 0L ? fallback : stored;
         } catch (RuntimeException ignored) {
@@ -618,7 +730,12 @@ public final class ItemExpiryModule implements Listener {
         }
     }
 
-    private record ExpiryEntry(WeakReference<Item> itemRef, long expireAtMillis) {
+    private record ExpiryEntry(WeakReference<Item> itemRef, long expireAtMillis,
+                               boolean explicitCustom, boolean needsPdcFlush) {
+        private ExpiryEntry(WeakReference<Item> itemRef, long expireAtMillis, boolean explicitCustom) {
+            this(itemRef, expireAtMillis, explicitCustom, false);
+        }
+
         Item getItem() {
             return itemRef.get();
         }

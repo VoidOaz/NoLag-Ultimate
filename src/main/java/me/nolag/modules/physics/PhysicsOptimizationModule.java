@@ -1,60 +1,77 @@
 package me.nolag.modules.physics;
 
-import me.nolag.modules.redstone.RedstoneBlockKey.WorldBlock;
-
 import me.nolag.NoLag;
 import me.nolag.config.FeatureFlags;
+import me.nolag.performance.PerformanceImpactAnalyzer;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
-import me.nolag.performance.PerformanceImpactAnalyzer;
+import me.nolag.util.FeatureGuard;
+import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
 
-import java.util.Iterator;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 public final class PhysicsOptimizationModule implements Listener {
 
     private static final int MAX_TRACKED_REDSTONE_BLOCKS = 50_000;
+    private static final int SHARD_COUNT = 16;
+    private static final int SHARD_MASK = SHARD_COUNT - 1;
+    private static final int EXPIRY_RING_BUCKETS = 16;
+    private static final int EXPIRY_RING_MASK = EXPIRY_RING_BUCKETS - 1;
+    private static final long EXPIRY_BUCKET_NANOS = 250_000_000L;
     private static final long DEBUG_LOG_INTERVAL_NANOS = 5_000_000_000L;
     private static final long ACTIVITY_WINDOW_NANOS = 2_000_000_000L;
     private static final long EXPIRATION_NANOS = 2_000_000_000L;
-    private static final long SWEEP_BUDGET_NANOS = 200_000L;
-    private static final int SWEEP_BUDGET_CHECK_INTERVAL = 64;
-    private static final int SWEEP_MAX_INSPECT = 4_096;
+    private static final long SWEEP_BUDGET_NANOS = 1_000_000L;
+    private static final long PRUNE_PERIOD_TICKS = 5L;
+    private static final int MIN_OSCILLATION_BUCKETS = 3;
     private static final double HYSTERESIS_TPS = 3.0D;
+    private static final double MAX_FREEZE_TPS = 19.0D;
+    private static final double MAX_EXIT_TPS = 19.5D;
     private static final double RECENT_TICK_ENTRY_MS = 100.0D;
+    private static final long MAX_THROTTLE_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(30L);
+    private static final long THROTTLE_REENTRY_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(2L);
+    private static final long BYPASS_GRACE_NANOS = TimeUnit.SECONDS.toNanos(10L);
+    private static final int MAX_RECOVERY_BLOCKS_PER_WORLD = 4_096;
+    private static final int RECOVERY_SLICE_LIMIT = 256;
 
     private final NoLag plugin;
-    private final Map<WorldBlock, RedstoneActivityWindow> redstoneActivity = new ConcurrentHashMap<>();
-    private final Object activityLifecycleLock = new Object();
-    private final Object pruneLock = new Object();
+    private final Map<UUID, WorldRedstoneState> worldStates = new ConcurrentHashMap<>();
+    private final Map<World, WorldRedstoneState> worldCache = new WeakHashMap<>();
+    private final FeatureGuard featureGuard = new FeatureGuard("nolag.physics.bypass", BYPASS_GRACE_NANOS);
     private final AtomicInteger trackedRedstoneBlocks = new AtomicInteger();
-    private final AtomicLong suppressedUpdates = new AtomicLong();
-    private final AtomicLong observationOnlyUpdates = new AtomicLong();
+    private final LongAdder suppressedUpdates = new LongAdder();
+    private final LongAdder observationOnlyUpdates = new LongAdder();
+    private final LongAdder recoveredUpdates = new LongAdder();
     private final AtomicLong lastDebugLogNanos = new AtomicLong();
-    private final AtomicLong activityGeneration = new AtomicLong();
     private final AtomicBoolean schedulerWarningLogged = new AtomicBoolean();
-    private Iterator<Map.Entry<WorldBlock, RedstoneActivityWindow>> pruneCursor;
-    private long pruneCursorGeneration = -1L;
+    private final AtomicBoolean throttleWindowActive = new AtomicBoolean();
 
+    private volatile Settings settings;
     private volatile TaskHandle resetTask;
-    private volatile boolean antiLagMachineEnabled = true;
-    private volatile int maxRedstoneUpdates = 20;
-    private volatile boolean hardRedstoneThrottle;
-    private volatile double physicsFreezeTps = 15.0;
-    private volatile boolean debugMode;
-    private volatile boolean throttleWindowActive;
+    private volatile boolean stopped = true;
+    private volatile long throttleOpenedAtNanos = Long.MIN_VALUE;
+    private volatile long throttleCooldownUntilNanos = Long.MIN_VALUE;
 
     public PhysicsOptimizationModule(NoLag plugin) {
         this.plugin = plugin;
@@ -62,21 +79,28 @@ public final class PhysicsOptimizationModule implements Listener {
     }
 
     public void reload() {
+        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+        if (Bukkit.getServer() != null && !Bukkit.isPrimaryThread()
+                && scheduler != null && !scheduler.isFolia()) {
+            scheduler.runGlobal(this::applyReloadedSettings);
+            return;
+        }
+        applyReloadedSettings();
+    }
+
+    private synchronized void applyReloadedSettings() {
         var config = plugin.getConfig();
-        antiLagMachineEnabled = FeatureFlags.antiLagMachineEnabled(config);
-        maxRedstoneUpdates = Math.max(20, Math.min(10_000,
-                config.getInt("settings.max-redstone-updates", 100)));
-        hardRedstoneThrottle = config.getBoolean(
-                "advanced-optimization.redstone-hard-throttle-enabled", false);
-        physicsFreezeTps = finiteClamp(
-                config.getDouble("advanced-optimization.physics-freeze-tps", 15.0), 15.0, 1.0, 20.0);
-        debugMode = config.getBoolean("settings.debug", false);
-        if (antiLagMachineEnabled) {
-            startResetTaskIfNeeded();
-        } else {
+        Settings next = Settings.load(config);
+        this.settings = next;
+        featureGuard.configure(next.whitelistedWorlds(), next.bypassPermission());
+        if (!next.enabled()) {
+            this.stopped = true;
             stopResetTask();
             clearActivity();
+            return;
         }
+        this.stopped = false;
+        startResetTaskIfNeeded();
     }
 
     private synchronized void startResetTaskIfNeeded() {
@@ -91,7 +115,7 @@ public final class PhysicsOptimizationModule implements Listener {
             }
             return;
         }
-        resetTask = scheduler.runGlobalTimer(this::pruneExpiredActivity, 20L, 20L);
+        resetTask = scheduler.runGlobalTimer(this::pruneExpiredActivity, PRUNE_PERIOD_TICKS, PRUNE_PERIOD_TICKS);
         if (resetTask == null || resetTask.isCancelled()) {
             resetTask = null;
             if (schedulerWarningLogged.compareAndSet(false, true)) {
@@ -109,84 +133,65 @@ public final class PhysicsOptimizationModule implements Listener {
     }
 
     public void stop() {
+        this.stopped = true;
         stopResetTask();
         clearActivity();
         schedulerWarningLogged.set(false);
     }
 
     private void clearActivity() {
-        synchronized (pruneLock) {
-            synchronized (activityLifecycleLock) {
-                activityGeneration.incrementAndGet();
-                redstoneActivity.clear();
-                trackedRedstoneBlocks.set(0);
-                pruneCursor = null;
-                pruneCursorGeneration = -1L;
+        worldStates.clear();
+        if (isPrimaryServerThread()) {
+            synchronized (worldCache) {
+                worldCache.clear();
             }
         }
+        featureGuard.clear();
+        trackedRedstoneBlocks.set(0);
+        throttleWindowActive.set(false);
+        throttleOpenedAtNanos = Long.MIN_VALUE;
+        throttleCooldownUntilNanos = Long.MIN_VALUE;
     }
 
     private void pruneExpiredActivity() {
-        if (!antiLagMachineEnabled) {
+        if (stopped) {
+            return;
+        }
+        Settings current = settings;
+        if (current == null || !current.enabled()) {
             return;
         }
         long now = System.nanoTime();
         long deadline = now + SWEEP_BUDGET_NANOS;
-        int removed = 0;
-        synchronized (pruneLock) {
-            int size = redstoneActivity.size();
-            if (size == 0) {
-                pruneCursor = null;
-                return;
-            }
+        featureGuard.pruneExpiredBypasses(now);
 
-            long generation = activityGeneration.get();
-            if (pruneCursor == null || pruneCursorGeneration != generation) {
-                pruneCursor = redstoneActivity.entrySet().iterator();
-                pruneCursorGeneration = generation;
+        if (throttleWindowActive.get()) {
+            long opened = throttleOpenedAtNanos;
+            if (opened != Long.MIN_VALUE && now - opened >= MAX_THROTTLE_WINDOW_NANOS) {
+                closeThrottleWindow(now, true);
             }
+        }
 
-            int maxInspect = Math.min(SWEEP_MAX_INSPECT, size);
-            int inspected = 0;
-            while (inspected < maxInspect) {
-                if ((inspected & (SWEEP_BUDGET_CHECK_INTERVAL - 1)) == 0 && System.nanoTime() > deadline) {
-                    break;
-                }
-                long currentGeneration = activityGeneration.get();
-                if (currentGeneration != pruneCursorGeneration) {
-                    pruneCursor = redstoneActivity.entrySet().iterator();
-                    pruneCursorGeneration = currentGeneration;
-                }
-                if (!pruneCursor.hasNext()) {
-                    pruneCursor = redstoneActivity.entrySet().iterator();
-                    pruneCursorGeneration = activityGeneration.get();
-                    if (!pruneCursor.hasNext()) {
-                        pruneCursor = null;
-                        break;
-                    }
-                }
-
-                Map.Entry<WorldBlock, RedstoneActivityWindow> entry = pruneCursor.next();
-                inspected++;
-                RedstoneActivityWindow activity = entry.getValue();
-                if (activity.retireIfExpired(now, EXPIRATION_NANOS)
-                        && redstoneActivity.remove(entry.getKey(), activity)) {
-                    removed++;
-                }
+        int totalRemoved = 0;
+        for (WorldRedstoneState state : worldStates.values()) {
+            if (System.nanoTime() > deadline) {
+                break;
             }
-            if (removed > 0) {
-                synchronized (activityLifecycleLock) {
-                    final int delta = removed;
-                    trackedRedstoneBlocks.updateAndGet(value -> Math.max(0, value - delta));
-                }
-            }
+            totalRemoved += state.pruneExpired(now, EXPIRATION_NANOS, deadline);
+        }
+        if (totalRemoved > 0) {
+            final int delta = totalRemoved;
+            trackedRedstoneBlocks.updateAndGet(v -> Math.max(0, v - delta));
         }
     }
 
     static boolean nextThrottleState(boolean active, double tps, double maxRecentTickMs,
                                      double enterTps, double exitTps) {
         if (active) {
-            return !(Double.isFinite(tps) && tps >= exitTps);
+            if (!Double.isFinite(tps)) {
+                return false;
+            }
+            return tps < exitTps;
         }
         if (Double.isFinite(maxRecentTickMs) && maxRecentTickMs >= RECENT_TICK_ENTRY_MS) {
             return true;
@@ -194,8 +199,42 @@ public final class PhysicsOptimizationModule implements Listener {
         return Double.isFinite(tps) && tps < enterTps;
     }
 
+    static boolean nextThrottleState(boolean active, double tps, double maxRecentTickMs,
+                                     double enterTps, double exitTps,
+                                     long openedAtNanos, long nowNanos, long maxDurationNanos,
+                                     long reentryCooldownUntilNanos) {
+        if (active) {
+            if (openedAtNanos != Long.MIN_VALUE && maxDurationNanos > 0L
+                    && nowNanos - openedAtNanos >= maxDurationNanos) {
+                return false;
+            }
+            if (!Double.isFinite(tps)) {
+                return false;
+            }
+            return tps < exitTps;
+        }
+        if (reentryCooldownUntilNanos != Long.MIN_VALUE && nowNanos - reentryCooldownUntilNanos < 0L) {
+            return false;
+        }
+        return nextThrottleState(false, tps, maxRecentTickMs, enterTps, exitTps);
+    }
+
     static boolean shouldSuppressUpdate(int oldCurrent, int newCurrent, int updateCount, int maximumUpdates) {
         return newCurrent > oldCurrent && updateCount > maximumUpdates;
+    }
+
+    static boolean shouldSuppressUpdate(int oldCurrent, int newCurrent, int updateCount,
+                                        int maximumUpdates, int activeBuckets) {
+        return newCurrent > oldCurrent
+                && updateCount > maximumUpdates
+                && activeBuckets >= MIN_OSCILLATION_BUCKETS;
+    }
+
+    static int dampenedCurrent(int oldCurrent, int newCurrent) {
+        if (newCurrent <= oldCurrent) {
+            return newCurrent;
+        }
+        return Math.min(newCurrent, oldCurrent + 1);
     }
 
     private static double finiteClamp(double value, double fallback, double min, double max) {
@@ -205,9 +244,13 @@ public final class PhysicsOptimizationModule implements Listener {
         return Math.max(min, Math.min(max, value));
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.HIGH)
     public void onRedstone(BlockRedstoneEvent event) {
-        if (!antiLagMachineEnabled || event.getNewCurrent() <= event.getOldCurrent()
+        if (stopped) {
+            return;
+        }
+        Settings cfg = settings;
+        if (cfg == null || !cfg.enabled() || event.getNewCurrent() <= event.getOldCurrent()
                 || (plugin.getWorldModule() != null && plugin.getWorldModule().shouldSuppressTransientTpsActions())) {
             return;
         }
@@ -215,13 +258,41 @@ public final class PhysicsOptimizationModule implements Listener {
         if (plugin.getTPSMonitor() == null) {
             return;
         }
+
+        long now = System.nanoTime();
         double currentTps = plugin.getTPSMonitor().getTPS();
         double maxRecentTickMs = plugin.getTPSMonitor().getMaxRecentTickMs();
-        double exitTps = Math.min(20.0D, physicsFreezeTps + HYSTERESIS_TPS);
-        boolean throttleActive = nextThrottleState(throttleWindowActive, currentTps,
-                maxRecentTickMs, physicsFreezeTps, exitTps);
-        throttleWindowActive = throttleActive;
+        boolean wasActive = throttleWindowActive.get();
+        boolean throttleActive = nextThrottleState(
+                wasActive, currentTps, maxRecentTickMs,
+                cfg.physicsFreezeTps(), cfg.exitTps(),
+                throttleOpenedAtNanos, now, MAX_THROTTLE_WINDOW_NANOS, throttleCooldownUntilNanos);
+
+        if (throttleActive != wasActive) {
+            if (throttleActive) {
+                if (throttleWindowActive.compareAndSet(false, true)) {
+                    throttleOpenedAtNanos = now;
+                }
+            } else {
+                boolean forcedDuration = throttleOpenedAtNanos != Long.MIN_VALUE
+                        && now - throttleOpenedAtNanos >= MAX_THROTTLE_WINDOW_NANOS;
+                closeThrottleWindow(now, forcedDuration);
+            }
+        }
         if (!throttleActive) {
+            return;
+        }
+
+        Block block = event.getBlock();
+        World world = block.getWorld();
+        if (featureGuard.isWorldWhitelisted(world)) {
+            return;
+        }
+        UUID worldId = world.getUID();
+        int blockX = block.getX();
+        int blockY = block.getY();
+        int blockZ = block.getZ();
+        if (featureGuard.isChunkBypassed(worldId, blockX >> 4, blockZ >> 4, now)) {
             return;
         }
 
@@ -229,41 +300,24 @@ public final class PhysicsOptimizationModule implements Listener {
         boolean recordPerformance = analyzer != null && analyzer.isEnabled();
         long startNanos = recordPerformance ? System.nanoTime() : 0L;
         try {
-            Block block = event.getBlock();
-            World world = block.getWorld();
-            UUID worldId = world.getUID();
-            int blockX = block.getX();
-            int blockY = block.getY();
-            int blockZ = block.getZ();
-            long now = System.nanoTime();
-            RedstoneActivityWindow activity = findOrCreateActivity(worldId, blockX, blockY, blockZ);
-            if (activity == null) {
-                return;
-            }
-
-            int updateCount = activity.record(now, ACTIVITY_WINDOW_NANOS, maxRedstoneUpdates);
-            if (updateCount < 0) {
-                removeActivity(worldId, blockX, blockY, blockZ, activity);
-                activity = findOrCreateActivity(worldId, blockX, blockY, blockZ);
-                if (activity == null) {
-                    return;
-                }
-                updateCount = activity.record(now, ACTIVITY_WINDOW_NANOS, maxRedstoneUpdates);
-                if (updateCount < 0) {
-                    return;
-                }
-            }
+            WorldRedstoneState worldState = getOrCreateWorldState(world, worldId);
+            long packedBlock = packBlock(blockX, blockY, blockZ);
+            ActivitySample sample = worldState.recordActivity(
+                    packedBlock, now, ACTIVITY_WINDOW_NANOS, cfg.maxRedstoneUpdates(),
+                    trackedRedstoneBlocks);
             if (!shouldSuppressUpdate(event.getOldCurrent(), event.getNewCurrent(),
-                    updateCount, maxRedstoneUpdates)) {
+                    sample.updateCount(), cfg.maxRedstoneUpdates(), sample.activeBuckets())) {
                 return;
             }
 
-            boolean throttled = hardRedstoneThrottle;
+            boolean throttled = cfg.hardRedstoneThrottle();
             if (throttled) {
-                suppressedUpdates.incrementAndGet();
-                event.setNewCurrent(event.getOldCurrent());
+                suppressedUpdates.increment();
+                int dampened = dampenedCurrent(event.getOldCurrent(), event.getNewCurrent());
+                event.setNewCurrent(dampened);
+                worldState.enqueueRecovery(packedBlock);
             } else {
-                observationOnlyUpdates.incrementAndGet();
+                observationOnlyUpdates.increment();
             }
             logThrottleEvent(block, throttled);
         } finally {
@@ -273,56 +327,161 @@ public final class PhysicsOptimizationModule implements Listener {
         }
     }
 
-    private RedstoneActivityWindow findOrCreateActivity(UUID worldId, int x, int y, int z) {
-        WorldBlock lookup = new WorldBlock(worldId, x, y, z);
-        RedstoneActivityWindow activity = redstoneActivity.get(lookup);
-        if (activity != null) {
-            return activity;
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBypassBlockPlace(BlockPlaceEvent event) {
+        if (stopped || !isEnabled()) {
+            return;
         }
-
-        synchronized (activityLifecycleLock) {
-            activity = redstoneActivity.get(lookup);
-            if (activity != null) {
-                return activity;
-            }
-            if (trackedRedstoneBlocks.get() >= MAX_TRACKED_REDSTONE_BLOCKS) {
-                return null;
-            }
-            RedstoneActivityWindow created = new RedstoneActivityWindow();
-            RedstoneActivityWindow previous = redstoneActivity.putIfAbsent(lookup, created);
-            if (previous != null) {
-                return previous;
-            }
-            trackedRedstoneBlocks.incrementAndGet();
-            return created;
+        if (!featureGuard.hasBypass(event.getPlayer())) {
+            return;
         }
+        Block block = event.getBlockPlaced();
+        featureGuard.markChunkBypass(block.getWorld().getUID(),
+                block.getX() >> 4, block.getZ() >> 4, System.nanoTime());
     }
 
-    private void removeActivity(UUID worldId, int x, int y, int z, RedstoneActivityWindow activity) {
-        if (redstoneActivity.remove(new WorldBlock(worldId, x, y, z), activity)) {
-            synchronized (activityLifecycleLock) {
-                trackedRedstoneBlocks.updateAndGet(value -> Math.max(0, value - 1));
-            }
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBypassInteract(PlayerInteractEvent event) {
+        if (stopped || !isEnabled()) {
+            return;
         }
+        Block clicked = event.getClickedBlock();
+        if (clicked == null || !featureGuard.hasBypass(event.getPlayer())) {
+            return;
+        }
+        featureGuard.markChunkBypass(clicked.getWorld().getUID(),
+                clicked.getX() >> 4, clicked.getZ() >> 4, System.nanoTime());
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
-        if (redstoneActivity.isEmpty()) {
-            return;
+        World world = event.getWorld();
+        featureGuard.onWorldUnload(world);
+        if (isPrimaryServerThread()) {
+            synchronized (worldCache) {
+                worldCache.remove(world);
+            }
         }
-        UUID worldId = event.getWorld().getUID();
-        synchronized (pruneLock) {
-            synchronized (activityLifecycleLock) {
-                activityGeneration.incrementAndGet();
-                redstoneActivity.keySet().removeIf(key -> key.worldId().equals(worldId));
-                trackedRedstoneBlocks.set(redstoneActivity.size());
+        WorldRedstoneState removed = worldStates.remove(world.getUID());
+        if (removed != null) {
+            int remainingEntries = removed.clearAll();
+            if (remainingEntries > 0) {
+                trackedRedstoneBlocks.updateAndGet(v -> Math.max(0, v - remainingEntries));
             }
         }
     }
 
+    private void closeThrottleWindow(long nowNanos, boolean forcedTimeout) {
+        if (throttleWindowActive.compareAndSet(true, false)) {
+            throttleOpenedAtNanos = Long.MIN_VALUE;
+            if (forcedTimeout) {
+                throttleCooldownUntilNanos = nowNanos + THROTTLE_REENTRY_COOLDOWN_NANOS;
+            }
+            scheduleRecoveryFlush(RECOVERY_SLICE_LIMIT);
+        }
+    }
+
+    public int restoreThrottledBlocks() {
+        return scheduleRecoveryFlush(MAX_RECOVERY_BLOCKS_PER_WORLD);
+    }
+
+    private int scheduleRecoveryFlush(int maxPerWorld) {
+        if (stopped) {
+            return 0;
+        }
+        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+        int scheduled = 0;
+        for (Map.Entry<UUID, WorldRedstoneState> entry : worldStates.entrySet()) {
+            World world = Bukkit.getWorld(entry.getKey());
+            if (world == null) {
+                entry.getValue().clearRecoveryQueue();
+                continue;
+            }
+            long[] batch = entry.getValue().drainRecoveryBatch(maxPerWorld);
+            if (batch.length == 0) {
+                continue;
+            }
+            for (long packed : batch) {
+                int x = blockX(packed);
+                int y = blockY(packed);
+                int z = blockZ(packed);
+                if (y < world.getMinHeight() || y >= world.getMaxHeight()) {
+                    continue;
+                }
+                Location location = new Location(world, x, y, z);
+                if (scheduler != null) {
+                    TaskHandle handle = scheduler.runRegion(location, () -> triggerBlockPhysics(world, x, y, z));
+                    if (handle != null && !handle.isCancelled()) {
+                        scheduled++;
+                    }
+                } else if (isPrimaryServerThread()) {
+                    triggerBlockPhysics(world, x, y, z);
+                    scheduled++;
+                }
+            }
+        }
+        return scheduled;
+    }
+
+    private void triggerBlockPhysics(World world, int x, int y, int z) {
+        if (stopped || !world.isChunkLoaded(x >> 4, z >> 4)) {
+            return;
+        }
+        try {
+            Block block = world.getBlockAt(x, y, z);
+            if (block.getType() != Material.AIR) {
+                block.getState().update(false, true);
+                recoveredUpdates.increment();
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    public int trimCaches() {
+        if (stopped) {
+            return 0;
+        }
+        long now = System.nanoTime();
+        long deadline = now + SWEEP_BUDGET_NANOS;
+        featureGuard.pruneExpiredBypasses(now);
+        int removed = 0;
+        for (WorldRedstoneState state : worldStates.values()) {
+            if (System.nanoTime() > deadline) {
+                break;
+            }
+            removed += state.pruneExpired(now, EXPIRATION_NANOS, deadline);
+        }
+        if (removed > 0) {
+            final int delta = removed;
+            trackedRedstoneBlocks.updateAndGet(v -> Math.max(0, v - delta));
+        }
+        return removed;
+    }
+
+    public void resetStatistics() {
+        suppressedUpdates.reset();
+        observationOnlyUpdates.reset();
+        recoveredUpdates.reset();
+    }
+
     public boolean isEnabled() {
-        return antiLagMachineEnabled;
+        Settings current = settings;
+        return !stopped && current != null && current.enabled();
+    }
+
+    public boolean isHardThrottleEnabled() {
+        Settings current = settings;
+        return current != null && current.hardRedstoneThrottle();
+    }
+
+    public double getFreezeTps() {
+        Settings current = settings;
+        return current == null ? 15.0D : current.physicsFreezeTps();
+    }
+
+    public double getExitTps() {
+        Settings current = settings;
+        return current == null ? Math.min(MAX_EXIT_TPS, 15.0D + HYSTERESIS_TPS) : current.exitTps();
     }
 
     public int getTrackedBlockCount() {
@@ -330,19 +489,52 @@ public final class PhysicsOptimizationModule implements Listener {
     }
 
     public long getSuppressedUpdateCount() {
-        return suppressedUpdates.get();
+        return suppressedUpdates.sum();
     }
 
     public long getObservationOnlyCount() {
-        return observationOnlyUpdates.get();
+        return observationOnlyUpdates.sum();
+    }
+
+    public long getRecoveredUpdateCount() {
+        return recoveredUpdates.sum();
+    }
+
+    public int getPendingRecoveryCount() {
+        int total = 0;
+        for (WorldRedstoneState state : worldStates.values()) {
+            total += state.recoverySize();
+        }
+        return total;
     }
 
     public boolean isThrottleWindowActive() {
-        return throttleWindowActive;
+        return throttleWindowActive.get();
+    }
+
+    private WorldRedstoneState getOrCreateWorldState(World world, UUID worldId) {
+        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+        boolean useCache = (scheduler == null || !scheduler.isFolia()) && isPrimaryServerThread();
+        if (useCache) {
+            synchronized (worldCache) {
+                WorldRedstoneState cached = worldCache.get(world);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+        }
+        WorldRedstoneState state = worldStates.computeIfAbsent(worldId, ignored -> new WorldRedstoneState());
+        if (useCache) {
+            synchronized (worldCache) {
+                worldCache.put(world, state);
+            }
+        }
+        return state;
     }
 
     private void logThrottleEvent(Block block, boolean throttled) {
-        if (!debugMode) {
+        Settings cfg = settings;
+        if (cfg == null || !cfg.debugMode()) {
             return;
         }
         long now = System.nanoTime();
@@ -354,10 +546,419 @@ public final class PhysicsOptimizationModule implements Listener {
             return;
         }
         String action = throttled
-                ? "throttled"
-                : "would be throttled (observation mode)";
+                ? "dampened"
+                : "would be dampened (observation mode)";
         plugin.getLogger().info("[NoLag] Redstone power increase " + action + " at "
                 + block.getWorld().getName() + " (" + block.getX() + ", "
                 + block.getY() + ", " + block.getZ() + ")");
+    }
+
+    private static boolean isPrimaryServerThread() {
+        return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+    }
+
+    static long packBlock(int x, int y, int z) {
+        return ((long) (x & 0x3FFFFFF) << 38)
+                | ((long) (y & 0xFFF) << 26)
+                | (z & 0x3FFFFFFL);
+    }
+
+    static int blockX(long packed) {
+        return (int) (packed >> 38);
+    }
+
+    static int blockY(long packed) {
+        return (int) ((packed << 26) >> 52);
+    }
+
+    static int blockZ(long packed) {
+        return (int) ((packed << 38) >> 38);
+    }
+
+    private static int mix64ToInt(long value) {
+        value ^= value >>> 33;
+        value *= 0xff51afd7ed558ccdL;
+        value ^= value >>> 33;
+        value *= 0xc4ceb9fe1a85ec53L;
+        value ^= value >>> 33;
+        return (int) value;
+    }
+
+    record ActivitySample(int updateCount, int activeBuckets) {
+    }
+
+    private record Settings(
+            boolean enabled,
+            int maxRedstoneUpdates,
+            boolean hardRedstoneThrottle,
+            double physicsFreezeTps,
+            double exitTps,
+            boolean debugMode,
+            String bypassPermission,
+            List<String> whitelistedWorlds
+    ) {
+        static Settings load(org.bukkit.configuration.file.FileConfiguration config) {
+            boolean enabled = FeatureFlags.antiLagMachineEnabled(config);
+            int maxUpdates = Math.max(20, Math.min(10_000,
+                    config.getInt("settings.max-redstone-updates", 100)));
+            boolean hardThrottle = config.getBoolean(
+                    "advanced-optimization.redstone-hard-throttle-enabled", false);
+            double freezeTps = finiteClamp(
+                    config.getDouble("advanced-optimization.physics-freeze-tps", 15.0D),
+                    15.0D, 1.0D, MAX_FREEZE_TPS);
+            double exitTps = Math.min(MAX_EXIT_TPS, freezeTps + HYSTERESIS_TPS);
+            boolean debug = config.getBoolean("settings.debug", false);
+            String bypassPerm = config.getString("advanced-optimization.physics-bypass-permission",
+                    "nolag.physics.bypass");
+            List<String> whitelist = config.getStringList("advanced-optimization.physics-whitelisted-worlds");
+            return new Settings(enabled, maxUpdates, hardThrottle, freezeTps, exitTps, debug,
+                    bypassPerm, whitelist == null ? List.of() : List.copyOf(whitelist));
+        }
+    }
+
+    static final class WorldRedstoneState {
+        private final ActivityShard[] shards = new ActivityShard[SHARD_COUNT];
+        private final RecoveryRing recoveryRing = new RecoveryRing(MAX_RECOVERY_BLOCKS_PER_WORLD);
+
+        WorldRedstoneState() {
+            for (int i = 0; i < SHARD_COUNT; i++) {
+                shards[i] = new ActivityShard();
+            }
+        }
+
+        ActivitySample recordActivity(long packedBlock, long nowNanos, long windowNanos,
+                                      int maximumUpdates, AtomicInteger globalTrackedCount) {
+            ActivityShard shard = shards[mix64ToInt(packedBlock) & SHARD_MASK];
+            return shard.record(packedBlock, nowNanos, windowNanos, maximumUpdates, globalTrackedCount);
+        }
+
+        int pruneExpired(long nowNanos, long expirationNanos, long deadlineNanos) {
+            int removed = 0;
+            for (ActivityShard shard : shards) {
+                if (System.nanoTime() > deadlineNanos) {
+                    break;
+                }
+                removed += shard.pruneExpired(nowNanos, expirationNanos);
+            }
+            return removed;
+        }
+
+        int clearAll() {
+            int cleared = 0;
+            for (ActivityShard shard : shards) {
+                cleared += shard.clear();
+            }
+            recoveryRing.clear();
+            return cleared;
+        }
+
+        void enqueueRecovery(long packedBlock) {
+            recoveryRing.add(packedBlock);
+        }
+
+        long[] drainRecoveryBatch(int maxCount) {
+            return recoveryRing.drain(maxCount);
+        }
+
+        void clearRecoveryQueue() {
+            recoveryRing.clear();
+        }
+
+        int recoverySize() {
+            return recoveryRing.size();
+        }
+    }
+
+    static final class ActivityShard {
+        private static final int INITIAL_CAPACITY = 32;
+        private static final int MAX_SHARD_CAPACITY = 1 << 14;
+        private static final int LRU_SAMPLE_STRIDE = 16;
+
+        private long[] keys = new long[INITIAL_CAPACITY];
+        private RedstoneActivityWindow[] windows = new RedstoneActivityWindow[INITIAL_CAPACITY];
+        private long[] lastBucketEpoch = new long[INITIAL_CAPACITY];
+        private boolean[] used = new boolean[INITIAL_CAPACITY];
+        private int mask = INITIAL_CAPACITY - 1;
+        private int size;
+        private int evictCursor;
+
+        private final ExpiryBucket[] expiryBuckets = new ExpiryBucket[EXPIRY_RING_BUCKETS];
+
+        ActivityShard() {
+            for (int i = 0; i < EXPIRY_RING_BUCKETS; i++) {
+                expiryBuckets[i] = new ExpiryBucket();
+            }
+        }
+
+        synchronized ActivitySample record(long key, long nowNanos, long windowNanos,
+                                           int maximumUpdates, AtomicInteger globalTrackedCount) {
+            long currentBucket = Math.floorDiv(nowNanos, EXPIRY_BUCKET_NANOS);
+            int slot = findSlot(key);
+            RedstoneActivityWindow window;
+            if (used[slot]) {
+                window = windows[slot];
+                if (window.isRetired()) {
+                    window.reset(nowNanos);
+                }
+            } else {
+                boolean overGlobalCap = globalTrackedCount != null
+                        && globalTrackedCount.get() >= MAX_TRACKED_REDSTONE_BLOCKS;
+                boolean evicted = false;
+                if ((overGlobalCap || size >= (MAX_TRACKED_REDSTONE_BLOCKS / SHARD_COUNT)) && size > 0) {
+                    RedstoneActivityWindow reused = evictOneAndReuse(nowNanos);
+                    if (reused != null) {
+                        window = reused;
+                        evicted = true;
+                    } else {
+                        window = new RedstoneActivityWindow(windowNanos);
+                    }
+                    slot = findSlot(key);
+                } else {
+                    window = new RedstoneActivityWindow(windowNanos);
+                    if ((size + 1) * 10 >= keys.length * 7 && keys.length < MAX_SHARD_CAPACITY) {
+                        resize(keys.length << 1);
+                        slot = findSlot(key);
+                    }
+                }
+                used[slot] = true;
+                keys[slot] = key;
+                windows[slot] = window;
+                lastBucketEpoch[slot] = Long.MIN_VALUE;
+                size++;
+                if (globalTrackedCount != null && !evicted) {
+                    globalTrackedCount.incrementAndGet();
+                }
+            }
+
+            if (lastBucketEpoch[slot] != currentBucket) {
+                lastBucketEpoch[slot] = currentBucket;
+                enqueueExpiryBucket(key, currentBucket, nowNanos, EXPIRATION_NANOS, globalTrackedCount);
+            }
+
+            int updates = window.record(nowNanos, windowNanos, maximumUpdates);
+            if (updates < 0) {
+                window.reset(nowNanos);
+                updates = window.record(nowNanos, windowNanos, maximumUpdates);
+            }
+            int buckets = window.activeBuckets(nowNanos, windowNanos);
+            return new ActivitySample(updates, buckets);
+        }
+
+        synchronized int pruneExpired(long nowNanos, long expirationNanos) {
+            if (size == 0) {
+                return 0;
+            }
+            long currentBucket = Math.floorDiv(nowNanos, EXPIRY_BUCKET_NANOS);
+            long expiredBeforeEpoch = currentBucket - Math.max(1L, Math.floorDiv(expirationNanos, EXPIRY_BUCKET_NANOS));
+            int removed = 0;
+            for (ExpiryBucket bucket : expiryBuckets) {
+                if (bucket.count == 0 || bucket.epoch == Long.MIN_VALUE || bucket.epoch > expiredBeforeEpoch) {
+                    continue;
+                }
+                removed += drainBucket(bucket, nowNanos, expirationNanos);
+            }
+            return removed;
+        }
+
+        synchronized int clear() {
+            int previousSize = size;
+            Arrays.fill(used, false);
+            Arrays.fill(windows, null);
+            Arrays.fill(lastBucketEpoch, Long.MIN_VALUE);
+            for (ExpiryBucket bucket : expiryBuckets) {
+                bucket.clear();
+            }
+            size = 0;
+            return previousSize;
+        }
+
+        private void enqueueExpiryBucket(long key, long currentBucket, long nowNanos,
+                                         long expirationNanos, AtomicInteger globalTrackedCount) {
+            ExpiryBucket bucket = expiryBuckets[(int) Math.floorMod(currentBucket, EXPIRY_RING_BUCKETS)];
+            if (bucket.epoch != currentBucket) {
+                if (bucket.count > 0) {
+                    int drained = drainBucket(bucket, nowNanos, expirationNanos);
+                    if (drained > 0 && globalTrackedCount != null) {
+                        globalTrackedCount.updateAndGet(v -> Math.max(0, v - drained));
+                    }
+                }
+                bucket.epoch = currentBucket;
+                bucket.count = 0;
+            }
+            bucket.add(key);
+        }
+
+        private int drainBucket(ExpiryBucket bucket, long nowNanos, long expirationNanos) {
+            long bucketEpoch = bucket.epoch;
+            int count = bucket.count;
+            long[] bucketKeys = bucket.keys;
+            int removed = 0;
+            for (int i = 0; i < count; i++) {
+                long k = bucketKeys[i];
+                int slot = findSlot(k);
+                if (!used[slot] || lastBucketEpoch[slot] != bucketEpoch) {
+                    continue;
+                }
+                RedstoneActivityWindow window = windows[slot];
+                if (window != null && window.retireIfExpired(nowNanos, expirationNanos)) {
+                    removeAt(slot);
+                    removed++;
+                }
+            }
+            bucket.count = 0;
+            bucket.epoch = Long.MIN_VALUE;
+            return removed;
+        }
+
+        private RedstoneActivityWindow evictOneAndReuse(long nowNanos) {
+            int victimSlot = -1;
+            long oldestSeen = Long.MAX_VALUE;
+            int start = evictCursor & mask;
+            int sampled = 0;
+            for (int i = 0; i < keys.length && sampled < LRU_SAMPLE_STRIDE; i++) {
+                int slot = (start + i) & mask;
+                if (!used[slot]) {
+                    continue;
+                }
+                sampled++;
+                long seen = windows[slot].getLastSeenNanos();
+                if (seen < oldestSeen) {
+                    oldestSeen = seen;
+                    victimSlot = slot;
+                }
+            }
+            evictCursor = (start + LRU_SAMPLE_STRIDE) & mask;
+            if (victimSlot < 0) {
+                return null;
+            }
+            RedstoneActivityWindow reused = windows[victimSlot];
+            removeAt(victimSlot);
+            reused.reset(nowNanos);
+            return reused;
+        }
+
+        private void resize(int newCapacity) {
+            long[] oldKeys = keys;
+            RedstoneActivityWindow[] oldWindows = windows;
+            long[] oldEpochs = lastBucketEpoch;
+            boolean[] oldUsed = used;
+
+            keys = new long[newCapacity];
+            windows = new RedstoneActivityWindow[newCapacity];
+            lastBucketEpoch = new long[newCapacity];
+            used = new boolean[newCapacity];
+            mask = newCapacity - 1;
+            size = 0;
+
+            for (int i = 0; i < oldKeys.length; i++) {
+                if (!oldUsed[i]) {
+                    continue;
+                }
+                int slot = findSlot(oldKeys[i]);
+                used[slot] = true;
+                keys[slot] = oldKeys[i];
+                windows[slot] = oldWindows[i];
+                lastBucketEpoch[slot] = oldEpochs[i];
+                size++;
+            }
+        }
+
+        private int findSlot(long key) {
+            int index = mix64ToInt(key) & mask;
+            while (used[index] && keys[index] != key) {
+                index = (index + 1) & mask;
+            }
+            return index;
+        }
+
+        private void removeAt(int index) {
+            if (!used[index]) {
+                return;
+            }
+            int hole = index;
+            int next = (hole + 1) & mask;
+            while (used[next]) {
+                int home = mix64ToInt(keys[next]) & mask;
+                if (((next - home) & mask) >= ((next - hole) & mask)) {
+                    keys[hole] = keys[next];
+                    windows[hole] = windows[next];
+                    lastBucketEpoch[hole] = lastBucketEpoch[next];
+                    hole = next;
+                }
+                next = (next + 1) & mask;
+            }
+            used[hole] = false;
+            windows[hole] = null;
+            lastBucketEpoch[hole] = Long.MIN_VALUE;
+            size--;
+        }
+
+        private static final class ExpiryBucket {
+            long epoch = Long.MIN_VALUE;
+            long[] keys = new long[16];
+            int count;
+
+            void add(long key) {
+                if (count >= keys.length) {
+                    if (keys.length >= MAX_SHARD_CAPACITY) {
+                        return;
+                    }
+                    keys = Arrays.copyOf(keys, Math.min(MAX_SHARD_CAPACITY, keys.length << 1));
+                }
+                keys[count++] = key;
+            }
+
+            void clear() {
+                epoch = Long.MIN_VALUE;
+                count = 0;
+            }
+        }
+    }
+
+    private static final class RecoveryRing {
+        private final long[] keys;
+        private int head;
+        private int count;
+
+        RecoveryRing(int capacity) {
+            this.keys = new long[Math.max(16, capacity)];
+        }
+
+        synchronized void add(long key) {
+            for (int i = 0; i < count; i++) {
+                if (keys[(head + i) % keys.length] == key) {
+                    return;
+                }
+            }
+            if (count == keys.length) {
+                head = (head + 1) % keys.length;
+                count--;
+            }
+            keys[(head + count) % keys.length] = key;
+            count++;
+        }
+
+        synchronized long[] drain(int maxCount) {
+            int take = Math.min(count, Math.max(0, maxCount));
+            if (take == 0) {
+                return new long[0];
+            }
+            long[] out = new long[take];
+            for (int i = 0; i < take; i++) {
+                out[i] = keys[head];
+                head = (head + 1) % keys.length;
+            }
+            count -= take;
+            return out;
+        }
+
+        synchronized void clear() {
+            head = 0;
+            count = 0;
+        }
+
+        synchronized int size() {
+            return count;
+        }
     }
 }
