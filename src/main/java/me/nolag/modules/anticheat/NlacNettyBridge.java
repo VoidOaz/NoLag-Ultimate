@@ -30,13 +30,13 @@ public final class NlacNettyBridge {
     private static final int MAX_RETRY_ATTEMPTS = 12;
     private static final long PACKET_COUNT_FLUSH_BATCH = 32L;
 
-    private static volatile boolean consoleAlertsEnabled = true;
-    private static volatile boolean opAlertsEnabled = true;
+    private volatile boolean consoleAlertsEnabled = true;
+    private volatile boolean opAlertsEnabled = true;
 
     private final LongAdder classifiedPackets = new LongAdder();
     private final LongAdder unclassifiedPackets = new LongAdder();
 
-    static void configureAlerts(boolean console, boolean ops) {
+    void configureAlerts(boolean console, boolean ops) {
         consoleAlertsEnabled = console;
         opAlertsEnabled = ops;
     }
@@ -151,17 +151,21 @@ public final class NlacNettyBridge {
         return !isInstalled(playerId);
     }
 
-    static boolean isAlertRecipient(Player recipient) {
+    boolean isAlertRecipient(Player recipient) {
+        return isAlertRecipient(recipient, opAlertsEnabled);
+    }
+
+    static boolean isAlertRecipient(Player recipient, boolean opAlerts) {
         return recipient != null
                 && recipient.isOnline()
-                && ((opAlertsEnabled && recipient.isOp())
+                && ((opAlerts && recipient.isOp())
                 || recipient.hasPermission("nolag.alerts")
                 || recipient.hasPermission("nolag.anticheat.notify"));
     }
 
-    static SchedulerAdapter.TaskHandle dispatchAlert(SchedulerAdapter scheduler, Logger logger,
-                                                     Component alert,
-                                                     String checkLabel, String playerName) {
+    SchedulerAdapter.TaskHandle dispatchAlert(SchedulerAdapter scheduler, Logger logger,
+                                               Component alert,
+                                               String checkLabel, String playerName) {
         if (logger != null) {
             String plain = AdventureText.plain(alert);
             if (consoleAlertsEnabled) {

@@ -139,4 +139,18 @@ class ArmorStandModuleTest {
         assertTrue(timestamps.containsKey(refreshedId));
         assertTrue(timestamps.containsKey(freshId));
     }
+
+    @Test
+    void backgroundResyncRespectsServerHealthAndCooldown() {
+        assertTrue(ArmorStandModule.isBackgroundResyncHealthy(20.0D, 12.0D));
+        assertFalse(ArmorStandModule.isBackgroundResyncHealthy(16.0D, 12.0D));
+        assertFalse(ArmorStandModule.isBackgroundResyncHealthy(20.0D, 50.0D));
+
+        long cooldown = 30_000_000_000L;
+        long now = 100_000_000_000L;
+        assertFalse(ArmorStandModule.shouldStartBackgroundResync(false, true, now, 0L, cooldown, 20.0D, 10.0D));
+        assertFalse(ArmorStandModule.shouldStartBackgroundResync(true, false, now, 0L, cooldown, 20.0D, 10.0D));
+        assertFalse(ArmorStandModule.shouldStartBackgroundResync(true, true, now, now - 5_000_000_000L, cooldown, 20.0D, 10.0D));
+        assertTrue(ArmorStandModule.shouldStartBackgroundResync(true, true, now, now - cooldown, cooldown, 20.0D, 10.0D));
+    }
 }

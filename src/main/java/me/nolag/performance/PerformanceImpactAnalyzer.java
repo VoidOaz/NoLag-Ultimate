@@ -10,7 +10,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 
 import me.nolag.NoLag;
@@ -54,13 +54,17 @@ public final class PerformanceImpactAnalyzer {
     private static final long SANE_MAX_RECORD_NANOS = 5_000_000_000L;
     private static final Timing DISABLED_TIMING = new Timing(null, 0L, null);
 
-    private record CachedSnapshot(long version, boolean enabled, Map<String, SystemSample> samples) { }
+    private static final int SNAPSHOT_EMPTY = 0;
+    private static final int SNAPSHOT_BUILDING = 1;
+    private static final int SNAPSHOT_CACHED = 2;
+
+    private record CachedSnapshot(boolean enabled, Map<String, SystemSample> samples) { }
 
     private final NoLag plugin;
     private final Map<String, CategoryStats> categoryStats = new ConcurrentHashMap<>();
     private final List<String> orderedCategories = new CopyOnWriteArrayList<>(ORDER);
-    private final AtomicLong lastFlushNano = new AtomicLong(System.nanoTime());
-    private final LongAdder mutationVersion = new LongAdder();
+    private final AtomicInteger snapshotState = new AtomicInteger(SNAPSHOT_EMPTY);
+    private final Object snapshotLock = new Object();
     private final AtomicBoolean schedulerWarningLogged = new AtomicBoolean();
 
     private volatile CachedSnapshot cachedSnapshot;
@@ -121,7 +125,6 @@ public final class PerformanceImpactAnalyzer {
             return;
         }
 
-        lastFlushNano.set(System.nanoTime());
         sampleTask = scheduler.runGlobalTimer(this::flushWindow, FLUSH_PERIOD_TICKS, FLUSH_PERIOD_TICKS);
         if (sampleTask == null || sampleTask.isCancelled()) {
             failClosed("the scheduler refused the sampling task");
@@ -150,13 +153,14 @@ public final class PerformanceImpactAnalyzer {
         for (CategoryStats stats : categoryStats.values()) {
             stats.resetWindow();
         }
-        lastFlushNano.set(System.nanoTime());
         invalidateSnapshot();
     }
 
     private void invalidateSnapshot() {
-        mutationVersion.increment();
         cachedSnapshot = null;
+        if (snapshotState.get() != SNAPSHOT_EMPTY) {
+            snapshotState.set(SNAPSHOT_EMPTY);
+        }
     }
 
     public boolean isEnabled() {
@@ -168,7 +172,6 @@ public final class PerformanceImpactAnalyzer {
     }
 
     public void resetTotals() {
-        lastFlushNano.set(System.nanoTime());
         for (CategoryStats stats : categoryStats.values()) {
             stats.resetTotals();
         }
@@ -191,7 +194,10 @@ public final class PerformanceImpactAnalyzer {
         }
 
         stats.record(Math.min(elapsedNanos, SANE_MAX_RECORD_NANOS), callCount);
-        mutationVersion.increment();
+        if (snapshotState.get() != SNAPSHOT_EMPTY) {
+            snapshotState.set(SNAPSHOT_EMPTY);
+            cachedSnapshot = null;
+        }
     }
 
     private CategoryStats resolveStats(String key) {
@@ -225,44 +231,47 @@ public final class PerformanceImpactAnalyzer {
 
     public Map<String, SystemSample> snapshot() {
         boolean currentEnabled = enabled;
-        long versionBefore = mutationVersion.sum();
         CachedSnapshot cached = cachedSnapshot;
-        if (cached != null && cached.version() == versionBefore && cached.enabled() == currentEnabled) {
+        if (cached != null && snapshotState.get() == SNAPSHOT_CACHED && cached.enabled() == currentEnabled) {
             return cached.samples();
         }
 
-        Map<String, SystemSample> result = new LinkedHashMap<>(orderedCategories.size());
-        for (String key : orderedCategories) {
-            CategoryStats stats = categoryStats.get(key);
-            if (stats == null) {
-                continue;
+        synchronized (snapshotLock) {
+            currentEnabled = enabled;
+            cached = cachedSnapshot;
+            if (cached != null && snapshotState.get() == SNAPSHOT_CACHED && cached.enabled() == currentEnabled) {
+                return cached.samples();
             }
-            SystemSample sample = stats.snapshot();
-            if (!currentEnabled) {
-                sample = new SystemSample(sample.category(), sample.calls(),
-                        sample.averageMs(), sample.totalMs(), 0.0D, 0.0D);
-            }
-            result.put(key, sample);
-        }
 
-        Map<String, SystemSample> unmodifiable = Collections.unmodifiableMap(result);
-        if (mutationVersion.sum() == versionBefore && enabled == currentEnabled) {
-            cachedSnapshot = new CachedSnapshot(versionBefore, currentEnabled, unmodifiable);
+            snapshotState.set(SNAPSHOT_BUILDING);
+            Map<String, SystemSample> result = new LinkedHashMap<>(orderedCategories.size());
+            for (String key : orderedCategories) {
+                CategoryStats stats = categoryStats.get(key);
+                if (stats == null) {
+                    continue;
+                }
+                result.put(key, stats.snapshot(currentEnabled));
+            }
+
+            Map<String, SystemSample> unmodifiable = Collections.unmodifiableMap(result);
+            if (enabled == currentEnabled && snapshotState.compareAndSet(SNAPSHOT_BUILDING, SNAPSHOT_CACHED)) {
+                cachedSnapshot = new CachedSnapshot(currentEnabled, unmodifiable);
+            }
+            return unmodifiable;
         }
-        return unmodifiable;
     }
 
     public void flushWindow() {
-        long now = System.nanoTime();
-        long last = lastFlushNano.getAndSet(now);
-        long elapsedNanos = Math.max(0L, now - last);
-        double elapsedMs = elapsedNanos / 1_000_000.0D;
-
-        double actualTicks = Math.max(1.0D, elapsedMs / EXPECTED_TICK_MILLIS);
+        boolean changed = false;
+        double periodTicks = (double) FLUSH_PERIOD_TICKS;
         for (CategoryStats stats : categoryStats.values()) {
-            stats.rollWindow(actualTicks, EXPECTED_TICK_MILLIS);
+            if (stats.rollWindow(periodTicks, EXPECTED_TICK_MILLIS)) {
+                changed = true;
+            }
         }
-        invalidateSnapshot();
+        if (changed) {
+            invalidateSnapshot();
+        }
     }
 
     private static Map<String, String> buildAliases() {
@@ -334,6 +343,9 @@ public final class PerformanceImpactAnalyzer {
 
         private volatile double smoothedMspt;
         private volatile double lastTickDurationMs = 50.0D;
+        private volatile boolean sampleDirty = true;
+        private volatile SystemSample cachedSample;
+        private volatile boolean cachedSampleEnabled = true;
 
         CategoryStats(String categoryName) {
             this.categoryName = categoryName;
@@ -342,29 +354,38 @@ public final class PerformanceImpactAnalyzer {
         void record(long elapsedNanos, int calls) {
             totalNanos.add(elapsedNanos);
             totalCalls.add(calls);
-
             windowNanos.add(elapsedNanos);
+            if (!sampleDirty) {
+                sampleDirty = true;
+            }
         }
 
-        void rollWindow(double ticks, double tickDurationMs) {
+        boolean rollWindow(double ticks, double tickDurationMs) {
             long nanos = windowNanos.sumThenReset();
+            double previousMspt = smoothedMspt;
+            double previousDuration = lastTickDurationMs;
+            if (nanos == 0L && previousMspt == 0.0D && previousDuration == tickDurationMs) {
+                return false;
+            }
 
             lastTickDurationMs = tickDurationMs;
-
             double currentMspt = (nanos / 1_000_000.0D) / ticks;
 
-            if (smoothedMspt == 0.0D) {
+            if (previousMspt == 0.0D) {
                 smoothedMspt = currentMspt;
             } else {
-                double next = (smoothedMspt * 0.65D) + (currentMspt * 0.35D);
+                double next = (previousMspt * 0.65D) + (currentMspt * 0.35D);
                 smoothedMspt = (currentMspt == 0.0D && next < 0.0005D) ? 0.0D : next;
             }
+            sampleDirty = true;
+            return true;
         }
 
         void resetWindow() {
             windowNanos.reset();
             lastTickDurationMs = 50.0D;
             smoothedMspt = 0.0D;
+            sampleDirty = true;
         }
 
         void resetTotals() {
@@ -373,25 +394,34 @@ public final class PerformanceImpactAnalyzer {
             resetWindow();
         }
 
-        SystemSample snapshot() {
+        SystemSample snapshot(boolean active) {
+            SystemSample currentCached = cachedSample;
+            if (currentCached != null && !sampleDirty && cachedSampleEnabled == active) {
+                return currentCached;
+            }
+            sampleDirty = false;
             long calls = totalCalls.sum();
 
             double totalMs = totalNanos.sum() / 1_000_000.0D;
             double averageMs = calls > 0 ? totalMs / calls : 0.0D;
 
-            double tickBudgetMs = Double.isFinite(lastTickDurationMs) && lastTickDurationMs > 0.0D
-                    ? Math.max(1.0D, lastTickDurationMs)
-                    : 50.0D;
-            double mspt = Double.isFinite(smoothedMspt) && smoothedMspt > 0.0D ? smoothedMspt : 0.0D;
-            double activity = Math.min(
-                    100.0D,
-                    Math.max(
-                            0.0D,
-                            100.0D * mspt / tickBudgetMs
-                    )
-            );
+            double mspt = 0.0D;
+            double activity = 0.0D;
+            if (active) {
+                double tickBudgetMs = Double.isFinite(lastTickDurationMs) && lastTickDurationMs > 0.0D
+                        ? Math.max(1.0D, lastTickDurationMs)
+                        : 50.0D;
+                mspt = Double.isFinite(smoothedMspt) && smoothedMspt > 0.0D ? smoothedMspt : 0.0D;
+                activity = Math.min(
+                        100.0D,
+                        Math.max(
+                                0.0D,
+                                100.0D * mspt / tickBudgetMs
+                        )
+                );
+            }
 
-            return new SystemSample(
+            SystemSample rebuilt = new SystemSample(
                     categoryName,
                     calls,
                     averageMs,
@@ -399,6 +429,9 @@ public final class PerformanceImpactAnalyzer {
                     mspt,
                     activity
             );
+            cachedSampleEnabled = active;
+            cachedSample = rebuilt;
+            return rebuilt;
         }
     }
 }

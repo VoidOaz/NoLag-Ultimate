@@ -3,12 +3,10 @@ package me.nolag.commands;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.ReentrantLock;
 
 public final class CommandCooldowns {
 
@@ -16,35 +14,26 @@ public final class CommandCooldowns {
     private static final long MAX_RETENTION_NANOS = TimeUnit.MINUTES.toNanos(10L);
     private static final int PRUNE_INTERVAL = 64;
 
-    private static final ConcurrentHashMap<String, CooldownEntry> LAST_RUN = new ConcurrentHashMap<>(256);
-    private static final ConcurrentLinkedQueue<OrderNode> INSERTION_ORDER = new ConcurrentLinkedQueue<>();
-    private static final AtomicLong SEQUENCE = new AtomicLong();
-    private static final AtomicInteger WRITE_COUNT = new AtomicInteger();
-    private static final ReentrantLock PRUNE_LOCK = new ReentrantLock();
+    private static final Object LOCK = new Object();
+    private static final LinkedHashMap<String, Long> COOLDOWNS = new LinkedHashMap<>(256, 0.75f, false);
 
     private static volatile int maxEntries = DEFAULT_MAX_ENTRIES;
-
-    private record CooldownEntry(long timestampNanos, long seq) {
-    }
-
-    private record OrderNode(String id, long seq) {
-    }
+    private static int writeCount;
 
     private CommandCooldowns() {
     }
 
     public static void configure(int limit) {
-        maxEntries = Math.max(64, Math.min(65_536, limit));
+        synchronized (LOCK) {
+            maxEntries = Math.max(64, Math.min(65_536, limit));
+            evictExcessLocked();
+        }
     }
 
     public static void clear() {
-        PRUNE_LOCK.lock();
-        try {
-            LAST_RUN.clear();
-            INSERTION_ORDER.clear();
-            WRITE_COUNT.set(0);
-        } finally {
-            PRUNE_LOCK.unlock();
+        synchronized (LOCK) {
+            COOLDOWNS.clear();
+            writeCount = 0;
         }
     }
 
@@ -61,33 +50,22 @@ public final class CommandCooldowns {
             return true;
         }
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(cooldownMillis);
-        CooldownEntry current = LAST_RUN.get(id);
-        if (current != null && nowNanos - current.timestampNanos() < cooldownNanos) {
-            return false;
-        }
-
-        final boolean[] allowed = new boolean[1];
-        final long[] assignedSeq = new long[1];
-        LAST_RUN.compute(id, (ignored, existing) -> {
-            if (existing != null && nowNanos - existing.timestampNanos() < cooldownNanos) {
-                allowed[0] = false;
-                return existing;
+        synchronized (LOCK) {
+            Long existing = COOLDOWNS.get(id);
+            if (existing != null && nowNanos - existing < cooldownNanos) {
+                return false;
             }
-            allowed[0] = true;
-            long seq = SEQUENCE.incrementAndGet();
-            assignedSeq[0] = seq;
-            return new CooldownEntry(nowNanos, seq);
-        });
-        if (!allowed[0]) {
-            return false;
+            if (existing != null) {
+                COOLDOWNS.remove(id);
+            }
+            COOLDOWNS.put(id, nowNanos);
+            writeCount++;
+            if ((writeCount & (PRUNE_INTERVAL - 1)) == 0) {
+                pruneExpiredLocked(nowNanos);
+            }
+            evictExcessLocked();
+            return true;
         }
-
-        INSERTION_ORDER.offer(new OrderNode(id, assignedSeq[0]));
-        int writes = WRITE_COUNT.incrementAndGet();
-        if (LAST_RUN.size() > maxEntries || (writes & (PRUNE_INTERVAL - 1)) == 0) {
-            prune(nowNanos);
-        }
-        return true;
     }
 
     static void clearForTest() {
@@ -95,7 +73,9 @@ public final class CommandCooldowns {
     }
 
     static int trackedSizeForTest() {
-        return LAST_RUN.size();
+        synchronized (LOCK) {
+            return COOLDOWNS.size();
+        }
     }
 
     private static String senderKey(CommandSender sender) {
@@ -109,32 +89,28 @@ public final class CommandCooldowns {
         return sender.getClass().getName() + ":" + name;
     }
 
-    private static void prune(long now) {
-        if (!PRUNE_LOCK.tryLock()) {
-            if (LAST_RUN.size() <= maxEntries) {
-                return;
-            }
-            PRUNE_LOCK.lock();
+    private static void pruneExpiredLocked(long nowNanos) {
+        if (COOLDOWNS.isEmpty()) {
+            return;
         }
-        try {
-            int limit = maxEntries;
-            if (LAST_RUN.isEmpty()) {
-                INSERTION_ORDER.clear();
-                return;
+        Iterator<Map.Entry<String, Long>> iterator = COOLDOWNS.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<String, Long> entry = iterator.next();
+            if (nowNanos - entry.getValue() > MAX_RETENTION_NANOS) {
+                iterator.remove();
             }
-            LAST_RUN.entrySet().removeIf(entry -> now - entry.getValue().timestampNanos() > MAX_RETENTION_NANOS);
-            while (LAST_RUN.size() > limit) {
-                OrderNode oldest = INSERTION_ORDER.poll();
-                if (oldest == null) {
-                    break;
-                }
-                CooldownEntry current = LAST_RUN.get(oldest.id());
-                if (current != null && current.seq() == oldest.seq()) {
-                    LAST_RUN.remove(oldest.id(), current);
-                }
+        }
+    }
+
+    private static void evictExcessLocked() {
+        int limit = maxEntries;
+        while (COOLDOWNS.size() > limit) {
+            Iterator<Map.Entry<String, Long>> iterator = COOLDOWNS.entrySet().iterator();
+            if (!iterator.hasNext()) {
+                break;
             }
-        } finally {
-            PRUNE_LOCK.unlock();
+            iterator.next();
+            iterator.remove();
         }
     }
 }

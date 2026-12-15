@@ -1,6 +1,5 @@
 package me.nolag.modules.tnt;
 
-import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
 import org.bukkit.Bukkit;
@@ -26,7 +25,9 @@ import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -42,6 +43,7 @@ public final class TNTProtectionModule implements Listener {
     private static final long MOVEMENT_TRACK_INTERVAL_TICKS = 4L;
     private static final int SWEEP_BUDGET = 256;
     private static final int MAX_TRACKED_ENTITIES = 20_000;
+    private static final int MAX_EXPLODED_OVERFLOW_HISTORY = 512;
     private static final long PRIME_RESERVATION_TTL_NANOS = 5_000_000_000L;
     private static final long PENDING_SCAN_TTL_NANOS = 5_000_000_000L;
 
@@ -49,8 +51,11 @@ public final class TNTProtectionModule implements Listener {
     private final Object trackingLock = new Object();
     private final Map<ChunkKey, TNTChunkState> chunkCounts = new HashMap<>();
     private final Map<UUID, ChunkKey> trackedEntities = new HashMap<>();
+    private final TrackedSweepIndex sweepIndex = new TrackedSweepIndex();
     private final Map<ChunkKey, Long> pendingChunkScans = new HashMap<>();
     private final Map<ChunkKey, PrimeReservation> primeReservations = new HashMap<>();
+    private final Deque<UUID> recentExplodedOverflowOrder = new ArrayDeque<>();
+    private final Set<UUID> recentExplodedOverflowSet = new HashSet<>();
     private final AtomicBoolean overflowWarned = new AtomicBoolean();
     private final AtomicBoolean trackingWarningLogged = new AtomicBoolean();
     private final LongAdder blockedPrimes = new LongAdder();
@@ -70,11 +75,19 @@ public final class TNTProtectionModule implements Listener {
     private volatile boolean disableExplosionFire = true;
     private volatile boolean trackingDegraded;
 
-    private Iterator<UUID> sweepCursor;
-
     public TNTProtectionModule(NoLag plugin) {
         this.plugin = plugin;
         reload();
+    }
+
+    public Listener createPaperListenerIfSupported() {
+        try {
+            Class.forName("com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent",
+                    false, plugin.getClass().getClassLoader());
+            return new PaperTNTListener(this);
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
     }
 
     public void reload() {
@@ -161,25 +174,15 @@ public final class TNTProtectionModule implements Listener {
 
     private void sweepTrackedEntities() {
         long now = System.nanoTime();
-        List<UUID> candidates = new ArrayList<>(SWEEP_BUDGET);
+        List<UUID> candidates;
         synchronized (trackingLock) {
             expireReservationsLocked(now);
             expirePendingScansLocked(now);
             if (trackedEntities.isEmpty()) {
-                sweepCursor = null;
+                sweepIndex.clear();
                 return;
             }
-            if (sweepCursor == null || !sweepCursor.hasNext()) {
-                sweepCursor = trackedEntities.keySet().iterator();
-            }
-            int inspected = 0;
-            while (inspected < SWEEP_BUDGET && sweepCursor.hasNext()) {
-                candidates.add(sweepCursor.next());
-                inspected++;
-            }
-            if (!sweepCursor.hasNext()) {
-                sweepCursor = null;
-            }
+            candidates = sweepIndex.nextBatch(SWEEP_BUDGET);
         }
         for (UUID entityId : candidates) {
             validateTrackedEntity(entityId);
@@ -265,26 +268,36 @@ public final class TNTProtectionModule implements Listener {
         UUID entityId = entity.getUniqueId();
         boolean reserved;
         boolean needScan;
+        boolean needOverflowResync;
         synchronized (trackingLock) {
             if (!tntProtectionEnabled || trackedEntities.containsKey(entityId)) {
                 return;
             }
             reserved = consumeReservationLocked(key, System.nanoTime());
-            needScan = !reserved && !chunkCounts.containsKey(key);
+            TNTChunkState existingState = chunkCounts.get(key);
+            needScan = !reserved && existingState == null;
+            needOverflowResync = !reserved && existingState != null
+                    && existingState.overflow() > 0 && existingState.count() >= maxPrimedTntPerChunk;
         }
 
-        List<Entity> scanned = needScan ? scanLoadedExplosives(world, chunkX, chunkZ, entityId) : null;
+        List<Entity> scanned = (needScan || needOverflowResync)
+                ? scanLoadedExplosives(world, chunkX, chunkZ, entityId) : null;
 
         synchronized (trackingLock) {
             if (!tntProtectionEnabled || trackedEntities.containsKey(entityId)) {
                 return;
             }
             TNTChunkState state = chunkCounts.computeIfAbsent(key, ignored -> new TNTChunkState());
-            if (scanned != null) {
+            if (needScan && scanned != null) {
                 populateScannedExplosivesLocked(scanned, key, state);
+            } else if (needOverflowResync && state.overflow() > 0) {
+                reconcileOverflowLocked(key, state, scanned);
             }
 
             if (!reserved && state.count() >= maxPrimedTntPerChunk && !hasBypass(entity)) {
+                if (state.count() == 0) {
+                    chunkCounts.remove(key, state);
+                }
                 event.setCancelled(true);
                 capRejections.increment();
                 return;
@@ -344,17 +357,18 @@ public final class TNTProtectionModule implements Listener {
             if (overflowWarned.compareAndSet(false, true)) {
                 plugin.getLogger().warning("[TNT] Tracked entity cap (" + MAX_TRACKED_ENTITIES
                         + ") reached; further explosives are counted per chunk without an entity id. "
-                        + "Chunk limits stay enforced, but removal is only detected by chunk unload.");
+                        + "Chunk limits stay enforced and overflow counts decrement as explosives detonate or despawn.");
             }
             return;
         }
 
         trackedEntities.put(entityId, key);
+        sweepIndex.add(entityId);
         state.register(entityId);
     }
 
     private void updateTrackedEntityChunk(Entity entity, Location location) {
-        if (!(entity instanceof ExplosiveMinecart)
+        if (location == null || !(entity instanceof ExplosiveMinecart)
                 || !tntProtectionEnabled || !entity.isValid() || entity.isDead()) {
             return;
         }
@@ -510,10 +524,9 @@ public final class TNTProtectionModule implements Listener {
         return entity instanceof TNTPrimed || entity instanceof ExplosiveMinecart;
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
-        if (isTrackedExplosive(event.getEntity())) {
-            unregister(event.getEntity().getUniqueId());
+    void handleEntityRemoved(Entity entity) {
+        if (entity != null && isTrackedExplosive(entity)) {
+            unregisterExplosive(entity, false);
         }
     }
 
@@ -521,16 +534,30 @@ public final class TNTProtectionModule implements Listener {
     public void onVehicleMove(VehicleMoveEvent event) {
         Entity entity = event.getVehicle();
         if (tntProtectionEnabled && entity instanceof ExplosiveMinecart) {
-            updateTrackedEntityChunk(entity, event.getTo());
+            Location from = event.getFrom();
+            Location to = event.getTo();
+            if (isSameChunkMove(from, to)) {
+                return;
+            }
+            updateTrackedEntityChunk(entity, to);
         }
+    }
+
+    static boolean isSameChunkMove(Location from, Location to) {
+        if (from == null || to == null) {
+            return false;
+        }
+        World fromWorld = from.getWorld();
+        World toWorld = to.getWorld();
+        return fromWorld != null && fromWorld.equals(toWorld)
+                && (from.getBlockX() >> 4) == (to.getBlockX() >> 4)
+                && (from.getBlockZ() >> 4) == (to.getBlockZ() >> 4);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onEntityTeleport(EntityTeleportEvent event) {
-        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
         Entity entity = event.getEntity();
         if (tntProtectionEnabled && event.getTo() != null
-                && (scheduler == null || !scheduler.isFolia())
                 && entity instanceof ExplosiveMinecart) {
             updateTrackedEntityChunk(entity, event.getTo());
         }
@@ -568,7 +595,9 @@ public final class TNTProtectionModule implements Listener {
             return;
         }
         for (UUID entityId : state.entities()) {
-            trackedEntities.remove(entityId, key);
+            if (trackedEntities.remove(entityId, key)) {
+                sweepIndex.remove(entityId);
+            }
         }
     }
 
@@ -578,6 +607,7 @@ public final class TNTProtectionModule implements Listener {
             if (key == null) {
                 return;
             }
+            sweepIndex.remove(entityId);
 
             TNTChunkState state = chunkCounts.get(key);
             if (state != null) {
@@ -586,6 +616,83 @@ public final class TNTProtectionModule implements Listener {
                     chunkCounts.remove(key, state);
                 }
             }
+        }
+    }
+
+    private void unregisterExplosive(Entity entity, boolean fromExplosion) {
+        if (entity == null) {
+            return;
+        }
+        UUID entityId = entity.getUniqueId();
+        ChunkKey fallbackKey = chunkKeyForEntity(entity);
+        synchronized (trackingLock) {
+            ChunkKey trackedKey = trackedEntities.remove(entityId);
+            if (trackedKey != null) {
+                sweepIndex.remove(entityId);
+                TNTChunkState state = chunkCounts.get(trackedKey);
+                if (state != null) {
+                    state.unregister(entityId);
+                    if (state.count() == 0) {
+                        chunkCounts.remove(trackedKey, state);
+                    }
+                }
+                return;
+            }
+            if (!fromExplosion && recentExplodedOverflowSet.remove(entityId)) {
+                return;
+            }
+            if (fallbackKey != null) {
+                TNTChunkState state = chunkCounts.get(fallbackKey);
+                if (state != null && state.decrementOverflow()) {
+                    if (state.count() == 0) {
+                        chunkCounts.remove(fallbackKey, state);
+                    }
+                    if (fromExplosion) {
+                        recordExplodedOverflowLocked(entityId);
+                    }
+                }
+            }
+        }
+    }
+
+    private void reconcileOverflowLocked(ChunkKey key, TNTChunkState state, List<Entity> scanned) {
+        int untrackedPresent = 0;
+        if (scanned != null) {
+            for (Entity explosive : scanned) {
+                if (explosive.isValid() && !explosive.isDead() && !trackedEntities.containsKey(explosive.getUniqueId())) {
+                    untrackedPresent++;
+                }
+            }
+        }
+        state.capOverflowTo(untrackedPresent);
+        if (state.count() == 0) {
+            chunkCounts.remove(key, state);
+        }
+    }
+
+    private void recordExplodedOverflowLocked(UUID entityId) {
+        if (entityId == null || !recentExplodedOverflowSet.add(entityId)) {
+            return;
+        }
+        recentExplodedOverflowOrder.addLast(entityId);
+        while (recentExplodedOverflowOrder.size() > MAX_EXPLODED_OVERFLOW_HISTORY) {
+            UUID evicted = recentExplodedOverflowOrder.pollFirst();
+            if (evicted != null) {
+                recentExplodedOverflowSet.remove(evicted);
+            }
+        }
+    }
+
+    private static ChunkKey chunkKeyForEntity(Entity entity) {
+        try {
+            Location loc = entity.getLocation();
+            World world = loc.getWorld();
+            if (world == null) {
+                return null;
+            }
+            return new ChunkKey(world.getUID(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4);
+        } catch (RuntimeException ignored) {
+            return null;
         }
     }
 
@@ -616,11 +723,16 @@ public final class TNTProtectionModule implements Listener {
         ChunkKey key = new ChunkKey(world.getUID(), chunkX, chunkZ);
 
         boolean needScan;
+        boolean needOverflowResync;
         synchronized (trackingLock) {
-            needScan = !chunkCounts.containsKey(key);
+            TNTChunkState existing = chunkCounts.get(key);
+            needScan = existing == null;
+            needOverflowResync = existing != null
+                    && existing.overflow() > 0 && existing.count() >= maxPrimedTntPerChunk;
         }
 
-        List<Entity> scanned = needScan ? scanLoadedExplosives(world, chunkX, chunkZ, null) : null;
+        List<Entity> scanned = (needScan || needOverflowResync)
+                ? scanLoadedExplosives(world, chunkX, chunkZ, null) : null;
         long now = System.nanoTime();
 
         synchronized (trackingLock) {
@@ -633,9 +745,11 @@ public final class TNTProtectionModule implements Listener {
                 state = new TNTChunkState();
                 chunkCounts.put(key, state);
                 populateScannedExplosivesLocked(scanned, key, state);
+            } else if (state != null && needOverflowResync && state.overflow() > 0) {
+                reconcileOverflowLocked(key, state, scanned);
             }
 
-            int tracked = state == null ? 0 : state.count();
+            int tracked = chunkCounts.containsKey(key) ? chunkCounts.get(key).count() : 0;
             if (tracked + reservedCountLocked(key) >= maxPrimedTntPerChunk) {
                 event.setCancelled(true);
                 blockedPrimes.increment();
@@ -650,9 +764,11 @@ public final class TNTProtectionModule implements Listener {
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onTntExplode(EntityExplodeEvent event) {
-        if (!tntProtectionEnabled || !isTrackedExplosive(event.getEntity())) {
+        Entity entity = event.getEntity();
+        if (!tntProtectionEnabled || !isTrackedExplosive(entity)) {
             return;
         }
+        unregisterExplosive(entity, true);
         explosionsObserved.increment();
         int blockCount = event.blockList().size();
         if (blockCount < dropSuppressionThreshold || event.getYield() <= dropSuppressionYield) {
@@ -773,7 +889,9 @@ public final class TNTProtectionModule implements Listener {
             chunkCounts.clear();
             pendingChunkScans.clear();
             primeReservations.clear();
-            sweepCursor = null;
+            recentExplodedOverflowOrder.clear();
+            recentExplodedOverflowSet.clear();
+            sweepIndex.clear();
         }
     }
 
@@ -836,5 +954,77 @@ public final class TNTProtectionModule implements Listener {
     private static final class PrimeReservation {
         private int count;
         private long updatedAtNanos;
+    }
+
+    static final class TrackedSweepIndex {
+        private final List<UUID> order = new ArrayList<>();
+        private final Map<UUID, Integer> indexById = new HashMap<>();
+        private int cursor;
+
+        void add(UUID id) {
+            if (id == null || indexById.containsKey(id)) {
+                return;
+            }
+            indexById.put(id, order.size());
+            order.add(id);
+        }
+
+        void remove(UUID id) {
+            Integer existing = indexById.remove(id);
+            if (existing == null) {
+                return;
+            }
+            int idx = existing;
+            int lastIdx = order.size() - 1;
+            if (idx != lastIdx) {
+                UUID swapped = order.get(lastIdx);
+                order.set(idx, swapped);
+                indexById.put(swapped, idx);
+            }
+            order.remove(lastIdx);
+            if (order.isEmpty()) {
+                cursor = 0;
+            } else {
+                if (idx < cursor) {
+                    cursor--;
+                }
+                if (cursor >= order.size()) {
+                    cursor = 0;
+                }
+            }
+        }
+
+        List<UUID> nextBatch(int budget) {
+            int total = order.size();
+            if (total == 0 || budget <= 0) {
+                if (total == 0) {
+                    cursor = 0;
+                }
+                return List.of();
+            }
+            if (cursor < 0 || cursor >= total) {
+                cursor = 0;
+            }
+            int limit = Math.min(budget, total);
+            List<UUID> batch = new ArrayList<>(limit);
+            for (int i = 0; i < limit; i++) {
+                batch.add(order.get(cursor));
+                cursor++;
+                if (cursor >= total) {
+                    cursor = 0;
+                }
+            }
+            return batch;
+        }
+
+        void clear() {
+            order.clear();
+            indexById.clear();
+            cursor = 0;
+        }
+
+        int size() {
+            return order.size();
+        }
     }
 }

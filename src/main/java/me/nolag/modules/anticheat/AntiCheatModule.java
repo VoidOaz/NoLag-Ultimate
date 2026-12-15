@@ -36,7 +36,7 @@ public final class AntiCheatModule {
     public synchronized void reload() {
         FileConfiguration config = plugin.getConfig();
         enabled = config.getBoolean("anticheat.enabled", true);
-        NlacNettyBridge.configureAlerts(
+        nettyBridge.configureAlerts(
                 config.getBoolean("anticheat.alerts.console", true),
                 config.getBoolean("anticheat.alerts.ops", true));
         lagGuard.reload(enabled, config);
@@ -88,9 +88,17 @@ public final class AntiCheatModule {
     public void registerListeners(org.bukkit.plugin.PluginManager pluginManager) {
         Objects.requireNonNull(pluginManager, "pluginManager cannot be null");
         pluginManager.registerEvents(autoTotemCheck, plugin);
+        var paperAutoTotem = autoTotemCheck.createPaperListenerIfSupported();
+        if (paperAutoTotem != null) {
+            pluginManager.registerEvents(paperAutoTotem, plugin);
+        }
         pluginManager.registerEvents(boatFlyCheck, plugin);
         pluginManager.registerEvents(speedCheck, plugin);
         pluginManager.registerEvents(reachCheck, plugin);
+        var paperReach = reachCheck.createPaperListenerIfSupported();
+        if (paperReach != null) {
+            pluginManager.registerEvents(paperReach, plugin);
+        }
     }
 
     public boolean isEnabled() {

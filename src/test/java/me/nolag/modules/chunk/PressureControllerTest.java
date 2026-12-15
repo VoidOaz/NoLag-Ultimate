@@ -101,5 +101,15 @@ class PressureControllerTest {
         assertEquals(true, externalChange.external());
         assertEquals(true, ChunkOptimizationModule.resolveConservativeExternalAxis(true, false, 8, 8, true).external());
         assertEquals(false, ChunkOptimizationModule.resolveConservativeExternalAxis(true, false, 8, 8, false).external());
+
+        ChunkOptimizationModule.AxisCheckResult cycleOne =
+                ChunkOptimizationModule.resolveAxisWithReclaim(true, false, 8, 0, 8, true, 2);
+        assertEquals(true, cycleOne.external());
+        assertEquals(1, cycleOne.stableCycles());
+
+        ChunkOptimizationModule.AxisCheckResult reclaimed =
+                ChunkOptimizationModule.resolveAxisWithReclaim(true, false, 8, cycleOne.stableCycles(), 8, true, 2);
+        assertEquals(false, reclaimed.external());
+        assertEquals(0, reclaimed.stableCycles());
     }
 }

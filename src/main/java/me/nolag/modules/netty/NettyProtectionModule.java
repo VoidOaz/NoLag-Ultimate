@@ -19,6 +19,10 @@ import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
@@ -89,9 +93,16 @@ public final class NettyProtectionModule implements Listener {
     private final Map<UUID, Integer> channelLookupAttempts = new ConcurrentHashMap<>();
     private final Set<UUID> channelLookupWarnings = ConcurrentHashMap.newKeySet();
     private static final int MAX_CHANNEL_LOOKUP_RETRIES = 10;
+    private static final int RELOAD_INJECT_BATCH_SIZE = 32;
     private final AtomicLong injectionGeneration = new AtomicLong();
     private final Set<Channel> quittingChannels = ConcurrentHashMap.newKeySet();
+    private static final MethodHandle RAW_ADDRESS_GETTER = resolveRawAddressGetter();
+
+    private volatile boolean protectConnectionThrottle = true;
+    private volatile boolean proxyForwardingDetected = false;
+    private final AtomicBoolean proxySlotWarningLogged = new AtomicBoolean();
     private volatile Set<String> whitelistedIps = Set.of();
+    private volatile Set<String> trustedProxies = Set.of();
 
     private static final long IP_BUCKET_TTL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long IP_RECENT_ACTIVITY_NANOS = TimeUnit.SECONDS.toNanos(2);
@@ -134,7 +145,7 @@ public final class NettyProtectionModule implements Listener {
     }
 
     public void reload() {
-        injectionGeneration.incrementAndGet();
+        long generation = injectionGeneration.incrementAndGet();
         pendingInjections.clear();
         cancelAllChannelRetries();
         FileConfiguration cfg = plugin.getConfig();
@@ -164,6 +175,7 @@ public final class NettyProtectionModule implements Listener {
         this.filterInvalidMovement = cfg.getBoolean("features.netty-protection.filter-invalid-movement", true);
         this.filterCrashPackets = cfg.getBoolean("features.netty-protection.filter-crash-packets", true);
 
+        this.protectConnectionThrottle = cfg.getBoolean("features.netty-protection.protect-connection-throttle", true);
         this.connectionThrottlePerIpPerSecond = clampInt(
                 cfg.getInt("features.netty-protection.connection-throttle-per-ip-per-second", 25), 5, 10_000);
         this.connectionBurstLimit = clampInt(
@@ -182,6 +194,11 @@ public final class NettyProtectionModule implements Listener {
         this.protectConcurrentConnectionFlood = cfg.getBoolean("features.netty-protection.protect-concurrent-connection-flood", false);
         this.maxConcurrentConnectionsPerIp = clampInt(
                 cfg.getInt("features.netty-protection.max-concurrent-connections-per-ip", 10), 1, 256);
+        this.proxyForwardingDetected = detectProxyForwarding();
+        if (enabled && protectConcurrentConnectionFlood && proxyForwardingDetected
+                && proxySlotWarningLogged.compareAndSet(false, true)) {
+            plugin.getLogger().warning("[NettyProtection] Proxy IP forwarding detected; raw pre-handshake concurrent-connection limiting is skipped for proxied sockets.");
+        }
         if (enabled && (earlyStageProtectionEnabled || protectConcurrentConnectionFlood)) {
             earlyStageInjector.enable();
         } else {
@@ -211,6 +228,21 @@ public final class NettyProtectionModule implements Listener {
         }
         this.whitelistedIps = Set.copyOf(nextWhitelistedIps);
 
+        Set<String> nextTrustedProxies = new HashSet<>();
+        for (String ip : cfg.getStringList("features.netty-protection.trusted-proxies")) {
+            if (ip == null || ip.isBlank()) {
+                continue;
+            }
+            String trimmed = ip.trim();
+            if (!InetAddresses.isInetAddress(trimmed)) {
+                plugin.getLogger().warning("[NettyProtection] Ignoring non-IP trusted-proxies entry '" + trimmed
+                        + "'; trusted-proxies accepts IPv4/IPv6 literals only.");
+                continue;
+            }
+            nextTrustedProxies.add(InetAddresses.forString(trimmed).getHostAddress());
+        }
+        this.trustedProxies = Set.copyOf(nextTrustedProxies);
+
         if (!enabled) {
             unprotectedChannels.clear();
             resetIpTrackingState();
@@ -223,24 +255,52 @@ public final class NettyProtectionModule implements Listener {
                 evictBoundedIpBuckets(System.nanoTime());
             }
             if (injector.isInitialized()) {
-                Runnable reinjectTask = () -> {
-                    SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-                    boolean folia = scheduler != null && scheduler.isFolia();
-                    for (Player player : Bukkit.getOnlinePlayers()) {
-                        if (folia) {
-                            scheduler.runEntity(player, () -> injectIfAllowed(player));
-                        } else {
-                            injectIfAllowed(player);
-                        }
+                SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+                Runnable scheduleBatch = () -> {
+                    if (!enabled || generation != injectionGeneration.get()) {
+                        return;
+                    }
+                    java.util.List<Player> players = new java.util.ArrayList<>(Bukkit.getOnlinePlayers());
+                    if (!players.isEmpty()) {
+                        reinjectOnlinePlayersBatched(players, 0, generation, scheduler);
                     }
                 };
-                SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
                 if (scheduler != null) {
-                    scheduler.runGlobal(reinjectTask);
+                    scheduler.runGlobal(scheduleBatch);
                 } else {
-                    reinjectTask.run();
+                    scheduleBatch.run();
                 }
             }
+        }
+    }
+
+    private void reinjectOnlinePlayersBatched(java.util.List<Player> players, int startIndex,
+                                               long generation, SchedulerAdapter scheduler) {
+        if (!enabled || !plugin.isEnabled() || generation != injectionGeneration.get()) {
+            return;
+        }
+        boolean folia = scheduler != null && scheduler.isFolia();
+        int endIndex = Math.min(players.size(), startIndex + RELOAD_INJECT_BATCH_SIZE);
+        for (int i = startIndex; i < endIndex; i++) {
+            Player player = players.get(i);
+            if (player == null || !player.isOnline()) {
+                continue;
+            }
+            if (folia) {
+                scheduler.runEntity(player, () -> {
+                    if (enabled && generation == injectionGeneration.get()) {
+                        injectIfAllowed(player);
+                    }
+                });
+            } else {
+                injectIfAllowed(player);
+            }
+        }
+        if (endIndex < players.size() && scheduler != null && plugin.isEnabled()
+                && enabled && generation == injectionGeneration.get()) {
+            scheduler.runGlobalLater(
+                    () -> reinjectOnlinePlayersBatched(players, endIndex, generation, scheduler),
+                    1L);
         }
     }
 
@@ -281,9 +341,15 @@ public final class NettyProtectionModule implements Listener {
         if (!enabled) return;
 
         InetAddress address = event.getAddress();
-        if (address == null) return;
-
-        if (isWhitelisted(address)) {
+        InetAddress rawAddress = readRawAddress(event);
+        if (shouldSkipPreLoginThrottle(
+                protectConnectionThrottle,
+                address,
+                rawAddress,
+                whitelistedIps,
+                trustedProxies,
+                whitelistLoopback,
+                whitelistSiteLocal)) {
             return;
         }
 
@@ -327,15 +393,128 @@ public final class NettyProtectionModule implements Listener {
         }
     }
 
+    static boolean shouldSkipPreLoginThrottle(
+            boolean protectThrottle,
+            InetAddress address,
+            InetAddress rawAddress,
+            Set<String> whitelistedIps,
+            Set<String> trustedProxies,
+            boolean whitelistLoopback,
+            boolean whitelistSiteLocal
+    ) {
+        if (!protectThrottle || address == null) {
+            return true;
+        }
+        if (isAddressInPolicy(address, whitelistedIps, whitelistLoopback, whitelistSiteLocal)) {
+            return true;
+        }
+        if (rawAddress != null
+                && isTrustedProxyAddress(rawAddress, trustedProxies, whitelistLoopback, whitelistSiteLocal)
+                && address.equals(rawAddress)) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isAddressInPolicy(
+            InetAddress address,
+            Set<String> literalSet,
+            boolean allowLoopback,
+            boolean allowSiteLocal
+    ) {
+        if (address == null) {
+            return false;
+        }
+        if (allowLoopback && address.isLoopbackAddress()) {
+            return true;
+        }
+        if (allowSiteLocal && address.isSiteLocalAddress()) {
+            return true;
+        }
+        return literalSet != null && literalSet.contains(address.getHostAddress());
+    }
+
+    private static boolean isTrustedProxyAddress(
+            InetAddress address,
+            Set<String> trustedProxySet,
+            boolean allowLoopback,
+            boolean allowSiteLocal
+    ) {
+        if (address == null) {
+            return false;
+        }
+        if (trustedProxySet != null && trustedProxySet.contains(address.getHostAddress())) {
+            return true;
+        }
+        if (allowLoopback && address.isLoopbackAddress()) {
+            return true;
+        }
+        return allowSiteLocal && address.isSiteLocalAddress();
+    }
+
+    private static InetAddress readRawAddress(AsyncPlayerPreLoginEvent event) {
+        if (RAW_ADDRESS_GETTER == null || event == null) {
+            return null;
+        }
+        try {
+            return (InetAddress) RAW_ADDRESS_GETTER.invokeExact(event);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static MethodHandle resolveRawAddressGetter() {
+        try {
+            Method method = AsyncPlayerPreLoginEvent.class.getMethod("getRawAddress");
+            if (InetAddress.class.isAssignableFrom(method.getReturnType())) {
+                return MethodHandles.publicLookup().unreflect(method);
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+        }
+        return null;
+    }
+
+    private static boolean detectProxyForwarding() {
+        try {
+            Class<?> spigotConfig = Class.forName("org.spigotmc.SpigotConfig");
+            Field bungeeField = spigotConfig.getField("bungee");
+            if (bungeeField.getBoolean(null)) {
+                return true;
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+        }
+        try {
+            Class<?> globalConfigClass = Class.forName("io.papermc.paper.configuration.GlobalConfiguration");
+            Method getMethod = globalConfigClass.getMethod("get");
+            Object globalConfig = getMethod.invoke(null);
+            if (globalConfig != null) {
+                Field proxiesField = globalConfig.getClass().getField("proxies");
+                Object proxies = proxiesField.get(globalConfig);
+                if (proxies != null) {
+                    try {
+                        Field velocityField = proxies.getClass().getField("velocity");
+                        Object velocity = velocityField.get(proxies);
+                        if (velocity != null) {
+                            Field enabledField = velocity.getClass().getField("enabled");
+                            if (enabledField.getBoolean(velocity)) {
+                                return true;
+                            }
+                        }
+                    } catch (ReflectiveOperationException | RuntimeException ignored) {
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError ignored) {
+        }
+        return false;
+    }
+
     private boolean isWhitelisted(InetAddress address) {
-        if (address == null) return false;
-        if (whitelistLoopback && address.isLoopbackAddress()) return true;
-        if (whitelistSiteLocal && address.isSiteLocalAddress()) return true;
-        return whitelistedIps.contains(address.getHostAddress());
+        return isAddressInPolicy(address, whitelistedIps, whitelistLoopback, whitelistSiteLocal);
     }
 
     boolean tryAcquireConnectionSlot(Channel channel) {
-        if (!enabled || !protectConcurrentConnectionFlood || channel == null) {
+        if (!enabled || !protectConcurrentConnectionFlood || proxyForwardingDetected || channel == null) {
             return true;
         }
         SocketAddress remote = channel.remoteAddress();
@@ -343,7 +522,8 @@ public final class NettyProtectionModule implements Listener {
             return true;
         }
         InetAddress address = inetRemote.getAddress();
-        if (address == null || isWhitelisted(address)) {
+        if (address == null || isWhitelisted(address)
+                || isTrustedProxyAddress(address, trustedProxies, whitelistLoopback, whitelistSiteLocal)) {
             return true;
         }
 
@@ -722,9 +902,6 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void enqueueIpEviction(String ip) {
-        if (trackedIpBucketCount.get() >= maxTrackedIps) {
-            ipEvictionQueue.poll();
-        }
         ipEvictionQueue.offer(ip);
     }
 
@@ -734,10 +911,6 @@ public final class NettyProtectionModule implements Listener {
             if (current >= maxTrackedIps) return false;
             if (trackedIpBucketCount.compareAndSet(current, current + 1)) return true;
         }
-    }
-
-    private void decrementTrackedIpBucketSlot() {
-        trackedIpBucketCount.updateAndGet(current -> Math.max(0, current - 1));
     }
 
     private void cleanupIpBucketsIfDue(long now) {
@@ -822,7 +995,6 @@ public final class NettyProtectionModule implements Listener {
     ) {
         String firstRequeued = null;
         int polls = 0;
-        int consecutiveActive = 0;
         while (polls < maxDrainPolls && expectedResetGen == resetGeneration.get()) {
             String candidate = evictionQueue.poll();
             if (candidate == null) {
@@ -839,12 +1011,8 @@ public final class NettyProtectionModule implements Listener {
                 } else if (firstRequeued.equals(candidate)) {
                     return false;
                 }
-                if (++consecutiveActive >= 64) {
-                    return !evictionQueue.isEmpty();
-                }
                 continue;
             }
-            consecutiveActive = 0;
             final boolean[] requeue = {false};
             buckets.computeIfPresent(candidate, (key, bucket) -> {
                 if (expectedResetGen != resetGeneration.get()) {

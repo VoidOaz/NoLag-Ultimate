@@ -297,7 +297,7 @@ final class NettyEarlyStageInjector {
                         && pipeline.get(PENDING_GUARD) == null) {
                     pipeline.addLast(PENDING_GUARD, new PendingGuardAttachmentHandler(generation));
                 }
-                channel.eventLoop().execute(() -> installChildGuard(channel, generation, true));
+                channel.eventLoop().execute(() -> installChildGuard(channel, generation, false));
             } catch (RuntimeException ignored) {
             }
         }

@@ -11,7 +11,7 @@ settings:
   # Tick overrun warning threshold in ms above the 50 ms tick budget (0 disables, >= 50.0 when enabled).
   lag-spike-overrun-ms: 150.0
   # Maximum tracked redstone power updates per block before the count is considered excessive (range: 20 - 10000).
-  max-redstone-updates: 100
+  max-redstone-updates: 400
   # Maximum Armor Stands allowed per chunk (range: 0 - 5000; 0 disables the limiter).
   armor-stand-limit-per-chunk: 15
   # Entries kept in the per-player command cooldown table (range: 64 - 65536).
@@ -95,6 +95,8 @@ features:
     filter-invalid-movement: true
     # Inspects payloads using heuristics to drop malformed crash packets.
     filter-crash-packets: true
+    # Enables per-IP pre-login connection rate throttling.
+    protect-connection-throttle: true
     # Login/handshake rate limit per IP per second (range: 5 - 10000).
     connection-throttle-per-ip-per-second: 25
     # Short-term connection burst limit per IP (range: connection-throttle-per-ip-per-second - 10000).
@@ -114,6 +116,8 @@ features:
     whitelist-site-local-ips: false
     # Logs blocked Netty flood/exploit events to console.
     log-blocked-packets: false
+    # Trusted reverse-proxy IPv4/IPv6 literal addresses (unforwarded connections from these IPs are not throttled).
+    trusted-proxies: []
     # Additional exempt IPv4/IPv6 literal addresses (hostnames are not resolved).
     whitelisted-ips: []
 
@@ -274,18 +278,18 @@ features:
     machine-track-radius: 10               # range: 4 - 16
     max-machine-tracks: 48                 # range: 8 - 128
     machine-min-pulses: 3                  # range: 2 - 8
-    machine-break-confidence: 14           # range: 10 - 20
+    machine-break-confidence: 16           # range: 10 - 22
     emergency-chunk-radius: 1              # range: 0 - 2
-    flow-burst-threshold: 48               # range: 16 - 256
-    critical-flow-burst-threshold: 96      # range: flow-burst-threshold - 512
-    minimum-source-signals: 8              # range: 2 - 64
+    flow-burst-threshold: 128              # range: 16 - 512 (2x for Nether lava)
+    critical-flow-burst-threshold: 256     # range: flow-burst-threshold - 1024 (2x for Nether lava)
+    minimum-source-signals: 16             # range: 2 - 128
     player-source-burst-threshold: 12      # range: 4 - 64
     critical-source-burst-threshold: 20    # range: player-source-burst-threshold - 96
     compact-source-threshold: 8            # range: 3 - 32
     source-compact-radius-blocks: 4        # range: 2 - 8
     minimum-dispenser-redstone-signals: 1  # range: 1 - 8 (excludes the dispenser itself)
     dispenser-max-pulses: 10               # range: 6 - 32
-    flow-burst-signal-count: 3             # range: 1 - 16
+    flow-burst-signal-count: 4             # range: 1 - 16
     player-source-signal-count: 2          # range: 1 - 16
     # Window & TTL durations in milliseconds.
     flow-analysis-interval-ms: 200         # range: 50 - 1000
@@ -381,8 +385,8 @@ advanced-optimization:
   # TPS below which rapid redstone updates are throttled when anti-lag-machine is active (range: 1.0 - 19.0).
   physics-freeze-tps: 15.0
 
-  # Softly dampens sustained oscillating redstone signals while TPS is below physics-freeze-tps
-  # and queues automatic recovery when the throttle window closes.
+  # Pauses rising power edges on sustained oscillating redstone signals while TPS is below
+  # physics-freeze-tps and queues batched recovery when the throttle window closes.
   redstone-hard-throttle-enabled: false
 
   # Permission and worlds exempt from physics redstone dampening.

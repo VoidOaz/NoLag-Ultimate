@@ -71,7 +71,7 @@ public final class RedstoneCommand implements SubCommand {
             ctx.prefixed("&cRedstone lag detector is unavailable on this server.");
             return;
         }
-        String action = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "status";
+        String action = args.length > 1 && args[1] != null ? args[1].toLowerCase(Locale.ROOT) : "status";
         switch (action) {
             case "status" -> {
                 if (args.length > 2) {
@@ -135,7 +135,7 @@ public final class RedstoneCommand implements SubCommand {
     private void setExempt(CommandContext ctx, RedstoneLagDetectorModule module, String[] args, boolean exempt) {
         if (args.length == 3) {
             String worldName = args[2];
-            World world = Bukkit.getWorld(worldName);
+            World world = worldName == null ? null : Bukkit.getWorld(worldName);
             if (world == null) {
                 ctx.prefixed("&cUnknown world: &f" + worldName);
                 return;
@@ -214,7 +214,7 @@ public final class RedstoneCommand implements SubCommand {
     }
 
     private void executeAtCoordinates(CommandContext ctx, String[] args, java.util.function.Consumer<Block> action) {
-        World world = Bukkit.getWorld(args[2]);
+        World world = args[2] == null ? null : Bukkit.getWorld(args[2]);
         if (world == null) {
             ctx.prefixed("&cUnknown world: &f" + args[2]);
             return;

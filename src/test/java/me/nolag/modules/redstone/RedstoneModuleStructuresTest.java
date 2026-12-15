@@ -109,4 +109,61 @@ class RedstoneModuleStructuresTest {
         assertEquals(1, secondBatch.length);
         assertEquals(keyB, secondBatch[0]);
     }
+
+    @Test
+    void recoveryRingGrowsBeyondInitialCapacityWithoutDroppingEntries() {
+        RedstoneLagDetectorModule.RecoveryRing ring =
+                new RedstoneLagDetectorModule.RecoveryRing(512, 4096);
+        int inserted = 1200;
+        for (int i = 0; i < inserted; i++) {
+            ring.add(RedstoneBlockKey.packBlock(i, 64, i * 2));
+        }
+        assertEquals(inserted, ring.size());
+        assertTrue(ring.capacity() >= inserted);
+
+        long[] drained = ring.drain(inserted);
+        assertEquals(inserted, drained.length);
+        assertEquals(RedstoneBlockKey.packBlock(0, 64, 0), drained[0]);
+        assertEquals(RedstoneBlockKey.packBlock(inserted - 1, 64, (inserted - 1) * 2),
+                drained[inserted - 1]);
+        assertEquals(0, ring.size());
+    }
+
+    @Test
+    void worldStateChunkCacheStaysBoundedAtCapacity() {
+        RedstoneLagDetectorModule.WorldState state = new RedstoneLagDetectorModule.WorldState();
+        for (int i = 0; i < 8_020; i++) {
+            state.chunks.put(RedstoneBlockKey.packChunk(i, i), new RedstoneLagDetectorModule.ChunkHeat());
+        }
+        assertEquals(8_000, state.chunks.size());
+        assertNull(state.chunks.peek(RedstoneBlockKey.packChunk(0, 0)));
+        assertNotNull(state.chunks.peek(RedstoneBlockKey.packChunk(8_019, 8_019)));
+    }
+
+    @Test
+    void longLongLruMapSupportsPrimitivePutPromotionEvictionAndFiltering() {
+        RedstoneLagDetectorModule.LongLongLruMap map = new RedstoneLagDetectorModule.LongLongLruMap(4);
+        map.put(1L, 100L);
+        map.put(2L, 200L);
+        map.put(3L, 300L);
+        map.put(4L, 400L);
+        map.put(1L, 101L);
+        map.put(5L, 500L);
+
+        assertEquals(4, map.size());
+        assertEquals(101L, map.peekOrDefault(1L, -1L));
+        assertEquals(-1L, map.peekOrDefault(2L, -1L));
+        assertEquals(500L, map.peekOrDefault(5L, -1L));
+
+        assertTrue(map.remove(3L));
+        assertFalse(map.remove(3L));
+        assertEquals(3, map.size());
+
+        map.pruneAll((slot, val) -> val < 450L);
+        assertEquals(1, map.size());
+        assertEquals(500L, map.peekOrDefault(5L, -1L));
+
+        map.removeMatchingKeys(key -> key == 5L);
+        assertTrue(map.isEmpty());
+    }
 }

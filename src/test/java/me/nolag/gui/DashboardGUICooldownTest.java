@@ -34,4 +34,14 @@ class DashboardGUICooldownTest {
         assertFalse(DashboardGUI.allowOpen(timestamps, playerId, start + 450_000_000L));
         assertTrue(DashboardGUI.allowOpen(timestamps, playerId, start + 500_000_000L));
     }
+
+    @Test
+    void slotCacheValidityRespectsTtlAndStaleClocks() {
+        long ttl = 500_000_000L;
+        long builtAt = 1_000_000_000L;
+        assertTrue(DashboardGUI.isSlotCacheValid(builtAt, builtAt, ttl));
+        assertTrue(DashboardGUI.isSlotCacheValid(builtAt, builtAt + 499_999_999L, ttl));
+        assertFalse(DashboardGUI.isSlotCacheValid(builtAt, builtAt + ttl, ttl));
+        assertFalse(DashboardGUI.isSlotCacheValid(builtAt, builtAt - 1L, ttl));
+    }
 }

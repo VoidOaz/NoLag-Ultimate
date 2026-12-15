@@ -5,11 +5,10 @@ import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ConcurrentMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -17,8 +16,12 @@ public final class AdventureText {
 
     private static final int CACHE_LIMIT = 512;
     private static final int MAX_CACHED_INPUT_LENGTH = 512;
-    private static final ConcurrentMap<String, Component> CACHE = new ConcurrentHashMap<>(256);
-    private static final ConcurrentLinkedQueue<String> CACHE_ORDER = new ConcurrentLinkedQueue<>();
+    private static final Map<String, Component> CACHE = new LinkedHashMap<>(256, 0.75F, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Component> eldest) {
+            return size() > CACHE_LIMIT;
+        }
+    };
     private static final MiniMessage MINI_MESSAGE = MiniMessage.builder().strict(false).build();
     private static final LegacyComponentSerializer AMPERSAND = LegacyComponentSerializer.builder()
             .character('&')
@@ -31,7 +34,7 @@ public final class AdventureText {
     private static final PlainTextComponentSerializer PLAIN = PlainTextComponentSerializer.plainText();
     private static final Pattern AMPERSAND_FORMAT = Pattern.compile("(?i)&(?:[0-9A-FK-OR]|#[0-9A-F]{6}|x(?:&[0-9A-F]){6})");
     private static final Pattern BUNGEE_HEX_TOKEN = Pattern.compile("(?i)(?:&x(?:&[0-9A-F]){6}|\u00a7x(?:\u00a7[0-9A-F]){6})");
-    private static final Pattern LEGACY_TOKEN = Pattern.compile("(?i)[&\u00a7](?:([0-9A-FK-OR])|#([0-9A-F]{6}))");
+    private static final Pattern LEGACY_TOKEN = Pattern.compile("(?i)[&\u00a7](?:([0-9A-FK-OR])|#([0-9A-F]{6})|x((?:[&\u00a7][0-9A-F]){6}))");
     private static final Pattern MINI_MESSAGE_TAG = Pattern.compile("<(/?!?)([a-zA-Z][a-zA-Z0-9_-]*|#[0-9a-fA-F]{6})(?::[^<>]*)?>");
     private static final Set<String> KNOWN_MINIMESSAGE_TAGS = Set.of(
             "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple",
@@ -62,31 +65,29 @@ public final class AdventureText {
         if (input == null || input.isEmpty()) {
             return Component.empty();
         }
-        Component cached = CACHE.get(input);
-        if (cached != null) {
-            return cached;
+        synchronized (CACHE) {
+            Component cached = CACHE.get(input);
+            if (cached != null) {
+                return cached;
+            }
         }
         Component parsed = parse(input);
         if (input.length() <= MAX_CACHED_INPUT_LENGTH) {
-            Component existing = CACHE.putIfAbsent(input, parsed);
-            if (existing != null) {
-                return existing;
-            }
-            CACHE_ORDER.offer(input);
-            while (CACHE.size() > CACHE_LIMIT) {
-                String eldest = CACHE_ORDER.poll();
-                if (eldest == null) {
-                    break;
+            synchronized (CACHE) {
+                Component existing = CACHE.get(input);
+                if (existing != null) {
+                    return existing;
                 }
-                CACHE.remove(eldest);
+                CACHE.put(input, parsed);
             }
         }
         return parsed;
     }
 
     public static void clearCache() {
-        CACHE.clear();
-        CACHE_ORDER.clear();
+        synchronized (CACHE) {
+            CACHE.clear();
+        }
     }
 
     private static Component parse(String input) {
@@ -138,8 +139,15 @@ public final class AdventureText {
             String replacement;
             String code = matcher.group(1);
             String hex = matcher.group(2);
+            String bungeeHex = matcher.group(3);
             if (hex != null) {
                 replacement = "<!b><!i><!u><!st><!obf><#" + hex + ">";
+            } else if (bungeeHex != null) {
+                StringBuilder hexDigits = new StringBuilder(6);
+                for (int i = 1; i < bungeeHex.length(); i += 2) {
+                    hexDigits.append(bungeeHex.charAt(i));
+                }
+                replacement = "<!b><!i><!u><!st><!obf><#" + hexDigits + ">";
             } else if (code != null) {
                 replacement = switch (Character.toLowerCase(code.charAt(0))) {
                     case '0' -> "<!b><!i><!u><!st><!obf><black>";

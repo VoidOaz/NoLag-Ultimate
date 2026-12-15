@@ -2,6 +2,7 @@ package me.nolag.commands;
 
 import me.nolag.NoLag;
 import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
 
 public final class WorldCommand implements SubCommand {
 
@@ -31,8 +32,7 @@ public final class WorldCommand implements SubCommand {
                 .append(Component.newline())
                 .append(ctx.message("&6&lWorld Optimization Monitor"))
                 .append(Component.newline())
-                .append(ctx.message("&7"))
-                .append(ctx.message(summary))
+                .append(Component.text(summary, NamedTextColor.GRAY))
                 .append(Component.newline());
         if (plugin.getTPSMonitor() != null) {
             message = message.append(ctx.message(

@@ -173,4 +173,112 @@ class Paper1218PacketInspectorTest {
         assertTrue(NettyProtectionModule.decrementTrackedIfGenerationMatches(trackedCount, currentBucket, 2L));
         assertEquals(0, trackedCount.get());
     }
+
+    public static abstract class ServerboundMoveVehiclePacket {
+    }
+
+    static final class UnsupportedVehicleMovePacket extends ServerboundMoveVehiclePacket {
+    }
+
+    @Test
+    void unsupportedMovementPacketsAreReportedOncePerClass() {
+        Paper1218PacketInspector inspector = new Paper1218PacketInspector();
+        UnsupportedVehicleMovePacket unsupported = new UnsupportedVehicleMovePacket();
+
+        assertEquals(Paper1218PacketInspector.MovementVerdict.UNSUPPORTED,
+                inspector.inspectMovementPacket(unsupported));
+        assertFalse(inspector.isInvalidMovementPacket(unsupported));
+        assertTrue(inspector.markUnsupportedMovementLogged(UnsupportedVehicleMovePacket.class));
+        assertFalse(inspector.markUnsupportedMovementLogged(UnsupportedVehicleMovePacket.class));
+    }
+
+    @Test
+    void packetProfileMarksOnlyMovementPacketsForMovementInspection() {
+        Paper1218PacketInspector inspector = new Paper1218PacketInspector();
+
+        assertTrue(inspector.profileFor(new ServerboundMovePlayerPacket.Pos(0.0, 64.0, 0.0)).movementPacket());
+        assertTrue(inspector.profileFor(new ServerboundMovePlayerPacket.Rot(0.0f, 0.0f)).movementPacket());
+        assertTrue(inspector.profileFor(new UnsupportedVehicleMovePacket()).movementPacket());
+        assertFalse(inspector.profileFor(new ServerboundChatPacket()).movementPacket());
+        assertFalse(inspector.profileFor(new ServerboundKeepAlivePacket()).movementPacket());
+        assertFalse(inspector.profileFor(new ServerboundCustomPayloadPacket(new byte[8])).movementPacket());
+    }
+
+    static final class ServerboundContainerClickPacket {
+    }
+
+    static final class ServerboundPlayerActionPacket {
+    }
+
+    static final class ServerboundSetCarriedItemPacket {
+    }
+
+    static final class ServerboundUseItemOnPacket {
+    }
+
+    static final class ServerboundInteractPacket {
+    }
+
+    @Test
+    void gameplaySyncPacketsAreNeverDroppedByRateThrottle() {
+        Paper1218PacketInspector inspector = new Paper1218PacketInspector();
+
+        assertTrue(inspector.profileFor(new ServerboundContainerClickPacket()).criticalSync());
+        assertTrue(inspector.profileFor(new ServerboundPlayerActionPacket()).criticalSync());
+        assertTrue(inspector.profileFor(new ServerboundSetCarriedItemPacket()).criticalSync());
+        assertTrue(inspector.profileFor(new ServerboundUseItemOnPacket()).criticalSync());
+        assertTrue(inspector.profileFor(new ServerboundInteractPacket()).criticalSync());
+
+        assertFalse(inspector.profileFor(new ServerboundChatPacket()).criticalSync());
+        assertFalse(inspector.profileFor(new ServerboundCommandSuggestionPacket()).criticalSync());
+        assertFalse(inspector.profileFor(new ServerboundCustomPayloadPacket(new byte[8])).criticalSync());
+    }
+
+    @Test
+    void preLoginThrottleSkipsUnforwardedTrustedProxyButThrottlesForwardedClients() throws Exception {
+        java.net.InetAddress proxyIp = java.net.InetAddress.getByName("198.51.100.10");
+        java.net.InetAddress clientIp = java.net.InetAddress.getByName("203.0.113.42");
+        java.util.Set<String> emptyWhitelist = java.util.Set.of();
+        java.util.Set<String> trustedProxies = java.util.Set.of("198.51.100.10");
+
+        assertTrue(NettyProtectionModule.shouldSkipPreLoginThrottle(
+                false, clientIp, clientIp, emptyWhitelist, trustedProxies, false, false));
+
+        assertTrue(NettyProtectionModule.shouldSkipPreLoginThrottle(
+                true, proxyIp, proxyIp, emptyWhitelist, trustedProxies, false, false));
+
+        assertFalse(NettyProtectionModule.shouldSkipPreLoginThrottle(
+                true, clientIp, proxyIp, emptyWhitelist, trustedProxies, false, false));
+
+        assertFalse(NettyProtectionModule.shouldSkipPreLoginThrottle(
+                true, clientIp, clientIp, emptyWhitelist, trustedProxies, false, false));
+    }
+
+    @Test
+    void drainExpiredEvictionQueuePassDoesNotStarveBehindActiveHeadEntries() {
+        Map<String, NettyProtectionModule.IpConnectionBucket> buckets = new ConcurrentHashMap<>();
+        ConcurrentLinkedQueue<String> queue = new ConcurrentLinkedQueue<>();
+        AtomicInteger trackedCount = new AtomicInteger();
+        AtomicLong resetGen = new AtomicLong(1L);
+        long ttlNanos = 10_000_000_000L;
+        long now = 100_000_000_000L;
+
+        for (int i = 0; i < 80; i++) {
+            String activeIp = "10.0.0." + i;
+            buckets.put(activeIp, new NettyProtectionModule.IpConnectionBucket(10, now - 1_000_000_000L, 1L));
+            queue.offer(activeIp);
+            trackedCount.incrementAndGet();
+        }
+        String expiredIp = "192.0.2.99";
+        buckets.put(expiredIp, new NettyProtectionModule.IpConnectionBucket(10, now - 50_000_000_000L, 1L));
+        queue.offer(expiredIp);
+        trackedCount.incrementAndGet();
+
+        NettyProtectionModule.drainExpiredEvictionQueuePass(
+                buckets, queue, trackedCount, resetGen, 1L, now, ttlNanos, 256);
+
+        assertFalse(buckets.containsKey(expiredIp));
+        assertEquals(80, buckets.size());
+        assertEquals(80, trackedCount.get());
+    }
 }

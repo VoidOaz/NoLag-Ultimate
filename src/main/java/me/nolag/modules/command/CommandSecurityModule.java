@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import me.nolag.NoLag;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
@@ -17,7 +18,6 @@ import org.bukkit.Material;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.command.Command;
-import org.bukkit.command.BlockCommandSender;
 import org.bukkit.command.CommandMap;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.ConsoleCommandSender;
@@ -46,10 +46,12 @@ public final class CommandSecurityModule implements Listener {
     private static final double THROTTLED_ELYTRA_MAX_UPWARD_SPEED = 0.12D;
     private static final Set<String> EXECUTE_SCORE_OPERATORS = Set.of("matches", "=", "<", ">", "<=", ">=");
     private static final int MAX_EXECUTE_UNWRAP_DEPTH = 16;
+    private static final long ADMIN_NOTIFY_COOLDOWN_MILLIS = 2_000L;
 
     private final NoLag plugin;
     private final Map<UUID, Long> lastCommandWarningTime = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastElytraWarningTime = new ConcurrentHashMap<>();
+    private final AtomicLong lastAdminNotifyMillis = new AtomicLong(Long.MIN_VALUE);
 
     private volatile boolean commandFilterEnabled = true;
     private volatile boolean notifyAdmins = true;
@@ -231,7 +233,8 @@ public final class CommandSecurityModule implements Listener {
         player.sendMessage(AdventureText.prefixed(messagePrefix, commandFilterMessage));
 
         plugin.getLogger().warning("[CommandFilter] Blocked restricted command /" + cmdOnly + " by " + player.getName());
-        if (!notifyAdmins) {
+        if (!notifyAdmins
+                || !shouldBroadcastAdminNotify(lastAdminNotifyMillis, now, ADMIN_NOTIFY_COOLDOWN_MILLIS)) {
             return;
         }
 
@@ -265,6 +268,14 @@ public final class CommandSecurityModule implements Listener {
         } else {
             notifyOnlineAdmins.run();
         }
+    }
+
+    static boolean shouldBroadcastAdminNotify(AtomicLong lastSentMillis, long nowMillis, long cooldownMillis) {
+        long previous = lastSentMillis.get();
+        if (previous != Long.MIN_VALUE && nowMillis - previous < cooldownMillis) {
+            return false;
+        }
+        return lastSentMillis.compareAndSet(previous, nowMillis);
     }
 
     private String findBlockedCommand(String rawInput) {
@@ -345,8 +356,22 @@ public final class CommandSecurityModule implements Listener {
         Player player = event.getPlayer();
         if (player.isGliding()) {
             enforceElytraProtection(player, restricted -> {
-                if (Boolean.TRUE.equals(restricted) && isSafeToStopGliding(player)) {
-                    player.setGliding(false);
+                if (Boolean.TRUE.equals(restricted)) {
+                    if (isSafeToStopGliding(player)) {
+                        player.setGliding(false);
+                    } else {
+                        Vector velocity = player.getVelocity();
+                        Vector clamped = clampGlidingVelocity(
+                                velocity.getX(),
+                                velocity.getY(),
+                                velocity.getZ(),
+                                THROTTLED_ELYTRA_HORIZONTAL_SPEED,
+                                THROTTLED_ELYTRA_MAX_UPWARD_SPEED
+                        );
+                        if (clamped != null) {
+                            player.setVelocity(clamped);
+                        }
+                    }
                 }
             });
         }

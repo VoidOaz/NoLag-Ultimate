@@ -12,7 +12,8 @@ import java.util.List;
 
 public final class ModuleStatusRegistry {
 
-    private static final long STATUS_CACHE_TTL_NANOS = 1_000_000_000L;
+    private static final long STATUS_CACHE_TTL_NANOS = 2_000_000_000L;
+    private static final Object COLLECTION_LOCK = new Object();
 
     private record CachedStatuses(WeakReference<NoLag> pluginRef, long collectedAtNanos,
                                   List<ModuleStatus> statuses) { }
@@ -40,10 +41,20 @@ public final class ModuleStatusRegistry {
             return cached.statuses();
         }
 
-        var scheduler = plugin.getSchedulerAdapter();
-        boolean folia = isFolia(scheduler);
-        var config = plugin.getConfig();
-        List<ModuleStatus> statuses = new ArrayList<>();
+        synchronized (COLLECTION_LOCK) {
+            now = System.nanoTime();
+            cached = cachedStatuses;
+            if (cached != null
+                    && cached.pluginRef().get() == plugin
+                    && now - cached.collectedAtNanos() >= 0L
+                    && now - cached.collectedAtNanos() < STATUS_CACHE_TTL_NANOS) {
+                return cached.statuses();
+            }
+
+            var scheduler = plugin.getSchedulerAdapter();
+            boolean folia = isFolia(scheduler);
+            var config = plugin.getConfig();
+            List<ModuleStatus> statuses = new ArrayList<>(20);
 
         add(statuses, "Armor Stand Limiter", () -> {
             ArmorStandModule module = plugin.getArmorStandModule();
@@ -191,7 +202,9 @@ public final class ModuleStatusRegistry {
                     + ", hide operations: " + module.getTotalHideOperations()
                     + ", show failures: " + module.getShowFailureCount()
                     + ", hide failures: " + module.getHideFailureCount()
-                    + "; client-side visibility only, server-side entity AI ticks continue.";
+                    + ", cap hits: " + module.getHiddenCapHitCount()
+                    + " (limit " + module.getMaxHiddenPerPlayer() + "/player)"
+                    + "; client-side visibility only, hidden mobs cannot stealth-attack and reveal on combat.";
             return status("Entity Culling", enabled(config, "features.entity-culling"), true,
                     module != null && module.isEnabled(), false, detail, folia);
         });
@@ -295,9 +308,10 @@ public final class ModuleStatusRegistry {
                     "Measures registered NoLag code paths only; it is not a whole-server profiler.", folia);
         });
 
-        List<ModuleStatus> snapshot = List.copyOf(statuses);
-        cachedStatuses = new CachedStatuses(new WeakReference<>(plugin), now, snapshot);
-        return snapshot;
+            List<ModuleStatus> snapshot = List.copyOf(statuses);
+            cachedStatuses = new CachedStatuses(new WeakReference<>(plugin), now, snapshot);
+            return snapshot;
+        }
     }
 
     public static String summary(List<ModuleStatus> statuses) {

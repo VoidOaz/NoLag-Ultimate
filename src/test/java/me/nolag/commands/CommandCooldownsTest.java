@@ -34,4 +34,23 @@ class CommandCooldownsTest {
         CommandCooldowns.clear();
         assertEquals(0, CommandCooldowns.trackedSizeForTest());
     }
+
+    @Test
+    void repeatedUpdatesAndExpiredEntriesStayStrictlyBounded() {
+        CommandCooldowns.configure(64);
+        long now = 10_000_000_000L;
+
+        for (int round = 0; round < 5; round++) {
+            for (int i = 0; i < 64; i++) {
+                assertTrue(CommandCooldowns.allowKey("same-" + i, 500L, now + round * 1_000_000_000L));
+            }
+        }
+        assertEquals(64, CommandCooldowns.trackedSizeForTest());
+
+        long afterExpiry = now + TimeUnit.MINUTES.toNanos(20L);
+        for (int i = 0; i < 128; i++) {
+            assertTrue(CommandCooldowns.allowKey("fresh-" + i, 500L, afterExpiry + i));
+        }
+        assertTrue(CommandCooldowns.trackedSizeForTest() <= 64);
+    }
 }

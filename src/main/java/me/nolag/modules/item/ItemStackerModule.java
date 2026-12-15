@@ -1,6 +1,5 @@
 package me.nolag.modules.item;
 
-import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
 import me.nolag.NoLag;
 import me.nolag.config.FeatureFlags;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
@@ -26,10 +25,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ItemStackerModule implements Listener {
 
-    private static final int MAX_SCHEDULED_MERGES_PER_WINDOW = 12;
+    private static final int MAX_SCHEDULED_MERGES_PER_WINDOW = 8;
     private static final long WINDOW_NANOS = 50_000_000L;
     private static final int MAX_NEARBY_ENTITIES = 32;
     private static final int MAX_CHUNK_ENTITIES_INSPECTED = 256;
+    private static final int MAX_CHUNKS_SCANNED_PER_TICK = 12;
+    private static final int MAX_ENTITIES_SCANNED_PER_TICK = 512;
+    private static final long MERGE_SLICE_BUDGET_NANOS = 200_000L;
+    private static final long TICK_NANOS = 50_000_000L;
     private static final int MAX_RETRY_QUEUE_SIZE = 512;
     private static final double MERGE_RADIUS = 2.0D;
     private static final double MERGE_RADIUS_SQ = MERGE_RADIUS * MERGE_RADIUS;
@@ -39,11 +42,15 @@ public final class ItemStackerModule implements Listener {
     private final Queue<UUID> retryQueue = new ConcurrentLinkedQueue<>();
     private final Set<UUID> retryQueuedIds = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean retryDrainScheduled = new AtomicBoolean();
+    private final Object scanBudgetLock = new Object();
 
     private volatile boolean enabled = true;
     private TaskHandle retryDrainTask;
     private long mergeWindowStartNanos;
     private int scheduledMergesInWindow;
+    private long activeScanTick = Long.MIN_VALUE;
+    private int chunksScannedInTick;
+    private int entitiesScannedInTick;
 
     public ItemStackerModule(NoLag plugin) {
         this.plugin = plugin;
@@ -68,6 +75,11 @@ public final class ItemStackerModule implements Listener {
         retryQueue.clear();
         retryQueuedIds.clear();
         retryDrainScheduled.set(false);
+        synchronized (scanBudgetLock) {
+            activeScanTick = Long.MIN_VALUE;
+            chunksScannedInTick = 0;
+            entitiesScannedInTick = 0;
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -97,10 +109,16 @@ public final class ItemStackerModule implements Listener {
 
     private void scheduleEntityMerge(Item item, UUID itemId) {
         TaskHandle task = plugin.getSchedulerAdapter().runEntityLater(item, () -> {
+            boolean requeued = false;
             try {
-                mergeSpawnedItem(item);
+                boolean completed = mergeSpawnedItemInternal(item);
+                if (!completed && enabled && canReceive(item)) {
+                    requeued = enqueueRetry(itemId);
+                }
             } finally {
-                pendingMerges.remove(itemId);
+                if (!requeued) {
+                    pendingMerges.remove(itemId);
+                }
             }
         }, () -> pendingMerges.remove(itemId), 1L);
 
@@ -139,7 +157,7 @@ public final class ItemStackerModule implements Listener {
             pendingMerges.clear();
             return;
         }
-        if (shouldPauseMerging()) {
+        if (shouldPauseMerging() || !hasRemainingTickScanBudget()) {
             if (!retryQueue.isEmpty()) {
                 scheduleRetryDrain();
             }
@@ -186,6 +204,68 @@ public final class ItemStackerModule implements Listener {
         return true;
     }
 
+    private long currentTickBucket() {
+        try {
+            if (Bukkit.getServer() != null) {
+                return Bukkit.getCurrentTick();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+        }
+        return System.nanoTime() / TICK_NANOS;
+    }
+
+    private void rollTickScanBudgetIfNeeded(long tickBucket) {
+        if (tickBucket != activeScanTick) {
+            activeScanTick = tickBucket;
+            chunksScannedInTick = 0;
+            entitiesScannedInTick = 0;
+        }
+    }
+
+    private boolean hasRemainingTickScanBudget() {
+        long tickBucket = currentTickBucket();
+        synchronized (scanBudgetLock) {
+            rollTickScanBudgetIfNeeded(tickBucket);
+            return canScanAnotherChunk(chunksScannedInTick, entitiesScannedInTick);
+        }
+    }
+
+    private boolean tryReserveTickChunkScan() {
+        long tickBucket = currentTickBucket();
+        synchronized (scanBudgetLock) {
+            rollTickScanBudgetIfNeeded(tickBucket);
+            if (!canScanAnotherChunk(chunksScannedInTick, entitiesScannedInTick)) {
+                return false;
+            }
+            chunksScannedInTick++;
+            return true;
+        }
+    }
+
+    private void recordTickEntitiesScanned(int count) {
+        if (count <= 0) {
+            return;
+        }
+        long tickBucket = currentTickBucket();
+        synchronized (scanBudgetLock) {
+            rollTickScanBudgetIfNeeded(tickBucket);
+            entitiesScannedInTick = Math.min(Integer.MAX_VALUE, entitiesScannedInTick + count);
+        }
+    }
+
+    private int remainingTickEntityBudget() {
+        long tickBucket = currentTickBucket();
+        synchronized (scanBudgetLock) {
+            rollTickScanBudgetIfNeeded(tickBucket);
+            return Math.max(0, MAX_ENTITIES_SCANNED_PER_TICK - entitiesScannedInTick);
+        }
+    }
+
+    static boolean canScanAnotherChunk(int chunksScanned, int entitiesScanned) {
+        return chunksScanned < MAX_CHUNKS_SCANNED_PER_TICK
+                && entitiesScanned < MAX_ENTITIES_SCANNED_PER_TICK;
+    }
+
     private boolean shouldPauseMerging() {
         if (plugin.getWorldModule() != null && plugin.getWorldModule().shouldPauseBackgroundWork()) {
             return true;
@@ -218,8 +298,12 @@ public final class ItemStackerModule implements Listener {
     }
 
     public void mergeSpawnedItem(Item spawned) {
+        mergeSpawnedItemInternal(spawned);
+    }
+
+    private boolean mergeSpawnedItemInternal(Item spawned) {
         if (!enabled || shouldPauseMerging() || !canReceive(spawned)) {
-            return;
+            return true;
         }
 
         World world = spawned.getWorld();
@@ -227,57 +311,120 @@ public final class ItemStackerModule implements Listener {
         double sx = spawnedLoc.getX();
         double sy = spawnedLoc.getY();
         double sz = spawnedLoc.getZ();
+        int originChunkX = (int) Math.floor(sx) >> 4;
+        int originChunkZ = (int) Math.floor(sz) >> 4;
         int minChunkX = (int) Math.floor(sx - MERGE_RADIUS) >> 4;
         int maxChunkX = (int) Math.floor(sx + MERGE_RADIUS) >> 4;
         int minChunkZ = (int) Math.floor(sz - MERGE_RADIUS) >> 4;
         int maxChunkZ = (int) Math.floor(sz + MERGE_RADIUS) >> 4;
 
         Location otherLoc = new Location(world, 0.0D, 0.0D, 0.0D);
-        int examinedItems = 0;
-        int examinedEntities = 0;
+        int[] examined = {0, 0};
+        long deadlineNanos = System.nanoTime() + MERGE_SLICE_BUDGET_NANOS;
+        org.bukkit.Material spawnedType = spawned.getItemStack().getType();
+
+        ScanOutcome centerOutcome = scanChunkForMerge(
+                world, originChunkX, originChunkZ, spawned, spawnedType,
+                sx, sy, sz, otherLoc, examined, deadlineNanos);
+        if (centerOutcome == ScanOutcome.COMPLETED) {
+            return true;
+        }
+        if (centerOutcome == ScanOutcome.BUDGET_EXHAUSTED) {
+            return false;
+        }
 
         for (int cx = minChunkX; cx <= maxChunkX; cx++) {
             for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
-                if (!world.isChunkLoaded(cx, cz)) {
+                if (cx == originChunkX && cz == originChunkZ) {
                     continue;
                 }
-                Chunk chunk = world.getChunkAt(cx, cz);
-                if (!chunk.isEntitiesLoaded()) {
-                    continue;
+                ScanOutcome outcome = scanChunkForMerge(
+                        world, cx, cz, spawned, spawnedType,
+                        sx, sy, sz, otherLoc, examined, deadlineNanos);
+                if (outcome == ScanOutcome.COMPLETED) {
+                    return true;
                 }
-
-                for (Entity nearby : chunk.getEntities()) {
-                    if (examinedItems >= MAX_NEARBY_ENTITIES
-                            || examinedEntities >= MAX_CHUNK_ENTITIES_INSPECTED
-                            || !enabled || !canReceive(spawned)) {
-                        return;
-                    }
-                    examinedEntities++;
-                    if (!(nearby instanceof Item other) || other == spawned || !canReceive(other)) {
-                        continue;
-                    }
-                    examinedItems++;
-                    other.getLocation(otherLoc);
-                    double dx = sx - otherLoc.getX();
-                    double dy = sy - otherLoc.getY();
-                    double dz = sz - otherLoc.getZ();
-                    if (dx * dx + dy * dy + dz * dz > MERGE_RADIUS_SQ || !sameOwnership(spawned, other)) {
-                        continue;
-                    }
-
-                    ItemStack spawnedStack = spawned.getItemStack();
-                    ItemStack otherStack = other.getItemStack();
-                    if (!spawnedStack.isSimilar(otherStack)) {
-                        continue;
-                    }
-
-                    merge(other, spawned);
-                    if (!canReceive(spawned)) {
-                        return;
-                    }
+                if (outcome == ScanOutcome.BUDGET_EXHAUSTED) {
+                    return false;
                 }
             }
         }
+        return true;
+    }
+
+    private ScanOutcome scanChunkForMerge(World world, int chunkX, int chunkZ, Item spawned,
+                                          org.bukkit.Material spawnedType, double sx, double sy, double sz,
+                                          Location otherLoc, int[] examined, long deadlineNanos) {
+        if (System.nanoTime() >= deadlineNanos) {
+            return ScanOutcome.BUDGET_EXHAUSTED;
+        }
+        if (!world.isChunkLoaded(chunkX, chunkZ)) {
+            return ScanOutcome.CONTINUE;
+        }
+        Chunk chunk = world.getChunkAt(chunkX, chunkZ);
+        if (!chunk.isEntitiesLoaded()) {
+            return ScanOutcome.CONTINUE;
+        }
+        if (!tryReserveTickChunkScan()) {
+            return ScanOutcome.BUDGET_EXHAUSTED;
+        }
+
+        int allowedTickEntities = remainingTickEntityBudget();
+        if (allowedTickEntities <= 0) {
+            return ScanOutcome.BUDGET_EXHAUSTED;
+        }
+
+        Entity[] entities = chunk.getEntities();
+        int inspectedThisChunk = 0;
+        try {
+            for (Entity nearby : entities) {
+                if (!enabled || !canReceive(spawned)) {
+                    return ScanOutcome.COMPLETED;
+                }
+                if (examined[0] >= MAX_NEARBY_ENTITIES
+                        || examined[1] >= MAX_CHUNK_ENTITIES_INSPECTED
+                        || inspectedThisChunk >= allowedTickEntities
+                        || System.nanoTime() >= deadlineNanos) {
+                    return ScanOutcome.BUDGET_EXHAUSTED;
+                }
+                examined[1]++;
+                inspectedThisChunk++;
+                if (!(nearby instanceof Item other) || other == spawned || !canReceive(other)) {
+                    continue;
+                }
+                ItemStack otherStack = other.getItemStack();
+                if (otherStack.getType() != spawnedType) {
+                    continue;
+                }
+                examined[0]++;
+                other.getLocation(otherLoc);
+                double dx = sx - otherLoc.getX();
+                double dy = sy - otherLoc.getY();
+                double dz = sz - otherLoc.getZ();
+                if (dx * dx + dy * dy + dz * dz > MERGE_RADIUS_SQ || !sameOwnership(spawned, other)) {
+                    continue;
+                }
+
+                ItemStack spawnedStack = spawned.getItemStack();
+                if (!spawnedStack.isSimilar(otherStack)) {
+                    continue;
+                }
+
+                merge(other, spawned);
+                if (!canReceive(spawned)) {
+                    return ScanOutcome.COMPLETED;
+                }
+            }
+            return ScanOutcome.CONTINUE;
+        } finally {
+            recordTickEntitiesScanned(inspectedThisChunk);
+        }
+    }
+
+    private enum ScanOutcome {
+        CONTINUE,
+        COMPLETED,
+        BUDGET_EXHAUSTED
     }
 
     private void merge(Item source, Item target) {
@@ -329,9 +476,18 @@ public final class ItemStackerModule implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
-        if (event.getEntity() instanceof Item item) {
+    public Listener createPaperListenerIfSupported() {
+        try {
+            Class.forName("com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent",
+                    false, plugin.getClass().getClassLoader());
+            return new PaperItemStackerListener(this);
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    void handleEntityRemoved(Entity entity) {
+        if (entity instanceof Item item) {
             UUID itemId = item.getUniqueId();
             pendingMerges.remove(itemId);
             retryQueuedIds.remove(itemId);

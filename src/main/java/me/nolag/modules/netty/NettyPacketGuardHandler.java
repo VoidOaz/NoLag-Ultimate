@@ -150,13 +150,21 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             return;
         }
 
-        if (module.isFilterInvalidMovement() && PACKET_INSPECTOR.isInvalidMovementPacket(msg)) {
-            module.incrementExploitsBlocked();
-            if (module.isWarningLogDue(nowNanos)) {
-                module.logWarning("Blocked invalid coordinate exploit packet from " + playerName);
+        if (profile.movementPacket() && module.isFilterInvalidMovement()) {
+            Paper1218PacketInspector.MovementVerdict movementVerdict = PACKET_INSPECTOR.inspectMovementPacket(msg);
+            if (movementVerdict == Paper1218PacketInspector.MovementVerdict.INVALID) {
+                module.incrementExploitsBlocked();
+                if (module.isWarningLogDue(nowNanos)) {
+                    module.logWarning("Blocked invalid coordinate exploit packet from " + playerName);
+                }
+                ReferenceCountUtil.release(msg);
+                return;
             }
-            ReferenceCountUtil.release(msg);
-            return;
+            if (movementVerdict == Paper1218PacketInspector.MovementVerdict.UNSUPPORTED
+                    && PACKET_INSPECTOR.markUnsupportedMovementLogged(msg.getClass())) {
+                module.logWarning("Unsupported movement packet layout (" + msg.getClass().getName()
+                        + "); movement coordinate validation bypassed for this packet type");
+            }
         }
 
         super.channelRead(ctx, msg);

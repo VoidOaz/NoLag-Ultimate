@@ -86,8 +86,8 @@ public final class SpeedCheck implements Listener {
     private static final AtomicBoolean POSITION_FAILURE_LOGGED = new AtomicBoolean();
     private static final AtomicBoolean COORDINATE_FAILURE_LOGGED = new AtomicBoolean();
     private static final double PACKET_RATE_REFILL_PER_SECOND = 21.2D;
-    private static final double PACKET_RATE_BASE_BURST = 24.0D;
-    private static final double PACKET_RATE_MAX_PING_BURST = 12.0D;
+    private static final double PACKET_RATE_BASE_BURST = 28.0D;
+    private static final double PACKET_RATE_MAX_PING_BURST = 16.0D;
     private static final double[] FOOTPRINT_OFFSETS = new double[]{-0.29D, 0.29D};
     private static final Attribute MOVEMENT_SPEED_ATTRIBUTE = resolveMovementSpeedAttribute();
     private static final MethodType POSITION_FLAG_TYPE = MethodType.methodType(boolean.class, Object.class);
@@ -134,26 +134,27 @@ public final class SpeedCheck implements Listener {
         protected PacketAccessors computeValue(Class<?> type) {
             if (!isMovementPacket(type)) return PacketAccessors.UNSUPPORTED;
             try {
-                Method hasPositionMethod = findNamedMethodWithReturnType(type, boolean.class, "hasPosition", "hasPos");
-                Method xMethod = findCoordinateMethod(type, "getX", "x");
-                Method yMethod = findCoordinateMethod(type, "getY", "y");
-                Method zMethod = findCoordinateMethod(type, "getZ", "z");
-                if (hasPositionMethod == null || xMethod == null || yMethod == null || zMethod == null) {
-                    warnAccessorFailure(type);
+                MethodHandle hasPosition = resolveHasPositionHandle(type);
+                MethodHandle x = resolveCoordinateHandle(type,
+                        new String[]{"getX", "x"}, new String[]{"x"}, new String[]{"a"}, new String[]{"a"});
+                MethodHandle y = resolveCoordinateHandle(type,
+                        new String[]{"getY", "y"}, new String[]{"y"}, new String[]{"b"}, new String[]{"b"});
+                MethodHandle z = resolveCoordinateHandle(type,
+                        new String[]{"getZ", "z"}, new String[]{"z"}, new String[]{"c"}, new String[]{"c"});
+                if (hasPosition == null || x == null || y == null || z == null) {
                     return PacketAccessors.UNSUPPORTED;
                 }
-                MethodHandle hasPosition = NlacUtils.unreflectMethod(hasPositionMethod).asType(POSITION_FLAG_TYPE);
                 MethodHandle isOnGround = resolveOnGroundHandle(type);
-                MethodHandle x = NlacUtils.unreflectMethod(xMethod).asType(COORDINATE_ACCESSOR_TYPE);
-                MethodHandle y = NlacUtils.unreflectMethod(yMethod).asType(COORDINATE_ACCESSOR_TYPE);
-                MethodHandle z = NlacUtils.unreflectMethod(zMethod).asType(COORDINATE_ACCESSOR_TYPE);
                 return new PacketAccessors(hasPosition, isOnGround, x, y, z, true);
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
-                warnAccessorFailure(type);
                 return PacketAccessors.UNSUPPORTED;
             }
         }
     };
+
+    static PacketAccessors resolvePacketAccessors(Class<?> type) {
+        return type == null ? PacketAccessors.UNSUPPORTED : PACKET_ACCESSORS.get(type);
+    }
 
     private final SchedulerAdapter scheduler;
     private final NlacNettyBridge nettyBridge;
@@ -495,10 +496,8 @@ public final class SpeedCheck implements Listener {
                 lowCeiling = session.cachedLowCeiling;
             } else {
                 int bodyY = Math.max(minHeight, Math.min(maxHeight, blockY));
-                Block surfaceBlock = world.getBlockAt(blockX, surfaceY, blockZ);
-                Block bodyBlock = bodyY == surfaceY ? surfaceBlock : world.getBlockAt(blockX, bodyY, blockZ);
-                Material surfaceMaterial = surfaceBlock.getType();
-                Material bodyMaterial = bodyY == surfaceY ? surfaceMaterial : bodyBlock.getType();
+                Material surfaceMaterial = world.getType(blockX, surfaceY, blockZ);
+                Material bodyMaterial = bodyY == surfaceY ? surfaceMaterial : world.getType(blockX, bodyY, blockZ);
 
                 boolean canFastUniformReuse = session.lastBlockScanValid
                         && previous != null && previous.active()
@@ -539,9 +538,9 @@ public final class SpeedCheck implements Listener {
                     friction = getFriction(surfaceMaterial);
                     surfaceSpeedMultiplier = getSurfaceSpeedMultiplier(surfaceMaterial, soulSpeedLevel,
                             movement.soulSpeedModifier());
-                    lowCeiling = world.getBlockAt(blockX, lowerCeilingY, blockZ).getType().isSolid()
+                    lowCeiling = world.getType(blockX, lowerCeilingY, blockZ).isSolid()
                             || (upperCeilingY != lowerCeilingY
-                            && world.getBlockAt(blockX, upperCeilingY, blockZ).getType().isSolid());
+                            && world.getType(blockX, upperCeilingY, blockZ).isSolid());
 
                     int prevSampleX = Integer.MIN_VALUE;
                     for (double ox : FOOTPRINT_OFFSETS) {
@@ -558,10 +557,10 @@ public final class SpeedCheck implements Listener {
                             }
                             prevSampleZ = sz;
                             if (!world.isChunkLoaded(sx >> 4, sz >> 4)) continue;
-                            Material sampleSurfaceType = world.getBlockAt(sx, surfaceY, sz).getType();
+                            Material sampleSurfaceType = world.getType(sx, surfaceY, sz);
                             Material sampleBodyType = bodyY == surfaceY
                                     ? sampleSurfaceType
-                                    : world.getBlockAt(sx, bodyY, sz).getType();
+                                    : world.getType(sx, bodyY, sz);
                             if (!specialGeometry) {
                                 specialGeometry = isSpecialGeometry(sampleSurfaceType);
                             }
@@ -572,9 +571,9 @@ public final class SpeedCheck implements Listener {
                             blockInLava |= sampleBodyType == Material.LAVA;
                             solidSupport |= isGroundSupport(sampleSurfaceType);
                             if (!lowCeiling) {
-                                lowCeiling = world.getBlockAt(sx, lowerCeilingY, sz).getType().isSolid()
+                                lowCeiling = world.getType(sx, lowerCeilingY, sz).isSolid()
                                         || (upperCeilingY != lowerCeilingY
-                                        && world.getBlockAt(sx, upperCeilingY, sz).getType().isSolid());
+                                        && world.getType(sx, upperCeilingY, sz).isSolid());
                             }
                         }
                     }
@@ -704,11 +703,10 @@ public final class SpeedCheck implements Listener {
         return new MovementProfile(NlacUtils.clamp(value, 0.01D, 2.0D), hasSoulSpeedModifier);
     }
 
-    private static void warnAccessorFailure(Class<?> type) {
+    private void warnAccessorFailure(Class<?> type) {
         if (ACCESSOR_FAILURE_LOGGED.compareAndSet(false, true)) {
-            Logger.getLogger(SpeedCheck.class.getName()).warning(
-                    "[NLAC] Speed packet accessors are unavailable for " + type.getName()
-                            + "; the speed check is running without packet data.");
+            logger.warning("[NLAC] Speed packet accessors are unavailable for " + type.getName()
+                    + "; the speed check is running without packet data.");
         }
     }
 
@@ -744,6 +742,8 @@ public final class SpeedCheck implements Listener {
         PacketAccessors accessors = PACKET_ACCESSORS.get(message.getClass());
         if (accessors.supported()) {
             inspectPacket(session, message, accessors, now);
+        } else if (isMovementPacket(message.getClass())) {
+            warnAccessorFailure(message.getClass());
         }
     }
 
@@ -1012,7 +1012,8 @@ public final class SpeedCheck implements Listener {
         double violationSpeedCap = -1.0D;
 
         boolean exempt = snapshot.exempt();
-        if (checkExploitDelta(session, totalDistance, elapsedTicks, snapshot, pingTolerance)) {
+        if (!exempt && !staleSnapshot
+                && checkExploitDelta(session, totalDistance, elapsedTicks, snapshot, pingTolerance)) {
             immediateFailure = "TeleportDelta";
         } else if (packetRateFailed) {
             immediateFailure = "Timer";
@@ -1094,28 +1095,49 @@ public final class SpeedCheck implements Listener {
 
     private double getMaximumHorizontalSpeed(Snapshot snapshot, Session session,
                                              double elapsedTicks, double pingTolerance) {
-        double sprintMultiplier = snapshot.sprinting() ? 1.3D : 1.0D;
-        double basePerTick = snapshot.movementSpeed() * 2.15D * sprintMultiplier * snapshot.walkSpeedScale();
-        basePerTick *= snapshot.surfaceSpeedMultiplier();
-        if (snapshot.specialGeometry()) basePerTick *= 1.14D;
-        if (snapshot.lowCeiling()) basePerTick *= 1.25D;
-        if (session.lastHorizontalSpeed > 0.0D) {
-            if (snapshot.onGround()) {
-                double friction = NlacUtils.clamp(session.lastFriction, 0.35D, 0.995D);
+        return computeMaximumHorizontalSpeed(
+                snapshot.movementSpeed(),
+                snapshot.sprinting(),
+                snapshot.walkSpeedScale(),
+                snapshot.surfaceSpeedMultiplier(),
+                snapshot.specialGeometry(),
+                snapshot.lowCeiling(),
+                session.lastHorizontalSpeed,
+                snapshot.onGround(),
+                session.lastFriction,
+                snapshot.jumpBoostAmplifier(),
+                elapsedTicks,
+                pingTolerance
+        );
+    }
+
+    static double computeMaximumHorizontalSpeed(double movementSpeed, boolean sprinting, double walkSpeedScale,
+                                                double surfaceSpeedMultiplier, boolean specialGeometry,
+                                                boolean lowCeiling, double lastHorizontalSpeed, boolean onGround,
+                                                double lastFriction, int jumpBoostAmplifier,
+                                                double elapsedTicks, double pingTolerance) {
+        double sprintMultiplier = sprinting ? 1.3D : 1.0D;
+        double basePerTick = movementSpeed * 2.15D * sprintMultiplier * walkSpeedScale;
+        basePerTick *= surfaceSpeedMultiplier;
+        if (specialGeometry) basePerTick *= 1.14D;
+        if (lowCeiling) basePerTick *= 1.25D;
+        if (lastHorizontalSpeed > 0.0D) {
+            if (onGround) {
+                double friction = NlacUtils.clamp(lastFriction, 0.35D, 0.995D);
                 double retention = Math.pow(friction * 0.91D, elapsedTicks);
-                double acceleration = snapshot.movementSpeed() * 0.216D
-                        / Math.pow(friction, 3.0D) * sprintMultiplier * elapsedTicks;
-                acceleration *= snapshot.surfaceSpeedMultiplier();
-                double retainedMomentum = session.lastHorizontalSpeed * retention;
+                double acceleration = movementSpeed * 0.216D
+                        / Math.pow(friction, 3.0D) * sprintMultiplier;
+                acceleration *= surfaceSpeedMultiplier;
+                double retainedMomentum = lastHorizontalSpeed * retention;
                 basePerTick = Math.max(basePerTick, retainedMomentum + acceleration + pingTolerance * 0.2D);
             } else {
-                double retainedMomentum = session.lastHorizontalSpeed * Math.pow(0.91D, elapsedTicks);
-                double airAcceleration = snapshot.movementSpeed() * 0.45D * elapsedTicks;
+                double retainedMomentum = lastHorizontalSpeed * Math.pow(0.91D, elapsedTicks);
+                double airAcceleration = movementSpeed * 0.45D;
                 basePerTick = Math.max(basePerTick * 0.92D, retainedMomentum + airAcceleration);
             }
         }
-        if (snapshot.jumpBoostAmplifier() >= 0) {
-            basePerTick *= 1.0D + Math.min(0.12D, (snapshot.jumpBoostAmplifier() + 1) * 0.025D);
+        if (jumpBoostAmplifier >= 0) {
+            basePerTick *= 1.0D + Math.min(0.12D, (jumpBoostAmplifier + 1) * 0.025D);
         }
         return basePerTick * elapsedTicks + pingTolerance;
     }
@@ -1144,6 +1166,16 @@ public final class SpeedCheck implements Listener {
         return projectedVelocity > expectedMaximum * 1.10D + 0.015D;
     }
 
+    static int advancePacketGroundTransitions(boolean snapshotOnGround, boolean packetOnGround, int currentTransitions) {
+        if (snapshotOnGround) {
+            return 0;
+        }
+        if (packetOnGround) {
+            return Math.min(4, Math.max(0, currentTransitions) + 1);
+        }
+        return Math.max(0, currentTransitions);
+    }
+
     private boolean checkAirConsistency(Session session, double velocityX, double velocityZ,
                                         double horizontalSpeed, double elapsedTicks,
                                         Snapshot snapshot, boolean packetOnGround, double pingTolerance) {
@@ -1152,12 +1184,12 @@ public final class SpeedCheck implements Listener {
             session.airTicks = 0.0D;
             return false;
         }
-        if (packetOnGround && session.packetGroundTransitions < 3) {
-            session.packetGroundTransitions++;
+        session.packetGroundTransitions = advancePacketGroundTransitions(
+                false, packetOnGround, session.packetGroundTransitions);
+        if (packetOnGround && session.packetGroundTransitions <= 3) {
             session.airTicks = 0.0D;
             return false;
         }
-        session.packetGroundTransitions = 0;
         session.airTicks += elapsedTicks;
         double jumpGraceTicks = snapshot.jumpBoostAmplifier() < 0
                 ? 3.0D : 3.5D + snapshot.jumpBoostAmplifier() * 1.5D;
@@ -1178,8 +1210,7 @@ public final class SpeedCheck implements Listener {
     }
 
     private boolean checkPacketRate(Session session, int ping, long now) {
-        double burstCapacity = PACKET_RATE_BASE_BURST
-                + Math.min(PACKET_RATE_MAX_PING_BURST, Math.max(0, ping) / 30.0D);
+        double burstCapacity = packetRateBurstCapacity(ping);
         if (session.lastPacketRateUpdateNanos == Long.MIN_VALUE) {
             session.lastPacketRateUpdateNanos = now;
             session.packetTokens = burstCapacity - 1.0D;
@@ -1196,6 +1227,14 @@ public final class SpeedCheck implements Listener {
         if (session.packetTokens >= 0.0D) return false;
         session.packetTokens = 0.0D;
         return true;
+    }
+
+    static double packetRateBurstCapacity(int ping) {
+        return PACKET_RATE_BASE_BURST + Math.min(PACKET_RATE_MAX_PING_BURST, Math.max(0, ping) / 25.0D);
+    }
+
+    static boolean shouldCheckExploitDelta(boolean exempt, boolean staleSnapshot) {
+        return !exempt && !staleSnapshot;
     }
 
     static double getElapsedTicks(long elapsedNanos) {
@@ -1273,7 +1312,7 @@ public final class SpeedCheck implements Listener {
                 .replace("{type}", check)
                 .replace("{vl}", Integer.toString(violationLevel)))
                 .replaceText(builder -> builder.matchLiteral("{player}").replacement(Component.text(session.name)));
-        NlacNettyBridge.dispatchAlert(scheduler, logger, message, "Speed", session.name);
+        nettyBridge.dispatchAlert(scheduler, logger, message, "Speed", session.name);
     }
 
     private void kick(Session session, String check, int violationLevel) {
@@ -1370,6 +1409,9 @@ public final class SpeedCheck implements Listener {
         session.lastY = y;
         session.lastZ = z;
         session.lastPacketAtNanos = now;
+        if (snapshot.onGround()) {
+            session.packetGroundTransitions = 0;
+        }
         boolean effectiveGrounded = snapshot.onGround() || (packetOnGround && session.packetGroundTransitions <= 3);
         session.lastGrounded = effectiveGrounded;
         session.lastSpecialGeometry = snapshot.specialGeometry();
@@ -1409,10 +1451,103 @@ public final class SpeedCheck implements Listener {
         return false;
     }
 
+    private static boolean isLegacyObfuscatedMovementPacket(Class<?> type) {
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            if (current.getSimpleName().equals("PacketPlayInFlying")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static MethodHandle resolveHasPositionHandle(Class<?> type) throws IllegalAccessException {
+        Method method = findNamedMethodWithReturnType(type, boolean.class, "hasPosition", "hasPos");
+        if (method != null) {
+            return NlacUtils.unreflectMethod(method).asType(POSITION_FLAG_TYPE);
+        }
+        Field field = findBooleanField(type, "hasPos", "hasPosition");
+        if (field != null) {
+            return MethodHandles.lookup().unreflectGetter(field).asType(POSITION_FLAG_TYPE);
+        }
+        if (isLegacyObfuscatedMovementPacket(type)) {
+            for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+                String simple = current.getSimpleName();
+                if (simple.equals("PacketPlayInPosition")
+                        || simple.equals("PacketPlayInPositionLook")
+                        || simple.equals("Pos")
+                        || simple.equals("PosRot")) {
+                    return MethodHandles.dropArguments(
+                            MethodHandles.constant(boolean.class, true), 0, Object.class);
+                }
+                if (simple.equals("PacketPlayInLook")
+                        || simple.equals("Rot")
+                        || simple.equals("StatusOnly")) {
+                    return MethodHandles.dropArguments(
+                            MethodHandles.constant(boolean.class, false), 0, Object.class);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static MethodHandle resolveCoordinateHandle(Class<?> type,
+                                                        String[] methodNames,
+                                                        String[] fieldNames,
+                                                        String[] legacyMethodNames,
+                                                        String[] legacyFieldNames) throws IllegalAccessException {
+        MethodHandle named = resolveCoordinateAccessor(type, methodNames, fieldNames);
+        if (named != null) {
+            return named;
+        }
+        if (isLegacyObfuscatedMovementPacket(type)) {
+            return resolveCoordinateAccessor(type, legacyMethodNames, legacyFieldNames);
+        }
+        return null;
+    }
+
+    private static MethodHandle resolveCoordinateAccessor(Class<?> type,
+                                                          String[] methodNames,
+                                                          String[] fieldNames) throws IllegalAccessException {
+        Method fallbackMethod = findCoordinateMethod(type, methodNames);
+        if (fallbackMethod != null) {
+            return NlacUtils.unreflectMethod(fallbackMethod).asType(COORDINATE_ACCESSOR_TYPE);
+        }
+        Method getterMethod = findNamedMethodWithReturnType(type, double.class, methodNames);
+        if (getterMethod != null) {
+            MethodHandle raw = NlacUtils.unreflectMethod(getterMethod).asType(
+                    MethodType.methodType(double.class, Object.class));
+            return MethodHandles.dropArguments(raw, 1, double.class);
+        }
+        Field field = findDoubleField(type, fieldNames);
+        if (field != null) {
+            MethodHandle getter = MethodHandles.lookup().unreflectGetter(field).asType(
+                    MethodType.methodType(double.class, Object.class));
+            return MethodHandles.dropArguments(getter, 1, double.class);
+        }
+        return null;
+    }
+
     private static Method findCoordinateMethod(Class<?> type, String... names) {
         for (String name : names) {
             Method method = findMethodWithReturnType(type, double.class, name, double.class);
             if (method != null) return method;
+        }
+        return null;
+    }
+
+    private static Field findDoubleField(Class<?> type, String... names) {
+        for (String name : names) {
+            for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+                try {
+                    Field field = current.getDeclaredField(name);
+                    if (field.getType() == double.class
+                            && !java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                            && field.trySetAccessible()) {
+                        return field;
+                    }
+                } catch (NoSuchFieldException | RuntimeException ignored) {
+                }
+            }
         }
         return null;
     }
@@ -1650,8 +1785,8 @@ public final class SpeedCheck implements Listener {
     private record MovementProfile(double speed, boolean soulSpeedModifier) {
     }
 
-    private record PacketAccessors(MethodHandle hasPosition, MethodHandle isOnGround, MethodHandle x,
-                                   MethodHandle y, MethodHandle z, boolean supported) {
+    record PacketAccessors(MethodHandle hasPosition, MethodHandle isOnGround, MethodHandle x,
+                           MethodHandle y, MethodHandle z, boolean supported) {
         private static final PacketAccessors UNSUPPORTED = new PacketAccessors(null, null, null, null, null, false);
     }
 

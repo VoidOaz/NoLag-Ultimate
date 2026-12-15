@@ -33,10 +33,6 @@ final class NettyPreLoginGuardHandler extends ChannelInboundHandlerAdapter {
         playStage = true;
     }
 
-    boolean isPlayStage() {
-        return playStage;
-    }
-
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
         if (msg == null || !module.isEnabled() || !module.isEarlyStageProtectionEnabled()) {

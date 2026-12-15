@@ -1,7 +1,5 @@
 package me.nolag.modules.anticheat;
 
-import com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent;
-import io.papermc.paper.event.entity.EntityMoveEvent;
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.text.AdventureText;
@@ -77,6 +75,7 @@ public final class ReachCheck implements Listener {
     private static final long CLEAN_DECAY_NANOS = TimeUnit.SECONDS.toNanos(3L);
     private static final long KEEP_ALIVE_EXPIRY_NANOS = TimeUnit.SECONDS.toNanos(30L);
     private static final long COMBAT_SNAPSHOT_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(5L);
+    private static final long COMBAT_VIEW_HISTORY_WINDOW_NANOS = TimeUnit.SECONDS.toNanos(3L);
     private static final int KEEP_ALIVE_CAPACITY = 8;
     private static final int PENDING_ATTACK_CAPACITY = 16;
     private static final int PING_SAMPLE_COUNT = 5;
@@ -203,7 +202,7 @@ public final class ReachCheck implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
         UUID playerId = event.getPlayer().getUniqueId();
-        targetSnapshots.remove(playerId);
+        removeTargetSnapshot(playerId);
         recentCombatVictims.remove(playerId);
         PlayerData data = playerData.remove(playerId);
         if (data != null) retire(data);
@@ -213,17 +212,26 @@ public final class ReachCheck implements Listener {
     public void onEntityDeath(EntityDeathEvent event) {
         if (!(event.getEntity() instanceof Player)) {
             UUID entityId = event.getEntity().getUniqueId();
-            targetSnapshots.remove(entityId);
+            removeTargetSnapshot(entityId);
             recentCombatVictims.remove(entityId);
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityRemoved(EntityRemoveFromWorldEvent event) {
-        Entity entity = event.getEntity();
-        if (!(entity instanceof Player)) {
+    public Listener createPaperListenerIfSupported() {
+        try {
+            ClassLoader loader = ReachCheck.class.getClassLoader();
+            Class.forName("com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent", false, loader);
+            Class.forName("io.papermc.paper.event.entity.EntityMoveEvent", false, loader);
+            return new PaperReachCheckListener(this);
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    void handleEntityRemoved(Entity entity) {
+        if (entity != null && !(entity instanceof Player)) {
             UUID entityId = entity.getUniqueId();
-            targetSnapshots.remove(entityId);
+            removeTargetSnapshot(entityId);
             recentCombatVictims.remove(entityId);
         }
     }
@@ -233,9 +241,15 @@ public final class ReachCheck implements Listener {
         for (Entity entity : event.getEntities()) {
             if (!(entity instanceof Player)) {
                 UUID entityId = entity.getUniqueId();
-                targetSnapshots.remove(entityId);
+                removeTargetSnapshot(entityId);
                 recentCombatVictims.remove(entityId);
             }
+        }
+    }
+
+    private void removeTargetSnapshot(UUID targetId) {
+        if (targetId != null && targetSnapshots.remove(targetId) != null) {
+            targetSnapshotOrder.remove(targetId);
         }
     }
 
@@ -355,10 +369,11 @@ public final class ReachCheck implements Listener {
         Player player = event.getPlayer();
         UUID playerId = player.getUniqueId();
         long now = System.nanoTime();
-        maybeRecordCombatVictimSnapshot(player, playerId, event.getFrom(), event.getTo(), now);
+        Location to = event.getTo();
+        maybeRecordCombatVictimSnapshot(player, playerId, event.getFrom(), to, now);
         PlayerData data = playerData.get(playerId);
         if (data != null) {
-            updateMovementSnapshot(data);
+            updateMovementSnapshot(data, to, now);
         }
     }
 
@@ -376,11 +391,9 @@ public final class ReachCheck implements Listener {
         data.recordView(captureViewSample(player, System.nanoTime()));
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onEntityMove(EntityMoveEvent event) {
-        if (!isEnabled() || recentCombatVictims.isEmpty() || !event.hasChangedPosition()) return;
-        LivingEntity entity = event.getEntity();
-        maybeRecordCombatVictimSnapshot(entity, entity.getUniqueId(), event.getFrom(), event.getTo(), System.nanoTime());
+    void handleEntityMove(LivingEntity entity, Location from, Location to, boolean changedPosition) {
+        if (!isEnabled() || recentCombatVictims.isEmpty() || !changedPosition || entity == null) return;
+        maybeRecordCombatVictimSnapshot(entity, entity.getUniqueId(), from, to, System.nanoTime());
     }
 
     private void maybeRecordCombatVictimSnapshot(Entity target, UUID targetId, Location from, Location to, long now) {
@@ -426,13 +439,13 @@ public final class ReachCheck implements Listener {
         PlayerData data = new PlayerData(player);
         PlayerData previous = playerData.put(id, data);
         if (previous != null) retire(previous);
-        updateMovementSnapshot(data);
+        updateMovementSnapshot(data, player.getLocation(), System.nanoTime());
         recordTargetSnapshot(createTargetSnapshot(player));
         nettyBridge.registerReach(player, this, data);
     }
 
-    private void updateMovementSnapshot(PlayerData data) {
-        if (!current(data)) return;
+    private void updateMovementSnapshot(PlayerData data, Location location, long now) {
+        if (!current(data) || location == null || location.getWorld() == null) return;
         Player player = data.player;
         if (!player.isOnline()) {
             playerData.remove(data.playerId, data);
@@ -444,24 +457,35 @@ public final class ReachCheck implements Listener {
                 || player.getGameMode() == GameMode.CREATIVE) {
             data.movementSnapshot = null;
             data.clearViewHistory();
-            if (data.violationLevel.get() > 0) decayViolationLevel(data, System.nanoTime());
+            if (data.violationLevel.get() > 0 && isDecayDue(data, now)) decayViolationLevel(data, now);
             return;
         }
-        Location location = player.getLocation();
-        long now = System.nanoTime();
+        UUID worldId = location.getWorld().getUID();
+        double locX = location.getX();
+        double locY = location.getY();
+        double locZ = location.getZ();
         MovementSnapshot previous = data.movementSnapshot;
         double deltaX = 0.0D;
         double deltaZ = 0.0D;
-        if (previous != null && previous.worldId().equals(player.getWorld().getUID())) {
+        if (previous != null && previous.worldId().equals(worldId)) {
             long elapsed = Math.max(1L, now - previous.capturedAtNanos());
             double elapsedTicks = clamp(elapsed / (double) TICK_NANOS, 1.0D, 8.0D);
-            deltaX = (location.getX() - previous.x()) / elapsedTicks;
-            deltaZ = (location.getZ() - previous.z()) / elapsedTicks;
+            deltaX = (locX - previous.x()) / elapsedTicks;
+            deltaZ = (locZ - previous.z()) / elapsedTicks;
         }
-        data.movementSnapshot = new MovementSnapshot(player.getWorld().getUID(), location.getX(),
-                location.getY(), location.getZ(), deltaX, deltaZ, now);
-        data.recordView(captureViewSample(player, now));
-        if (data.violationLevel.get() > 0) decayViolationLevel(data, now);
+        data.movementSnapshot = new MovementSnapshot(worldId, locX, locY, locZ, deltaX, deltaZ, now);
+        long lastAttack = data.lastAttackAtNanos;
+        if (!recentCombatVictims.isEmpty()
+                || (lastAttack != Long.MIN_VALUE && now - lastAttack <= COMBAT_VIEW_HISTORY_WINDOW_NANOS)) {
+            data.recordView(captureViewSampleFromLocation(
+                    worldId, locX, locY + player.getEyeHeight(), locZ, location.getYaw(), location.getPitch(), now));
+        }
+        if (data.violationLevel.get() > 0 && isDecayDue(data, now)) decayViolationLevel(data, now);
+    }
+
+    private static boolean isDecayDue(PlayerData data, long now) {
+        long lastDecay = data.lastCleanDecayNanos;
+        return lastDecay == Long.MIN_VALUE || (now - lastDecay) >= CLEAN_DECAY_NANOS;
     }
 
     private void captureAttackSnapshots(PlayerData data, AttackSample attack, Player attacker, Entity target) {
@@ -521,23 +545,32 @@ public final class ReachCheck implements Listener {
         return scheduler != null && scheduler.isFolia();
     }
 
+    private static AttackerViewSample captureViewSampleFromLocation(UUID worldId,
+                                                                    double eyeX, double eyeY, double eyeZ,
+                                                                    float yawDegrees, float pitchDegrees, long now) {
+        double pitchRad = Math.toRadians(pitchDegrees);
+        double yawRad = Math.toRadians(yawDegrees);
+        double xz = Math.cos(pitchRad);
+        double dirX = -xz * Math.sin(yawRad);
+        double dirY = -Math.sin(pitchRad);
+        double dirZ = xz * Math.cos(yawRad);
+        return new AttackerViewSample(worldId, eyeX, eyeY, eyeZ, dirX, dirY, dirZ, now);
+    }
+
     private static AttackerViewSample captureViewSample(Player player, long now) {
         Location eye = player.getEyeLocation();
-        Vector direction = eye.getDirection();
-        if (direction.lengthSquared() > 1.0E-12D) {
-            direction.normalize();
-        } else {
-            direction = new Vector(0.0D, 0.0D, 1.0D);
-        }
-        return new AttackerViewSample(player.getWorld().getUID(), eye.getX(), eye.getY(), eye.getZ(),
-                direction.getX(), direction.getY(), direction.getZ(), now);
+        return captureViewSampleFromLocation(
+                player.getWorld().getUID(), eye.getX(), eye.getY(), eye.getZ(), eye.getYaw(), eye.getPitch(), now);
     }
 
     private PlayerSnapshot createPlayerSnapshot(PlayerData data, Player player) {
         long now = System.nanoTime();
-        AttackerViewSample view = captureViewSample(player, now);
-        data.recordView(view);
         Location location = player.getLocation();
+        UUID worldId = location.getWorld().getUID();
+        double eyeY = location.getY() + player.getEyeHeight();
+        AttackerViewSample view = captureViewSampleFromLocation(
+                worldId, location.getX(), eyeY, location.getZ(), location.getYaw(), location.getPitch(), now);
+        data.recordView(view);
         Vector velocity = player.getVelocity();
         AttributeInstance interactionRange = getInteractionRange(player);
         double configuredReach = settings.baseReach();
@@ -558,20 +591,21 @@ public final class ReachCheck implements Listener {
         double y = target.getY();
         double z = target.getZ();
         long now = System.nanoTime();
-        Vector velocity = target.getVelocity();
-        double velocityX = velocity.getX();
-        double velocityY = velocity.getY();
-        double velocityZ = velocity.getZ();
         TargetHistoryRing ring = targetSnapshots.get(target.getUniqueId());
         TargetSnapshot previous = ring == null ? null : ring.latestInWorld(worldId);
-        if (previous != null) {
-            long delta = now - previous.capturedAtNanos();
-            if (delta > TimeUnit.MILLISECONDS.toNanos(5L)) {
-                double ticks = clamp(delta / (double) TICK_NANOS, 0.5D, 20.0D);
-                velocityX = clamp((x - previous.x()) / ticks, -1.5D, 1.5D);
-                velocityY = clamp((y - previous.y()) / ticks, -1.5D, 1.5D);
-                velocityZ = clamp((z - previous.z()) / ticks, -1.5D, 1.5D);
-            }
+        double velocityX;
+        double velocityY;
+        double velocityZ;
+        if (previous != null && (now - previous.capturedAtNanos()) > TimeUnit.MILLISECONDS.toNanos(5L)) {
+            double ticks = clamp((now - previous.capturedAtNanos()) / (double) TICK_NANOS, 0.5D, 20.0D);
+            velocityX = clamp((x - previous.x()) / ticks, -1.5D, 1.5D);
+            velocityY = clamp((y - previous.y()) / ticks, -1.5D, 1.5D);
+            velocityZ = clamp((z - previous.z()) / ticks, -1.5D, 1.5D);
+        } else {
+            Vector velocity = target.getVelocity();
+            velocityX = velocity.getX();
+            velocityY = velocity.getY();
+            velocityZ = velocity.getZ();
         }
         return new TargetSnapshot(target.getUniqueId(), target.getEntityId(), worldId,
                 box.getMinX(), box.getMinY(), box.getMinZ(), box.getMaxX(), box.getMaxY(), box.getMaxZ(),
@@ -714,11 +748,14 @@ public final class ReachCheck implements Listener {
             return;
         }
 
-        targetSnapshots.entrySet().removeIf(entry ->
+        boolean prunedExpired = targetSnapshots.entrySet().removeIf(entry ->
                 !entry.getKey().equals(snapshot.uniqueId())
                         && now - entry.getValue().lastUpdatedNanos() > TARGET_RING_EXPIRY_NANOS);
         recentCombatVictims.entrySet().removeIf(
                 entry -> now - entry.getValue() > COMBAT_SNAPSHOT_WINDOW_NANOS);
+        if (prunedExpired || targetSnapshotOrder.size() > targetSnapshots.size() + 32) {
+            targetSnapshotOrder.removeIf(key -> !targetSnapshots.containsKey(key));
+        }
 
         int excess = targetSnapshots.size() - TARGET_RING_SOFT_MAX;
         if (excess <= 0) return;
@@ -1041,7 +1078,7 @@ public final class ReachCheck implements Listener {
                 .replace("{distance}", format(distance))
                 .replace("{limit}", format(legalReach)))
                 .replaceText(builder -> builder.matchLiteral("{player}").replacement(Component.text(data.playerName)));
-        NlacNettyBridge.dispatchAlert(scheduler, logger, message, "Reach", data.playerName);
+        nettyBridge.dispatchAlert(scheduler, logger, message, "Reach", data.playerName);
     }
 
     private void kick(PlayerData data, String check, int violationLevel) {
@@ -1106,37 +1143,39 @@ public final class ReachCheck implements Listener {
     void onInboundInteractPacket(PlayerData data, Object message, long now) {
         if (!data.active || !isEnabled()) return;
         AttackPacketAccess access = ATTACK_PACKET_ACCESS.get(message.getClass());
-        AttackSample sample = access.readAttack(message, now, data.nextAttackSequence());
+        if (access.supported && access.entityIdHandle == null) {
+            warnAccessorFailure(logger, message.getClass().getName() + " entity id");
+            return;
+        }
+        AttackSample sample = access.readAttack(message, now, data.nextAttackSequence(), logger);
         if (sample != null) {
             data.recordAttack(sample);
         } else if (access.supported) {
-            warnReadFailure("interact packet " + message.getClass().getName());
+            warnReadFailure(logger, "interact packet " + message.getClass().getName());
         }
     }
 
     void onInboundKeepAlivePacket(PlayerData data, Object message, long now) {
         if (!data.active || !isEnabled()) return;
-        long id = readLongPacketId(message);
+        long id = readLongPacketId(message, logger);
         if (id != Long.MIN_VALUE) data.recordKeepAliveResponse(id, now);
     }
 
     void onOutboundKeepAlivePacket(PlayerData data, Object message, long now) {
         if (!data.active || !isEnabled()) return;
-        long id = readLongPacketId(message);
+        long id = readLongPacketId(message, logger);
         if (id != Long.MIN_VALUE) data.recordKeepAliveSent(id, now);
     }
 
-    private static void warnReadFailure(String what) {
-        if (PACKET_READ_FAILURE_LOGGED.compareAndSet(false, true)) {
-            Logger.getLogger(ReachCheck.class.getName()).warning(
-                    "[NLAC] Could not read " + what + "; reach detection is reduced.");
+    private static void warnReadFailure(Logger log, String what) {
+        if (log != null && PACKET_READ_FAILURE_LOGGED.compareAndSet(false, true)) {
+            log.warning("[NLAC] Could not read " + what + "; reach detection is reduced.");
         }
     }
 
-    private static void warnAccessorFailure(String what) {
-        if (ACCESSOR_FAILURE_LOGGED.compareAndSet(false, true)) {
-            Logger.getLogger(ReachCheck.class.getName()).warning(
-                    "[NLAC] No supported accessor for " + what + "; reach detection cannot run.");
+    private static void warnAccessorFailure(Logger log, String what) {
+        if (log != null && ACCESSOR_FAILURE_LOGGED.compareAndSet(false, true)) {
+            log.warning("[NLAC] No supported accessor for " + what + "; reach detection cannot run.");
         }
     }
 
@@ -1219,9 +1258,6 @@ public final class ReachCheck implements Listener {
             MethodHandle entityIdHandle = resolveIntHandle(type,
                     new String[]{"getEntityId", "entityId", "getId", "id"},
                     new String[]{"entityId", "id", "b", "a"});
-            if (entityIdHandle == null) {
-                warnAccessorFailure(type.getName() + " entity id");
-            }
             if (directAttack) {
                 return new AttackPacketAccess(true, null, entityIdHandle, null, true);
             }
@@ -1263,7 +1299,7 @@ public final class ReachCheck implements Listener {
         private static final AttackPacketAccess UNSUPPORTED =
                 new AttackPacketAccess(false, null, null, null, false);
 
-        private AttackSample readAttack(Object packet, long now, long sequence) {
+        private AttackSample readAttack(Object packet, long now, long sequence, Logger log) {
             if (!supported || entityIdHandle == null) return null;
             try {
                 if (!directAttack) {
@@ -1281,7 +1317,7 @@ public final class ReachCheck implements Listener {
             } catch (Error error) {
                 throw error;
             } catch (Throwable exception) {
-                warnReadFailure("attack packet " + packet.getClass().getName());
+                warnReadFailure(log, "attack packet " + packet.getClass().getName());
                 return null;
             }
         }
@@ -1296,7 +1332,7 @@ public final class ReachCheck implements Listener {
         }
     };
 
-    private static long readLongPacketId(Object packet) {
+    private static long readLongPacketId(Object packet, Logger log) {
         try {
             MethodHandle handle = LONG_ID_HANDLES.get(packet.getClass());
             if (handle != null) {
@@ -1305,7 +1341,7 @@ public final class ReachCheck implements Listener {
         } catch (Error error) {
             throw error;
         } catch (Throwable exception) {
-            warnReadFailure("keep-alive packet " + packet.getClass().getName());
+            warnReadFailure(log, "keep-alive packet " + packet.getClass().getName());
         }
         return Long.MIN_VALUE;
     }

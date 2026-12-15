@@ -47,10 +47,13 @@ public final class DashboardCommand implements SubCommand {
             }
             return;
         }
-        scheduler.runEntity(player, () -> {
+        var handle = scheduler.runEntity(player, () -> {
             if (player.isOnline()) {
                 gui.open(player);
             }
         });
+        if (handle == null || handle.isCancelled()) {
+            ctx.prefixed("&cScheduler unavailable; dashboard cannot be opened right now.");
+        }
     }
 }

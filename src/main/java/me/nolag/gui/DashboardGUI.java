@@ -1,5 +1,6 @@
 package me.nolag.gui;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -17,14 +18,17 @@ import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.server.PluginDisableEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemFlag;
@@ -49,14 +53,24 @@ public final class DashboardGUI implements Listener {
     private static final int SLOT_RELOAD = 24;
     private static final int SLOT_DUPE = 26;
 
-    private static final int COOLDOWN_PRUNE_THRESHOLD = 512;
+    private static final int COOLDOWN_PRUNE_THRESHOLD = 64;
+    private static final long SLOT_CACHE_TTL_NANOS = 500_000_000L;
+
+    private record CachedSlotItem(ItemStack item, long builtAtNanos) {
+    }
+
+    private static final Method IS_OWNED_BY_CURRENT_REGION = findOwnedRegionMethod();
 
     private final NoLag plugin;
-    private final WorldStatsCache worldStatsCache = new WorldStatsCache();
+    private final WorldStatsCache worldStatsCache;
     private final Map<UUID, Long> lastOpenNanos = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastRefreshNanos = new ConcurrentHashMap<>();
     private final Map<UUID, Inventory> openViewers = new ConcurrentHashMap<>();
+    private final Map<Integer, CachedSlotItem> slotItemCache = new ConcurrentHashMap<>();
     private volatile ItemStack cachedFillerItem;
+    private volatile ItemStack cachedRamFixerItem;
+    private volatile ItemStack cachedReloadItem;
+    private volatile boolean closingForShutdown;
 
     public static final class DashboardHolder implements InventoryHolder {
         private volatile Inventory inventory;
@@ -73,10 +87,12 @@ public final class DashboardGUI implements Listener {
 
     public DashboardGUI(NoLag plugin) {
         this.plugin = plugin;
+        WorldStatsCache shared = plugin != null ? plugin.getWorldStatsCache() : null;
+        this.worldStatsCache = shared != null ? shared : new WorldStatsCache();
     }
 
     public void open(Player player) {
-        if (player == null || !player.isOnline()) {
+        if (closingForShutdown || !plugin.isEnabled() || player == null || !player.isOnline()) {
             return;
         }
         if (!player.hasPermission("nolag.dashboard")) {
@@ -93,16 +109,25 @@ public final class DashboardGUI implements Listener {
         fillBackground(inv);
         populateInventory(inv);
         player.openInventory(inv);
-        if (player.isOnline() && player.getOpenInventory().getTopInventory() == inv) {
+        if (!closingForShutdown && player.isOnline() && player.getOpenInventory().getTopInventory() == inv) {
             openViewers.put(player.getUniqueId(), inv);
         } else {
             openViewers.remove(player.getUniqueId(), inv);
         }
     }
 
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPluginDisable(PluginDisableEvent event) {
+        if (plugin.equals(event.getPlugin())) {
+            closeAll();
+        }
+    }
+
     public void closeAll() {
+        closingForShutdown = true;
         lastOpenNanos.clear();
         lastRefreshNanos.clear();
+        slotItemCache.clear();
         if (openViewers.isEmpty()) {
             return;
         }
@@ -111,38 +136,73 @@ public final class DashboardGUI implements Listener {
 
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
-        boolean pluginActive = plugin.isEnabled();
         for (Map.Entry<UUID, Inventory> entry : snapshot.entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
+            Inventory expected = entry.getValue();
             if (player == null || !player.isOnline()) {
+                clearVirtualInventoryQuietly(expected);
                 continue;
             }
-            Inventory expected = entry.getValue();
             if (folia) {
-                if (pluginActive && scheduler != null) {
-                    scheduler.runEntity(player, () -> closeIfDashboard(player, expected));
+                if (isOwnedByCurrentRegion(player)) {
+                    closeIfDashboard(player, expected);
+                } else if (!scheduler.runEntityForShutdown(player, () -> closeIfDashboard(player, expected))) {
+                    clearVirtualInventoryQuietly(expected);
                 }
             } else if (Bukkit.isPrimaryThread()) {
                 closeIfDashboard(player, expected);
-            } else if (pluginActive && scheduler != null) {
-                scheduler.runEntity(player, () -> closeIfDashboard(player, expected));
+            } else if (scheduler == null
+                    || !scheduler.runEntityForShutdown(player, () -> closeIfDashboard(player, expected))) {
+                clearVirtualInventoryQuietly(expected);
             }
         }
     }
 
     private void closeIfDashboard(Player player, Inventory expectedInventory) {
         if (!player.isOnline()) {
+            clearVirtualInventoryQuietly(expectedInventory);
             return;
         }
         Inventory topInventory = player.getOpenInventory().getTopInventory();
         if (topInventory == expectedInventory && topInventory.getHolder() instanceof DashboardHolder) {
+            clearVirtualInventoryQuietly(topInventory);
             player.closeInventory();
         }
     }
 
+    private static void clearVirtualInventoryQuietly(Inventory inventory) {
+        if (inventory != null && inventory.getHolder() instanceof DashboardHolder) {
+            try {
+                inventory.clear();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private static boolean isOwnedByCurrentRegion(Entity entity) {
+        if (IS_OWNED_BY_CURRENT_REGION == null || entity == null) {
+            return false;
+        }
+        try {
+            Object result = IS_OWNED_BY_CURRENT_REGION.invoke(null, entity);
+            return result instanceof Boolean owned && owned;
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static Method findOwnedRegionMethod() {
+        try {
+            return Bukkit.class.getMethod("isOwnedByCurrentRegion", Entity.class);
+        } catch (NoSuchMethodException | SecurityException ignored) {
+            return null;
+        }
+    }
+
     private void fillBackground(Inventory inv) {
+        ItemStack filler = getFillerItem();
         for (int i = 0; i < 27; i++) {
-            inv.setItem(i, getFillerItem());
+            inv.setItem(i, filler.clone());
         }
     }
 
@@ -152,40 +212,70 @@ public final class DashboardGUI implements Listener {
             filler = createItem(Material.BLACK_STAINED_GLASS_PANE, " ", null);
             cachedFillerItem = filler;
         }
-        return filler.clone();
+        return filler;
     }
 
     private void populateInventory(Inventory inv) {
-        populateNetty(inv);
-        populatePerformance(inv);
-        populateAntiCheat(inv);
-        populateMemory(inv);
-        populateWorld(inv);
-        populateWatcher(inv);
-        populateItemExpiry(inv);
+        long nowNanos = System.nanoTime();
+        setSlotFromCache(inv, SLOT_NETTY, nowNanos, false);
+        setSlotFromCache(inv, SLOT_PERFORMANCE, nowNanos, false);
+        setSlotFromCache(inv, SLOT_ANTICHEAT, nowNanos, false);
+        setSlotFromCache(inv, SLOT_MEMORY, nowNanos, false);
+        setSlotFromCache(inv, SLOT_WORLD, nowNanos, false);
+        setSlotFromCache(inv, SLOT_WATCHER, nowNanos, false);
+        setSlotFromCache(inv, SLOT_ITEM_EXPIRY, nowNanos, false);
         populateRamFixer(inv);
         populateReload(inv);
-        populateDupe(inv);
+        setSlotFromCache(inv, SLOT_DUPE, nowNanos, false);
     }
 
     private void refreshSlot(Inventory inv, int slot) {
-        switch (slot) {
-            case SLOT_NETTY -> populateNetty(inv);
-            case SLOT_PERFORMANCE -> populatePerformance(inv);
-            case SLOT_ANTICHEAT -> populateAntiCheat(inv);
-            case SLOT_MEMORY -> populateMemory(inv);
-            case SLOT_WORLD -> populateWorld(inv);
-            case SLOT_WATCHER -> populateWatcher(inv);
-            case SLOT_ITEM_EXPIRY -> populateItemExpiry(inv);
-            case SLOT_RAMFIXER -> populateRamFixer(inv);
-            case SLOT_RELOAD -> populateReload(inv);
-            case SLOT_DUPE -> populateDupe(inv);
-            default -> {
+        if (slot == SLOT_RAMFIXER) {
+            populateRamFixer(inv);
+            return;
+        }
+        if (slot == SLOT_RELOAD) {
+            populateReload(inv);
+            return;
+        }
+        setSlotFromCache(inv, slot, System.nanoTime(), true);
+    }
+
+    private void setSlotFromCache(Inventory inv, int slot, long nowNanos, boolean forceRebuild) {
+        if (!forceRebuild) {
+            CachedSlotItem cached = slotItemCache.get(slot);
+            if (cached != null && isSlotCacheValid(cached.builtAtNanos(), nowNanos, SLOT_CACHE_TTL_NANOS)) {
+                inv.setItem(slot, cached.item().clone());
+                return;
             }
+        }
+        ItemStack built = buildDynamicSlotItem(slot);
+        if (built != null) {
+            slotItemCache.put(slot, new CachedSlotItem(built, nowNanos));
+            inv.setItem(slot, built.clone());
         }
     }
 
-    private void populateNetty(Inventory inv) {
+    static boolean isSlotCacheValid(long builtAtNanos, long nowNanos, long ttlNanos) {
+        long age = nowNanos - builtAtNanos;
+        return age >= 0L && age < ttlNanos;
+    }
+
+    private ItemStack buildDynamicSlotItem(int slot) {
+        return switch (slot) {
+            case SLOT_NETTY -> buildNettyItem();
+            case SLOT_PERFORMANCE -> buildPerformanceItem();
+            case SLOT_ANTICHEAT -> buildAntiCheatItem();
+            case SLOT_MEMORY -> buildMemoryItem();
+            case SLOT_WORLD -> buildWorldItem();
+            case SLOT_WATCHER -> buildWatcherItem();
+            case SLOT_ITEM_EXPIRY -> buildItemExpiryItem();
+            case SLOT_DUPE -> buildDupeItem();
+            default -> null;
+        };
+    }
+
+    private ItemStack buildNettyItem() {
         var netty = plugin.getNettyProtectionModule();
         List<String> nettyLore = List.of(
                 "&7Status: " + (netty != null && netty.isEnabled() ? "&aActive (Async Pipeline)" : "&cDisabled"),
@@ -199,10 +289,10 @@ public final class DashboardGUI implements Listener {
                 "&8Protects network off the main tick thread",
                 "&e▶ Click to refresh diagnostics!"
         );
-        inv.setItem(SLOT_NETTY, createItem(Material.SHIELD, "&9&lNetty Packet & Bot Guard", nettyLore));
+        return createItem(Material.SHIELD, "&9&lNetty Packet & Bot Guard", nettyLore);
     }
 
-    private void populatePerformance(Inventory inv) {
+    private ItemStack buildPerformanceItem() {
         var tpsMonitor = plugin.getTPSMonitor();
         double tps = tpsMonitor != null ? tpsMonitor.getTPS() : Double.NaN;
         double mspt = tpsMonitor != null ? tpsMonitor.getMSPT() : Double.NaN;
@@ -236,11 +326,11 @@ public final class DashboardGUI implements Listener {
         if (!hasActivity) {
             performanceLore.add(AdventureText.deserialize("&7No activity recorded yet."));
         }
-        inv.setItem(SLOT_PERFORMANCE, createComponentItem(Material.CLOCK,
-                AdventureText.deserialize("&b&lPerformance Impact"), performanceLore));
+        return createComponentItem(Material.CLOCK,
+                AdventureText.deserialize("&b&lPerformance Impact"), performanceLore);
     }
 
-    private void populateAntiCheat(Inventory inv) {
+    private ItemStack buildAntiCheatItem() {
         var ac = plugin.getAntiCheatModule();
         var boatFlyCheck = ac != null ? ac.getBoatFlyCheck() : null;
         var speedCheck = ac != null ? ac.getSpeedCheck() : null;
@@ -259,11 +349,11 @@ public final class DashboardGUI implements Listener {
                 "&7Automatic Bans: &cNever",
                 "&e▶ Click to refresh diagnostics!"
         );
-        inv.setItem(SLOT_ANTICHEAT, createItem(Material.NETHERITE_SWORD,
-                "&c&l" + AntiCheatModule.DISPLAY_NAME + " Engine", acLore));
+        return createItem(Material.NETHERITE_SWORD,
+                "&c&l" + AntiCheatModule.DISPLAY_NAME + " Engine", acLore);
     }
 
-    private void populateMemory(Inventory inv) {
+    private ItemStack buildMemoryItem() {
         var ramFixer = plugin.getRamFixerModule();
         var memory = ramFixer != null ? ramFixer.getSnapshot() : null;
         List<String> memLore;
@@ -289,10 +379,10 @@ public final class DashboardGUI implements Listener {
                     "&e▶ Click to refresh this status"
             );
         }
-        inv.setItem(SLOT_MEMORY, createItem(Material.EMERALD, "&a&lMemory & JVM Usage", memLore));
+        return createItem(Material.EMERALD, "&a&lMemory & JVM Usage", memLore);
     }
 
-    private void populateWorld(Inventory inv) {
+    private ItemStack buildWorldItem() {
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
         var chunkModule = plugin.getChunkModule();
@@ -323,10 +413,10 @@ public final class DashboardGUI implements Listener {
                     "",
                     "&8Native chunk activity is tracked with bounded overhead"
                 );
-        inv.setItem(SLOT_WORLD, createItem(Material.BEACON, "&6&lWorld & Entity Stats", worldLore));
+        return createItem(Material.BEACON, "&6&lWorld & Entity Stats", worldLore);
     }
 
-    private void populateWatcher(Inventory inv) {
+    private ItemStack buildWatcherItem() {
         var tpsMonitor = plugin.getTPSMonitor();
         double tps = tpsMonitor != null ? tpsMonitor.getTPS() : Double.NaN;
         double mspt = tpsMonitor != null ? tpsMonitor.getMSPT() : Double.NaN;
@@ -375,11 +465,11 @@ public final class DashboardGUI implements Listener {
         }
         pluginLore.add(Component.empty());
         pluginLore.add(AdventureText.deserialize("&8Estimated values update continuously"));
-        inv.setItem(SLOT_WATCHER, createComponentItem(Material.COMPARATOR,
-                AdventureText.deserialize("&d&lPlugin Lag Watcher"), pluginLore));
+        return createComponentItem(Material.COMPARATOR,
+                AdventureText.deserialize("&d&lPlugin Lag Watcher"), pluginLore);
     }
 
-    private void populateItemExpiry(Inventory inv) {
+    private ItemStack buildItemExpiryItem() {
         var itemModule = plugin.getItemExpiryModule();
         List<String> expiryLore = List.of(
                 "&7Hidden per-item expiry countdown:",
@@ -391,33 +481,42 @@ public final class DashboardGUI implements Listener {
                 "",
                 "&7Items despawn individually without server lag."
         );
-        inv.setItem(SLOT_ITEM_EXPIRY, createItem(Material.HOPPER, "&e&lItem Expiry System", expiryLore));
+        return createItem(Material.HOPPER, "&e&lItem Expiry System", expiryLore);
     }
 
     private void populateRamFixer(Inventory inv) {
-        List<String> ramLore = List.of(
-                "&7RamFixer is maintained automatically.",
-                "&7It prunes expired NoLag-owned cache data",
-                "&7and inspects safe chunks under high pressure.",
-                "&7It never removes gameplay entities or blocks.",
-                "",
-                "&e▶ Click to refresh status"
-        );
-        inv.setItem(SLOT_RAMFIXER, createItem(Material.EXPERIENCE_BOTTLE,
-                "&b&lRamFixer Background Engine", ramLore));
+        ItemStack ramItem = cachedRamFixerItem;
+        if (ramItem == null) {
+            List<String> ramLore = List.of(
+                    "&7RamFixer is maintained automatically.",
+                    "&7It prunes expired NoLag-owned cache data",
+                    "&7and inspects safe chunks under high pressure.",
+                    "&7It never removes gameplay entities or blocks.",
+                    "",
+                    "&e▶ Click to refresh status"
+            );
+            ramItem = createItem(Material.EXPERIENCE_BOTTLE, "&b&lRamFixer Background Engine", ramLore);
+            cachedRamFixerItem = ramItem;
+        }
+        inv.setItem(SLOT_RAMFIXER, ramItem.clone());
     }
 
     private void populateReload(Inventory inv) {
-        List<String> reloadLore = List.of(
-                "&7Click to reload configuration files",
-                "&7and restart optimization tasks.",
-                "",
-                "&e▶ Click to reload!"
-        );
-        inv.setItem(SLOT_RELOAD, createItem(Material.REDSTONE_TORCH, "&c&lReload Configuration", reloadLore));
+        ItemStack reloadItem = cachedReloadItem;
+        if (reloadItem == null) {
+            List<String> reloadLore = List.of(
+                    "&7Click to reload configuration files",
+                    "&7and restart optimization tasks.",
+                    "",
+                    "&e▶ Click to reload!"
+            );
+            reloadItem = createItem(Material.REDSTONE_TORCH, "&c&lReload Configuration", reloadLore);
+            cachedReloadItem = reloadItem;
+        }
+        inv.setItem(SLOT_RELOAD, reloadItem.clone());
     }
 
-    private void populateDupe(Inventory inv) {
+    private ItemStack buildDupeItem() {
         var dupeProtection = plugin.getDupeProtectionModule();
         List<String> dupeLore = dupeProtection == null
                 ? List.of("&cDupe protection is unavailable.")
@@ -433,7 +532,7 @@ public final class DashboardGUI implements Listener {
                 "",
                 "&e▶ Click to refresh diagnostics!"
         );
-        inv.setItem(SLOT_DUPE, createItem(Material.CHEST, "&6&lDupe Protection Guard", dupeLore));
+        return createItem(Material.CHEST, "&6&lDupe Protection Guard", dupeLore);
     }
 
     @EventHandler
@@ -546,14 +645,25 @@ public final class DashboardGUI implements Listener {
             scheduler.runEntityLater(player, () -> closeIfDashboard(player, expectedTopInventory), null, 1L);
         }
         plugin.reloadPluginConfigAsync(success -> {
-            if (!plugin.isEnabled() || !player.isOnline()) {
+            if (!plugin.isEnabled()) {
                 return;
             }
             var refreshedMessages = plugin.getMessageSettings();
             String msg = success
                     ? refreshedMessages.reloadSuccess()
                     : "&cConfiguration reload failed or is already in progress. Check server logs.";
-            player.sendMessage(AdventureText.prefixed(refreshedMessages.prefix(), msg));
+            var feedback = AdventureText.prefixed(refreshedMessages.prefix(), msg);
+            var activeScheduler = plugin.getSchedulerAdapter();
+            Runnable deliver = () -> {
+                if (plugin.isEnabled() && player.isOnline()) {
+                    player.sendMessage(feedback);
+                }
+            };
+            if (activeScheduler != null) {
+                activeScheduler.runEntity(player, deliver);
+            } else if (Bukkit.isPrimaryThread()) {
+                deliver.run();
+            }
         });
     }
 
@@ -578,6 +688,9 @@ public final class DashboardGUI implements Listener {
             UUID playerId = event.getPlayer().getUniqueId();
             openViewers.remove(playerId, closedInventory);
             lastRefreshNanos.remove(playerId);
+            long now = System.nanoTime();
+            lastOpenNanos.computeIfPresent(playerId,
+                    (id, openedAt) -> now - openedAt >= OPEN_COOLDOWN_NANOS ? null : openedAt);
         }
     }
 

@@ -2,6 +2,7 @@ package me.nolag.modules.flood;
 
 import me.nolag.NoLag;
 import me.nolag.commands.Chat;
+import me.nolag.platform.PlatformDetector;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import me.nolag.text.AdventureText;
 import me.nolag.util.LoadedBlockAccess;
@@ -38,7 +39,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -83,12 +83,21 @@ public final class FluidFloodProtectionModule implements Listener {
 
     private static final long INSPECTION_SLICE_NANOS = 150_000L;
     private static final int MAX_BOUNDED_INSPECTION_BLOCKS = 32;
+    private static final int SIG_STICKY = 1;
+    private static final int SIG_SLIME = 1 << 1;
+    private static final int SIG_FLUID = 1 << 2;
+    private static final int SIG_ICE = 1 << 3;
+    private static final int SIG_DISPENSER = 1 << 4;
+    private static final int SIG_OBSERVER = 1 << 5;
+    private static final int SIG_HINT_MASK =
+            SIG_STICKY | SIG_SLIME | SIG_FLUID | SIG_ICE | SIG_DISPENSER | SIG_OBSERVER;
+    private static final ThreadLocal<InspectionAccumulator> REUSABLE_INSPECTION =
+            ThreadLocal.withInitial(() -> new InspectionAccumulator(MAX_BOUNDED_INSPECTION_BLOCKS));
 
     private final NoLag plugin;
     private final Map<UUID, PlayerState> players = new ConcurrentHashMap<>();
     private final Map<UUID, WorldState> worlds = new ConcurrentHashMap<>();
-    private final Map<World, WorldState> worldByInstance = new WeakHashMap<>();
-    private final Map<World, Boolean> whitelistedWorldCache = new WeakHashMap<>();
+    private final Map<UUID, Boolean> whitelistedWorldCache = new ConcurrentHashMap<>();
     private final AtomicBoolean legacyWarningLogged = new AtomicBoolean();
     private final AtomicBoolean foliaWarningLogged = new AtomicBoolean();
     private final LongAdder cancelledFlows = new LongAdder();
@@ -129,7 +138,7 @@ public final class FluidFloodProtectionModule implements Listener {
 
     public void reload() {
         var scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && scheduler.isFolia()) {
+        if (PlatformDetector.isFolia(scheduler)) {
             applyFoliaDisable(scheduler);
             return;
         }
@@ -143,17 +152,16 @@ public final class FluidFloodProtectionModule implements Listener {
                 return;
             }
         }
-        if (plugin.isEnabled()) {
-            try {
-                Bukkit.getScheduler().runTask(plugin, () -> applySettings(Settings.load(plugin)));
-                return;
-            } catch (RuntimeException ignored) {
-            }
-        }
-        plugin.getLogger().warning("[NoLag] FluidFloodProtection reload could not be scheduled onto the main thread; keeping current settings.");
+        plugin.getLogger().warning("[NoLag] FluidFloodProtection reload could not be scheduled via SchedulerAdapter; keeping current settings.");
     }
 
     private void applyFoliaDisable(me.nolag.platform.SchedulerAdapter scheduler) {
+        if (scheduler == null || !scheduler.isFoliaSchedulerReady()) {
+            runtimeDisabled = true;
+            stopped = true;
+            stopThreadSafeFallback();
+            return;
+        }
         var handle = scheduler.runGlobal(() -> {
             Settings next = Settings.load(plugin);
             applyFoliaSettings(next);
@@ -180,7 +188,7 @@ public final class FluidFloodProtectionModule implements Listener {
         this.settings = next;
         whitelistedWorldCache.clear();
         var activeScheduler = plugin.getSchedulerAdapter();
-        this.runtimeDisabled = activeScheduler != null && activeScheduler.isFolia();
+        this.runtimeDisabled = PlatformDetector.isFolia(activeScheduler);
         if (activeScheduler == null && next.enabled && !runtimeDisabled) {
             plugin.getLogger().warning("[NoLag] FluidFloodProtection scheduler adapter is unavailable; "
                     + "event-based protection stays active without the background maintenance task.");
@@ -216,7 +224,7 @@ public final class FluidFloodProtectionModule implements Listener {
     public void stop() {
         this.stopped = true;
         var scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && scheduler.isFolia()) {
+        if (PlatformDetector.isFolia(scheduler)) {
             stopThreadSafeFallback();
             return;
         }
@@ -228,13 +236,6 @@ public final class FluidFloodProtectionModule implements Listener {
             var handle = scheduler.runGlobal(this::stopNow);
             if (handle != null && !handle.isCancelled()) {
                 return;
-            }
-        }
-        if (plugin.isEnabled()) {
-            try {
-                Bukkit.getScheduler().runTask(plugin, this::stopNow);
-                return;
-            } catch (RuntimeException ignored) {
             }
         }
         stopThreadSafeFallback();
@@ -251,17 +252,13 @@ public final class FluidFloodProtectionModule implements Listener {
         this.stopped = true;
         this.runtimeDisabled = true;
         stopMaintenanceTask();
-        players.clear();
-        worlds.clear();
+        clearAllState();
     }
 
     private void clearAllState() {
         players.clear();
         worlds.clear();
-        if (isPrimaryServerThread()) {
-            worldByInstance.clear();
-            whitelistedWorldCache.clear();
-        }
+        whitelistedWorldCache.clear();
     }
 
     private void startMaintenanceTaskIfNeeded() {
@@ -314,13 +311,21 @@ public final class FluidFloodProtectionModule implements Listener {
     }
 
     public int getLiveZoneCount() {
-        if (stopped || runtimeDisabled) {
+        if (stopped || runtimeDisabled || worlds.isEmpty()) {
             return 0;
         }
-        long now = System.nanoTime();
+        boolean primaryThread = isPrimaryServerThread();
+        long now = primaryThread ? System.nanoTime() : 0L;
         int total = 0;
         for (WorldState state : worlds.values()) {
-            total += state.liveZonesFast(now);
+            if (primaryThread) {
+                int live = state.liveZonesFast(now);
+                state.cachedLiveZones = live;
+                state.liveZoneHint = live;
+                total += live;
+            } else {
+                total += Math.max(0, state.cachedLiveZones);
+            }
         }
         return total;
     }
@@ -342,7 +347,7 @@ public final class FluidFloodProtectionModule implements Listener {
             return new TrimOutcome(false, false, 0);
         }
         var scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && scheduler.isFolia()) {
+        if (PlatformDetector.isFolia(scheduler)) {
             return new TrimOutcome(false, false, 0);
         }
         if (!isPrimaryServerThread()) {
@@ -350,12 +355,6 @@ public final class FluidFloodProtectionModule implements Listener {
             if (scheduler != null) {
                 var handle = scheduler.runGlobal(this::trimCaches);
                 scheduled = handle != null && !handle.isCancelled();
-            } else if (plugin.isEnabled()) {
-                try {
-                    Bukkit.getScheduler().runTask(plugin, this::trimCaches);
-                    scheduled = true;
-                } catch (RuntimeException ignored) {
-                }
             }
             return new TrimOutcome(false, scheduled, 0);
         }
@@ -404,15 +403,19 @@ public final class FluidFloodProtectionModule implements Listener {
             return;
         }
 
-        Block source = event.getBlock();
-        Material sourceType = source.getType();
-        if (!FLUIDS.contains(sourceType)) {
+        if (worlds.isEmpty()) {
             return;
         }
 
+        Block source = event.getBlock();
         World world = source.getWorld();
         WorldState state = lookupWorldState(world);
         if (state == null || state.liveZoneHint == 0 || isWorldWhitelisted(world, cfg)) {
+            return;
+        }
+
+        Material sourceType = source.getType();
+        if (!FLUIDS.contains(sourceType)) {
             return;
         }
 
@@ -443,8 +446,13 @@ public final class FluidFloodProtectionModule implements Listener {
         }
 
         cell.nextAnalysisNanos = now + cfg.flowAnalysisIntervalNanos;
+        boolean netherLava = world.getEnvironment() == World.Environment.NETHER
+                && sourceType == Material.LAVA;
+        int effectiveBurstThreshold = effectiveFlowBurstThreshold(netherLava, cfg.flowBurstThreshold);
+        int effectiveCriticalThreshold = effectiveCriticalFlowBurstThreshold(
+                netherLava, effectiveBurstThreshold, cfg.criticalFlowBurstThreshold);
         int burst = cell.burstCount(now, cfg.flowWindowNanos);
-        if (burst < cfg.flowBurstThreshold) {
+        if (burst < effectiveBurstThreshold) {
             return;
         }
 
@@ -454,7 +462,9 @@ public final class FluidFloodProtectionModule implements Listener {
             if (isTrackBypassed(machine, now, cfg)) {
                 return;
             }
-            machine.noteFlowBurst(now);
+            if (machine.moving || burst >= effectiveCriticalThreshold || machine.dispenserSignals > 0) {
+                machine.noteFlowBurst(now);
+            }
             if (machine.isConfirmedForSuppression(cfg)) {
                 if (tryCancelFluidFlow(event, source, target, "confirmed fluid flood machine")) {
                     cancelledFlows.increment();
@@ -464,7 +474,7 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        if (burst >= cfg.criticalFlowBurstThreshold
+        if (burst >= effectiveCriticalThreshold
                 && cell.sourceSignals(now, cfg.sourceWindowNanos) >= cfg.minimumSourceSignals) {
             if (tryCancelFluidFlow(event, source, target, "critical fluid source burst")) {
                 state.addEmergencyCluster(target.getX(), target.getY(), target.getZ(),
@@ -472,6 +482,17 @@ public final class FluidFloodProtectionModule implements Listener {
                 cancelledFlows.increment();
             }
         }
+    }
+
+    static int effectiveFlowBurstThreshold(boolean netherLava, int baseThreshold) {
+        return netherLava ? Math.max(baseThreshold, baseThreshold * 2) : baseThreshold;
+    }
+
+    static int effectiveCriticalFlowBurstThreshold(boolean netherLava,
+                                                   int effectiveBurstThreshold,
+                                                   int baseCriticalThreshold) {
+        int scaled = netherLava ? Math.max(baseCriticalThreshold, baseCriticalThreshold * 2) : baseCriticalThreshold;
+        return Math.max(effectiveBurstThreshold, scaled);
     }
 
     @EventHandler(priority = EventPriority.HIGH, ignoreCancelled = true)
@@ -489,7 +510,7 @@ public final class FluidFloodProtectionModule implements Listener {
         if (cfg == null || stopped || runtimeDisabled || !cfg.enabled || !cfg.protectFlyingMachineFlood) {
             return;
         }
-        handlePiston(event.getBlock(), event.getDirection().getOppositeFace(), event.getBlocks(), event, cfg);
+        handlePiston(event.getBlock(), event.getDirection(), event.getBlocks(), event, cfg);
     }
 
     private static BlockFace resolvePistonFacing(Block piston, BlockFace fallback) {
@@ -514,7 +535,7 @@ public final class FluidFloodProtectionModule implements Listener {
         }
 
         long now = System.nanoTime();
-        MachineSignature signature = quickInspectMachine(piston, stickyPiston, carriage, movedBlocks);
+        long signature = quickInspectMachineSignature(piston, stickyPiston, carriage, movedBlocks);
         if (!hasMachineHint(signature)) {
             return;
         }
@@ -538,7 +559,7 @@ public final class FluidFloodProtectionModule implements Listener {
                 && tryConsumeInspectionBudget(now, cfg.maxDeepInspectionsPerTick)) {
             deepInspections.increment();
             BlockFace facing = resolvePistonFacing(piston, moveDir);
-            signature = inspectMachine(piston, stickyPiston, facing, movedBlocks,
+            signature = inspectMachineSignature(piston, stickyPiston, facing, movedBlocks,
                     cfg.machineInspectionRadius, cfg.maxInspectionBlocks);
             sigMask = signatureMask(signature, carriage);
             track.nextInspectionNanos = now + cfg.pistonInspectionCooldownNanos;
@@ -609,9 +630,9 @@ public final class FluidFloodProtectionModule implements Listener {
         }
         deepInspections.increment();
         tracker.nextInspectionNanos = now + cfg.machineInspectionCooldownNanos;
-        MachineSignature signature = inspectLocalMachine(
+        long signature = inspectLocalMachineSignature(
                 dispenser, cfg.machineInspectionRadius, cfg.maxInspectionBlocks);
-        if (signature.redstoneSignals < cfg.minimumDispenserRedstoneSignals) {
+        if (signatureRedstoneSignals(signature) < cfg.minimumDispenserRedstoneSignals) {
             tracker.confirmed = false;
             return;
         }
@@ -793,52 +814,30 @@ public final class FluidFloodProtectionModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
-        World world = event.getWorld();
-        worlds.remove(world.getUID());
-        if (isPrimaryServerThread()) {
-            worldByInstance.remove(world);
-            whitelistedWorldCache.remove(world);
-        }
+        UUID worldId = event.getWorld().getUID();
+        worlds.remove(worldId);
+        whitelistedWorldCache.remove(worldId);
     }
 
     private WorldState lookupWorldState(World world) {
-        if (isPrimaryServerThread()) {
-            WorldState cached = worldByInstance.get(world);
-            if (cached != null) {
-                return cached;
-            }
-        }
         return worlds.get(world.getUID());
     }
 
     private WorldState getOrCreateWorldState(World world, Settings cfg) {
-        boolean primary = isPrimaryServerThread();
-        if (primary) {
-            WorldState cached = worldByInstance.get(world);
-            if (cached != null) {
-                return cached;
-            }
-        }
-        WorldState state = worlds.computeIfAbsent(world.getUID(), ignored -> new WorldState(cfg));
-        if (primary) {
-            worldByInstance.put(world, state);
-        }
-        return state;
+        return worlds.computeIfAbsent(world.getUID(), ignored -> new WorldState(cfg));
     }
 
     private boolean isWorldWhitelisted(World world, Settings cfg) {
         if (cfg.whitelistedWorlds.isEmpty()) {
             return false;
         }
-        if (!isPrimaryServerThread()) {
-            return cfg.whitelistedWorlds.contains(world.getName().toLowerCase(Locale.ROOT));
-        }
-        Boolean cached = whitelistedWorldCache.get(world);
+        UUID worldId = world.getUID();
+        Boolean cached = whitelistedWorldCache.get(worldId);
         if (cached != null) {
             return cached;
         }
         boolean whitelisted = cfg.whitelistedWorlds.contains(world.getName().toLowerCase(Locale.ROOT));
-        whitelistedWorldCache.put(world, whitelisted);
+        whitelistedWorldCache.put(worldId, whitelisted);
         return whitelisted;
     }
 
@@ -920,8 +919,8 @@ public final class FluidFloodProtectionModule implements Listener {
                 && nowNanos - lastInspectedNanos < cooldownNanos;
     }
 
-    private MachineSignature quickInspectMachine(Block piston, boolean sticky, boolean slime,
-                                                 List<Block> movedBlocks) {
+    private long quickInspectMachineSignature(Block piston, boolean sticky, boolean slime,
+                                              List<Block> movedBlocks) {
         boolean fluid = false;
         boolean ice = false;
         boolean dispenser = false;
@@ -959,17 +958,18 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        return new MachineSignature(sticky, slime, fluid, ice, dispenser, observer, redstone);
+        return packSignature(sticky, slime, fluid, ice, dispenser, observer, redstone);
     }
 
-    private MachineSignature inspectMachine(Block piston, boolean initialStickyPiston, BlockFace direction,
-                                            List<Block> movedBlocks, int radius, int maxInspectionBlocks) {
+    private long inspectMachineSignature(Block piston, boolean initialStickyPiston, BlockFace direction,
+                                         List<Block> movedBlocks, int radius, int maxInspectionBlocks) {
         World world = piston.getWorld();
         int minHeight = world.getMinHeight();
         int maxHeight = world.getMaxHeight() - 1;
 
         int visitCap = Math.max(16, Math.min(MAX_BOUNDED_INSPECTION_BLOCKS, maxInspectionBlocks));
-        InspectionAccumulator acc = new InspectionAccumulator(visitCap);
+        InspectionAccumulator acc = REUSABLE_INSPECTION.get();
+        acc.reset(visitCap);
         acc.stickyPiston = initialStickyPiston;
         long deadline = System.nanoTime() + INSPECTION_SLICE_NANOS;
 
@@ -1029,10 +1029,10 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        return acc.toSignature();
+        return acc.toPackedSignature();
     }
 
-    private MachineSignature inspectLocalMachine(Block center, int radius, int maxInspectionBlocks) {
+    private long inspectLocalMachineSignature(Block center, int radius, int maxInspectionBlocks) {
         World world = center.getWorld();
         int minHeight = world.getMinHeight();
         int maxHeight = world.getMaxHeight() - 1;
@@ -1041,7 +1041,8 @@ public final class FluidFloodProtectionModule implements Listener {
         int centerZ = center.getZ();
 
         int visitCap = Math.max(16, Math.min(24, maxInspectionBlocks));
-        InspectionAccumulator acc = new InspectionAccumulator(visitCap);
+        InspectionAccumulator acc = REUSABLE_INSPECTION.get();
+        acc.reset(visitCap);
         acc.markVisited(packBlock(centerX, centerY, centerZ));
 
         for (BlockFace face : CARDINAL_FACES) {
@@ -1070,7 +1071,7 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        return acc.toSignature();
+        return acc.toPackedSignature();
     }
 
     static final class InspectionAccumulator {
@@ -1166,8 +1167,8 @@ public final class FluidFloodProtectionModule implements Listener {
             }
         }
 
-        MachineSignature toSignature() {
-            return new MachineSignature(stickyPiston, slimeOrHoney, fluid, ice,
+        long toPackedSignature() {
+            return packSignature(stickyPiston, slimeOrHoney, fluid, ice,
                     dispenser, observer, redstoneSignals);
         }
     }
@@ -1242,25 +1243,36 @@ public final class FluidFloodProtectionModule implements Listener {
         }
     }
 
-    private static int signatureMask(MachineSignature signature, boolean carriage) {
+    static long packSignature(boolean stickyPiston, boolean slimeOrHoney, boolean fluid,
+                              boolean ice, boolean dispenserOrDropper, boolean observer,
+                              int redstoneSignals) {
+        long flags = 0L;
+        if (stickyPiston) flags |= SIG_STICKY;
+        if (slimeOrHoney) flags |= SIG_SLIME;
+        if (fluid) flags |= SIG_FLUID;
+        if (ice) flags |= SIG_ICE;
+        if (dispenserOrDropper) flags |= SIG_DISPENSER;
+        if (observer) flags |= SIG_OBSERVER;
+        return flags | (((long) Math.max(0, redstoneSignals)) << 32);
+    }
+
+    static int signatureRedstoneSignals(long packedSignature) {
+        return (int) (packedSignature >>> 32);
+    }
+
+    static int signatureMask(long packedSignature, boolean carriage) {
         int mask = 0;
-        if (signature.stickyPiston) mask |= 1;
-        if (signature.observer) mask |= 2;
-        if (signature.slimeOrHoney || carriage) mask |= 4;
-        if (signature.fluid) mask |= 8;
-        if (signature.ice) mask |= 16;
-        if (signature.dispenserOrDropper) mask |= 32;
+        if ((packedSignature & SIG_STICKY) != 0L) mask |= 1;
+        if ((packedSignature & SIG_OBSERVER) != 0L) mask |= 2;
+        if ((packedSignature & SIG_SLIME) != 0L || carriage) mask |= 4;
+        if ((packedSignature & SIG_FLUID) != 0L) mask |= 8;
+        if ((packedSignature & SIG_ICE) != 0L) mask |= 16;
+        if ((packedSignature & SIG_DISPENSER) != 0L) mask |= 32;
         return mask;
     }
 
-    private static boolean hasMachineHint(MachineSignature signature) {
-        return signature.stickyPiston
-                || signature.slimeOrHoney
-                || signature.observer
-                || signature.fluid
-                || signature.ice
-                || signature.dispenserOrDropper
-                || signature.redstoneSignals > 0;
+    static boolean hasMachineHint(long packedSignature) {
+        return (packedSignature & SIG_HINT_MASK) != 0L || signatureRedstoneSignals(packedSignature) > 0;
     }
 
     private static boolean containsCarriage(List<Block> blocks) {
@@ -1310,9 +1322,7 @@ public final class FluidFloodProtectionModule implements Listener {
                 WorldState state = entry.getValue();
                 state.trim(now, cfg, fullSweep);
                 if (state.isEmpty(now, fullSweep)) {
-                    UUID worldId = entry.getKey();
                     worldIterator.remove();
-                    worldByInstance.entrySet().removeIf(w -> w.getValue() == state || w.getKey().getUID().equals(worldId));
                 }
             }
         } catch (RuntimeException failure) {
@@ -2004,6 +2014,15 @@ public final class FluidFloodProtectionModule implements Listener {
 
         void observe(int pistonX, int pistonY, int pistonZ, BlockFace direction, int sigMask,
                      MachineSignature signature, boolean carriageMoved, long now, long pulseWindowNanos) {
+            observe(pistonX, pistonY, pistonZ, direction, sigMask,
+                    packSignature(signature.stickyPiston, signature.slimeOrHoney, signature.fluid,
+                            signature.ice, signature.dispenserOrDropper, signature.observer,
+                            signature.redstoneSignals),
+                    carriageMoved, now, pulseWindowNanos);
+        }
+
+        void observe(int pistonX, int pistonY, int pistonZ, BlockFace direction, int sigMask,
+                     long packedSignature, boolean carriageMoved, long now, long pulseWindowNanos) {
             if (now - lastActivityNanos() > pulseWindowNanos) {
                 pistonPulses = 0;
                 stickySignals = 0;
@@ -2054,13 +2073,13 @@ public final class FluidFloodProtectionModule implements Listener {
             this.lastPulseNanos = now;
             this.pistonPulses++;
 
-            if (signature.stickyPiston) stickySignals++;
-            if (signature.observer) observerSignals++;
-            if (signature.slimeOrHoney || carriageMoved) carriageSignals++;
-            if (signature.fluid) fluidSignals++;
-            if (signature.ice) iceSignals++;
-            if (signature.dispenserOrDropper) dispenserSignals++;
-            redstoneSignals += Math.min(6, signature.redstoneSignals);
+            if ((packedSignature & SIG_STICKY) != 0L) stickySignals++;
+            if ((packedSignature & SIG_OBSERVER) != 0L) observerSignals++;
+            if ((packedSignature & SIG_SLIME) != 0L || carriageMoved) carriageSignals++;
+            if ((packedSignature & SIG_FLUID) != 0L) fluidSignals++;
+            if ((packedSignature & SIG_ICE) != 0L) iceSignals++;
+            if ((packedSignature & SIG_DISPENSER) != 0L) dispenserSignals++;
+            redstoneSignals += Math.min(6, signatureRedstoneSignals(packedSignature));
         }
 
         void noteFlowBurst(long now) {
@@ -2100,24 +2119,33 @@ public final class FluidFloodProtectionModule implements Listener {
             if (pistonPulses < cfg.machineMinPulses || !hasFluidEvidence) {
                 return false;
             }
+            if (!moving
+                    && flowBurstSignals < cfg.flowBurstSignalCount
+                    && playerSourceSignals < cfg.playerSourceSignalCount) {
+                return false;
+            }
             int conf = confidence(cfg);
+            if (conf < cfg.machineBreakConfidence) {
+                return false;
+            }
             if (carriageSignals > 0
                     && stickySignals > 0
+                    && (moving || (flowBurstSignals >= cfg.flowBurstSignalCount
+                    && playerSourceSignals >= cfg.playerSourceSignalCount))
                     && (observerSignals > 0 || flowBurstSignals > 0 || dispenserSignals > 0)) {
-                return conf >= cfg.machineBreakConfidence;
+                return true;
             }
             if (carriageSignals > 0
                     && observerSignals > 0
-                    && (flowBurstSignals > 0 || fluidSignals > 0 || iceSignals > 0 || dispenserSignals > 0)) {
-                return conf >= Math.max(10, cfg.machineBreakConfidence - 1);
+                    && moving
+                    && (flowBurstSignals > 0 || iceSignals > 0 || dispenserSignals > 0)) {
+                return true;
             }
-            if (dispenserSignals > 0
+            return dispenserSignals > 0
                     && observerSignals > 0
                     && redstoneSignals > 0
-                    && (flowBurstSignals > 0 || fluidSignals > 0)) {
-                return conf >= Math.max(10, cfg.machineBreakConfidence - 2);
-            }
-            return false;
+                    && (moving || (flowBurstSignals >= cfg.flowBurstSignalCount
+                    && dispenserSignals >= cfg.machineMinPulses));
         }
 
         double distanceSquared(int px, int py, int pz) {
@@ -2313,11 +2341,12 @@ public final class FluidFloodProtectionModule implements Listener {
             maxEmergencyZoneChunks = clamp(cfg.getInt(base + "max-emergency-zone-chunks", 1024), 64, 8192);
             maxWatchZoneChunks = clamp(cfg.getInt(base + "max-watch-zone-chunks", 2048), 64, 16384);
             machineMinPulses = clamp(cfg.getInt(base + "machine-min-pulses", 3), 2, 8);
-            machineBreakConfidence = clamp(cfg.getInt(base + "machine-break-confidence", 14), 10, 20);
+            machineBreakConfidence = clamp(cfg.getInt(base + "machine-break-confidence", 16), 10, 22);
             emergencyChunkRadius = clamp(cfg.getInt(base + "emergency-chunk-radius", 1), 0, 2);
-            flowBurstThreshold = clamp(cfg.getInt(base + "flow-burst-threshold", 48), 16, 256);
-            criticalFlowBurstThreshold = Math.max(flowBurstThreshold, clamp(cfg.getInt(base + "critical-flow-burst-threshold", 96), 24, 512));
-            minimumSourceSignals = clamp(cfg.getInt(base + "minimum-source-signals", 8), 2, 64);
+            flowBurstThreshold = clamp(cfg.getInt(base + "flow-burst-threshold", 128), 16, 512);
+            criticalFlowBurstThreshold = Math.max(flowBurstThreshold,
+                    clamp(cfg.getInt(base + "critical-flow-burst-threshold", 256), 32, 1024));
+            minimumSourceSignals = clamp(cfg.getInt(base + "minimum-source-signals", 16), 2, 128);
             playerSourceBurstThreshold = clamp(cfg.getInt(base + "player-source-burst-threshold", 12), 4, 64);
             criticalSourceBurstThreshold = Math.max(playerSourceBurstThreshold,
                     clamp(cfg.getInt(base + "critical-source-burst-threshold", 20), 6, 96));
@@ -2325,7 +2354,7 @@ public final class FluidFloodProtectionModule implements Listener {
             sourceCompactRadiusBlocks = clamp(cfg.getInt(base + "source-compact-radius-blocks", 4), 2, 8);
             minimumDispenserRedstoneSignals = clamp(cfg.getInt(base + "minimum-dispenser-redstone-signals", 1), 1, 8);
             dispenserMaxPulses = clamp(cfg.getInt(base + "dispenser-max-pulses", 10), 6, 32);
-            flowBurstSignalCount = clamp(cfg.getInt(base + "flow-burst-signal-count", 3), 1, 16);
+            flowBurstSignalCount = clamp(cfg.getInt(base + "flow-burst-signal-count", 4), 1, 16);
             playerSourceSignalCount = clamp(cfg.getInt(base + "player-source-signal-count", 2), 1, 16);
 
             flowAnalysisIntervalNanos = millis(cfg.getLong(base + "flow-analysis-interval-ms", 200L), 50L, 1_000L);
@@ -2344,6 +2373,60 @@ public final class FluidFloodProtectionModule implements Listener {
             dispenserWindowNanos = millis(cfg.getLong(base + "dispenser-window-ms", 1_200L), 250L, 5_000L);
             dispenserTtlNanos = millis(cfg.getLong(base + "dispenser-ttl-ms", 10_000L), 2_000L, 60_000L);
             playerStateTtlNanos = millis(cfg.getLong(base + "player-state-expire-ms", 90_000L), 10_000L, 600_000L);
+        }
+
+        Settings(int machineMinPulses, int machineBreakConfidence, int flowBurstSignalCount,
+                 int playerSourceSignalCount, int flowBurstThreshold, int criticalFlowBurstThreshold,
+                 int minimumSourceSignals) {
+            this.enabled = true;
+            this.protectFlow = true;
+            this.protectIce = true;
+            this.protectDispenserFlood = true;
+            this.protectFlyingMachineFlood = true;
+            this.logViolations = false;
+            this.playerMessages = false;
+            this.bypassPermission = "nolag.flood.bypass";
+            this.whitelistedWorlds = Set.of();
+            this.severeViolationComponent = Component.empty();
+            this.machineNeutralizedComponent = Component.empty();
+            this.maxFlowCellsPerWorld = 128;
+            this.machineInspectionRadius = 2;
+            this.maxInspectionBlocks = 96;
+            this.maxDeepInspectionsPerTick = 4;
+            this.machineTrackRadiusBlocks = 10;
+            this.maxMachineTracks = 48;
+            this.maxDispenserTracks = 4096;
+            this.maxEmergencyZoneChunks = 1024;
+            this.maxWatchZoneChunks = 2048;
+            this.machineMinPulses = machineMinPulses;
+            this.machineBreakConfidence = machineBreakConfidence;
+            this.emergencyChunkRadius = 1;
+            this.flowBurstThreshold = flowBurstThreshold;
+            this.criticalFlowBurstThreshold = criticalFlowBurstThreshold;
+            this.minimumSourceSignals = minimumSourceSignals;
+            this.playerSourceBurstThreshold = 12;
+            this.criticalSourceBurstThreshold = 20;
+            this.compactSourceThreshold = 8;
+            this.sourceCompactRadiusBlocks = 4;
+            this.minimumDispenserRedstoneSignals = 1;
+            this.dispenserMaxPulses = 10;
+            this.flowBurstSignalCount = flowBurstSignalCount;
+            this.playerSourceSignalCount = playerSourceSignalCount;
+            this.flowAnalysisIntervalNanos = 200L * NANO_PER_MILLI;
+            this.flowWindowNanos = 1_000L * NANO_PER_MILLI;
+            this.flowCellTtlNanos = 6_000L * NANO_PER_MILLI;
+            this.machinePulseWindowNanos = 1_800L * NANO_PER_MILLI;
+            this.pistonInspectionCooldownNanos = 1_500L * NANO_PER_MILLI;
+            this.machineInspectionCooldownNanos = 250L * NANO_PER_MILLI;
+            this.machineTrackTtlNanos = 4_000L * NANO_PER_MILLI;
+            this.machineNeutralizeCooldownNanos = 5_000L * NANO_PER_MILLI;
+            this.emergencyThrottleNanos = 3_500L * NANO_PER_MILLI;
+            this.emergencyMaxLifetimeNanos = 14_000L * NANO_PER_MILLI;
+            this.watchWindowNanos = 6_000L * NANO_PER_MILLI;
+            this.sourceWindowNanos = 2_500L * NANO_PER_MILLI;
+            this.dispenserWindowNanos = 1_200L * NANO_PER_MILLI;
+            this.dispenserTtlNanos = 10_000L * NANO_PER_MILLI;
+            this.playerStateTtlNanos = 90_000L * NANO_PER_MILLI;
         }
 
         static Settings load(NoLag plugin) {

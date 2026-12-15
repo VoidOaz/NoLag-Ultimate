@@ -28,6 +28,25 @@ final class TNTChunkState {
         overflow++;
     }
 
+    boolean decrementOverflow() {
+        if (overflow > 0) {
+            overflow--;
+            return true;
+        }
+        return false;
+    }
+
+    void capOverflowTo(int maxOverflow) {
+        int safeMax = Math.max(0, maxOverflow);
+        if (overflow > safeMax) {
+            overflow = safeMax;
+        }
+    }
+
+    int overflow() {
+        return overflow;
+    }
+
     Set<UUID> entities() {
         return entities;
     }

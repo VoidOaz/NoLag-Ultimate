@@ -78,7 +78,8 @@ public final class RamFixerModule implements Listener {
     private final Map<ChunkKey, PendingUnload> pendingUnloadSweeps = new ConcurrentHashMap<>();
     private final List<GcListenerRegistration> gcListeners = new CopyOnWriteArrayList<>();
 
-    private volatile Iterator<TrackedChunk> chunkScanCursor = Collections.emptyIterator();
+    private Iterator<TrackedChunk> chunkScanCursor = Collections.emptyIterator();
+    private long activeFoliaCursorSweepId = -1L;
 
     private final AtomicBoolean sweepRunning = new AtomicBoolean();
     private final AtomicLong totalCacheEntriesRemoved = new AtomicLong();
@@ -111,6 +112,7 @@ public final class RamFixerModule implements Listener {
     private volatile RamFixResult lastResult;
     private volatile boolean debugMode;
     private volatile boolean shutdown;
+    private volatile boolean listenerRegistered;
 
     public RamFixerModule(NoLag plugin) {
         this.plugin = plugin;
@@ -124,12 +126,15 @@ public final class RamFixerModule implements Listener {
         long previousInterval = monitorIntervalTicks;
         loadConfiguration();
 
-        if (!enabled) {
+        if (!enabled || scheduler == null) {
+            unregisterListener();
             cancelMonitorTask();
             unregisterGcListeners();
             clearRuntimeState();
         } else if ((!wasRunning || previousInterval != monitorIntervalTicks) && !shutdown) {
             start();
+        } else if (!listenerRegistered && !shutdown) {
+            ensureListenerRegistered();
         }
     }
 
@@ -171,13 +176,17 @@ public final class RamFixerModule implements Listener {
         unregisterGcListeners();
         clearRuntimeState();
         shutdown = false;
-        if (!enabled) {
+        if (!enabled || scheduler == null) {
+            unregisterListener();
             lastSnapshot = getSnapshot();
             pressureTier = lastSnapshot.pressure();
-            plugin.getLogger().info("[RamFixer] Disabled by configuration.");
+            if (!enabled) {
+                plugin.getLogger().info("[RamFixer] Disabled by configuration.");
+            }
             return;
         }
 
+        ensureListenerRegistered();
         registerGcListeners();
 
         Runnable bootstrapWorldState = () -> {
@@ -185,12 +194,12 @@ public final class RamFixerModule implements Listener {
                 return;
             }
             captureLoadedWorldSpawns();
-            if (scheduler.isFolia()) {
+            if (isFolia()) {
                 startIncrementalSeed();
             }
         };
 
-        if (scheduler.isFolia() || !Bukkit.isPrimaryThread()) {
+        if (isFolia() || !Bukkit.isPrimaryThread()) {
             TaskHandle spawnTask = scheduler.runGlobal(bootstrapWorldState);
             if (spawnTask == null || spawnTask.isCancelled()) {
                 plugin.getLogger().warning("[RamFixer] Could not snapshot world spawn metadata; chunk unloads will remain protected until it is available.");
@@ -210,18 +219,36 @@ public final class RamFixerModule implements Listener {
         }
 
         plugin.getLogger().info("[RamFixer] Background monitor active; platform="
-                + (scheduler.isFolia() ? "Folia region-safe" : "Paper synchronous")
+                + (isFolia() ? "Folia region-safe" : "Paper synchronous")
                 + ", monitorInterval=" + (monitorIntervalTicks / 20L) + "s"
                 + ", cacheInterval=" + (cacheCleanupIntervalNanos / 1_000_000_000L) + "s"
-                + ", chunkTracking=" + (scheduler.isFolia() ? "event-indexed" : "on-demand Paper scan") + ".");
+                + ", chunkTracking=" + (isFolia() ? "event-indexed" : "on-demand Paper scan") + ".");
     }
 
     public synchronized void stop() {
         shutdown = true;
-        HandlerList.unregisterAll(this);
+        unregisterListener();
         cancelMonitorTask();
         unregisterGcListeners();
         clearRuntimeState();
+    }
+
+    private boolean isFolia() {
+        return scheduler != null && scheduler.isFolia();
+    }
+
+    private void unregisterListener() {
+        HandlerList.unregisterAll((Listener) this);
+        listenerRegistered = false;
+    }
+
+    private void ensureListenerRegistered() {
+        if (Bukkit.getServer() == null || !plugin.isEnabled()) {
+            return;
+        }
+        HandlerList.unregisterAll((Listener) this);
+        Bukkit.getPluginManager().registerEvents(this, plugin);
+        listenerRegistered = true;
     }
 
     private void registerGcListeners() {
@@ -293,7 +320,7 @@ public final class RamFixerModule implements Listener {
                 oldOrTotalAfter = sumHeap;
                 countedOldGen = sumHeap > 0L;
             }
-            if (countedOldGen && (!minorOnly || postGcObservedUsedBytes < 0L)) {
+            if (countedOldGen) {
                 postGcObservedUsedBytes = oldOrTotalAfter;
             }
         } catch (RuntimeException ignored) {
@@ -326,6 +353,7 @@ public final class RamFixerModule implements Listener {
         worldSpawnChunks.clear();
         synchronized (scanCursorLock) {
             chunkScanCursor = Collections.emptyIterator();
+            activeFoliaCursorSweepId = -1L;
         }
     }
 
@@ -354,6 +382,9 @@ public final class RamFixerModule implements Listener {
     }
 
     private void startIncrementalSeed() {
+        if (scheduler == null) {
+            return;
+        }
         pendingSeedChunks.clear();
         Set<ChunkKey> queued = new HashSet<>();
         for (World world : Bukkit.getWorlds()) {
@@ -429,7 +460,7 @@ public final class RamFixerModule implements Listener {
             if (world == null) {
                 continue;
             }
-            if (scheduler.isFolia()) {
+            if (isFolia()) {
                 Location anchor = new Location(world, (key.x << 4) + 8.0D, 0.0D, (key.z << 4) + 8.0D);
                 scheduler.runRegion(anchor, () -> {
                     if (!shutdown && enabled && world.isChunkLoaded(key.x, key.z)) {
@@ -453,6 +484,10 @@ public final class RamFixerModule implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onChunkLoad(ChunkLoadEvent event) {
         if (shutdown || !enabled) return;
+        boolean folia = isFolia();
+        if (!folia && pendingUnloadSweeps.isEmpty() && idleObservedAtNanos.isEmpty()) {
+            return;
+        }
         Chunk chunk = event.getChunk();
         World world = chunk.getWorld();
         ChunkKey key = new ChunkKey(world.getUID(), chunk.getX(), chunk.getZ());
@@ -463,7 +498,7 @@ public final class RamFixerModule implements Listener {
             idleObservedAtNanos.remove(key);
         }
 
-        if (scheduler.isFolia()) {
+        if (folia) {
             TrackedChunk entry = new TrackedChunk(world.getUID(), world.getName(), chunk.getX(), chunk.getZ(),
                     System.nanoTime());
             upsertTrackedChunk(key, entry);
@@ -495,22 +530,27 @@ public final class RamFixerModule implements Listener {
         PendingUnload pending = pendingUnloadSweeps.remove(key);
         if (pending != null) {
             totalChunksUnloaded.incrementAndGet();
-            int updatedCount = pending.sweep.chunksActuallyUnloaded.incrementAndGet();
-            if (pending.sweep.finished.get() && lastCompletedSweep == pending.sweep) {
-                RamFixResult previous = lastResult;
-                if (previous != null) {
-                    lastResult = new RamFixResult(
-                            previous.heapBeforeMb(),
-                            previous.heapAfterMb(),
-                            previous.heapMaxMb(),
-                            previous.percentBefore(),
-                            previous.percentAfter(),
-                            previous.heapDeltaMb(),
-                            previous.cacheEntriesRemoved(),
-                            previous.chunkUnloadRequests(),
-                            updatedCount,
-                            previous.durationMs()
-                    );
+            pending.sweep.chunksActuallyUnloaded.incrementAndGet();
+            synchronized (pending.sweep) {
+                if (pending.sweep.finished.get() && lastCompletedSweep == pending.sweep) {
+                    RamFixResult previous = lastResult;
+                    if (previous != null) {
+                        int updatedCount = Math.max(
+                                previous.chunksActuallyUnloaded(),
+                                pending.sweep.chunksActuallyUnloaded.get());
+                        lastResult = new RamFixResult(
+                                previous.heapBeforeMb(),
+                                previous.heapAfterMb(),
+                                previous.heapMaxMb(),
+                                previous.percentBefore(),
+                                previous.percentAfter(),
+                                previous.heapDeltaMb(),
+                                previous.cacheEntriesRemoved(),
+                                previous.chunkUnloadRequests(),
+                                updatedCount,
+                                previous.durationMs()
+                        );
+                    }
                 }
             }
         }
@@ -518,9 +558,14 @@ public final class RamFixerModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onWorldLoad(WorldLoadEvent event) {
+        if (shutdown || !enabled) {
+            return;
+        }
         World world = event.getWorld();
-        if (scheduler.isFolia() || !Bukkit.isPrimaryThread()) {
-            scheduler.runGlobal(() -> captureWorldSpawn(world));
+        if (isFolia() || !Bukkit.isPrimaryThread()) {
+            if (scheduler != null) {
+                scheduler.runGlobal(() -> captureWorldSpawn(world));
+            }
         } else {
             captureWorldSpawn(world);
         }
@@ -532,8 +577,10 @@ public final class RamFixerModule implements Listener {
             return;
         }
         World world = event.getWorld();
-        if (scheduler.isFolia() || !Bukkit.isPrimaryThread()) {
-            scheduler.runGlobal(() -> captureWorldSpawn(world));
+        if (isFolia() || !Bukkit.isPrimaryThread()) {
+            if (scheduler != null) {
+                scheduler.runGlobal(() -> captureWorldSpawn(world));
+            }
         } else {
             captureWorldSpawn(world);
         }
@@ -541,6 +588,9 @@ public final class RamFixerModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onWorldUnload(WorldUnloadEvent event) {
+        if (shutdown || !enabled) {
+            return;
+        }
         UUID worldId = event.getWorld().getUID();
         trackedChunks.keySet().removeIf(key -> key.worldId.equals(worldId));
         idleObservedAtNanos.keySet().removeIf(key -> key.worldId.equals(worldId));
@@ -555,7 +605,7 @@ public final class RamFixerModule implements Listener {
     }
 
     private void heartbeatAsync() {
-        if (!enabled || shutdown
+        if (!enabled || shutdown || scheduler == null
                 || (plugin.getWorldModule() != null && plugin.getWorldModule().shouldPauseBackgroundWork())) {
             return;
         }
@@ -590,7 +640,7 @@ public final class RamFixerModule implements Listener {
                                             boolean aggressiveTrim,
                                             boolean inspectChunks,
                                             MemorySnapshot before) {
-        if (!enabled || shutdown || !sweepRunning.compareAndSet(false, true)) return;
+        if (!enabled || shutdown || scheduler == null || !sweepRunning.compareAndSet(false, true)) return;
 
         Sweep sweep = new Sweep(trimCaches, aggressiveTrim, inspectChunks, before);
         activeSweep = sweep;
@@ -646,7 +696,7 @@ public final class RamFixerModule implements Listener {
 
             if (sweep.inspectChunks) {
                 totalChunkInspectionPasses.incrementAndGet();
-                if (!scheduler.isFolia()) {
+                if (!isFolia()) {
                     preparePaperChunkSweepQueue();
                 }
                 if (sweep.trimCaches) {
@@ -673,7 +723,7 @@ public final class RamFixerModule implements Listener {
 
     private int trimSafeCaches(boolean aggressive) {
         int removed = plugin.trimModuleCaches();
-        if (aggressive && !scheduler.isFolia()) {
+        if (aggressive && !isFolia()) {
             removed += trimIdleMarkers();
         }
         return removed;
@@ -715,7 +765,7 @@ public final class RamFixerModule implements Listener {
     }
 
     private void scheduleNextChunkSlice(Sweep sweep) {
-        if (shutdown || !enabled || sweep.finished.get() || activeSweep != sweep) {
+        if (shutdown || !enabled || scheduler == null || sweep.finished.get() || activeSweep != sweep) {
             sweep.dispatchComplete.set(true);
             maybeScheduleFinish(sweep);
             return;
@@ -738,7 +788,7 @@ public final class RamFixerModule implements Listener {
             return;
         }
 
-        if (!scheduler.isFolia()) {
+        if (!isFolia()) {
             runPaperChunkSlice(sweep);
             return;
         }
@@ -761,7 +811,7 @@ public final class RamFixerModule implements Listener {
         long now = System.nanoTime();
 
         while (scannedThisSlice < sliceScanLimit && dispatchedThisSlice < sliceCheckLimit) {
-            TrackedChunk tracked = nextTrackedChunk();
+            TrackedChunk tracked = nextTrackedChunk(sweep.id);
             if (tracked == null) {
                 exhaustedCursor = true;
                 break;
@@ -856,12 +906,26 @@ public final class RamFixerModule implements Listener {
         return Math.min(remainingBudget, perTickLimit);
     }
 
-    private TrackedChunk nextTrackedChunk() {
+    private TrackedChunk nextTrackedChunk(long sweepId) {
         synchronized (scanCursorLock) {
-            if (!chunkScanCursor.hasNext()) {
+            if (activeFoliaCursorSweepId != sweepId) {
+                activeFoliaCursorSweepId = sweepId;
                 chunkScanCursor = trackedChunks.values().iterator();
             }
-            return chunkScanCursor.hasNext() ? chunkScanCursor.next() : null;
+            if (!chunkScanCursor.hasNext()) {
+                chunkScanCursor = Collections.emptyIterator();
+                return null;
+            }
+            return chunkScanCursor.next();
+        }
+    }
+
+    private void clearFoliaCursorForSweep(long sweepId) {
+        synchronized (scanCursorLock) {
+            if (activeFoliaCursorSweepId == sweepId) {
+                chunkScanCursor = Collections.emptyIterator();
+                activeFoliaCursorSweepId = -1L;
+            }
         }
     }
 
@@ -982,6 +1046,10 @@ public final class RamFixerModule implements Listener {
             return;
         }
 
+        if (scheduler == null) {
+            finishSweep(sweep);
+            return;
+        }
         TaskHandle reportTask = scheduler.runGlobalLater(() -> finishSweep(sweep), 40L);
         if (reportTask == null || reportTask.isCancelled()) {
             finishSweep(sweep);
@@ -995,6 +1063,7 @@ public final class RamFixerModule implements Listener {
         if (sliceTask != null && !sliceTask.isCancelled()) {
             sliceTask.cancel();
         }
+        clearFoliaCursorForSweep(sweep.id);
         TaskHandle watchdog = sweep.watchdogTask;
         sweep.watchdogTask = null;
         if (watchdog != null && !watchdog.isCancelled()) {
@@ -1002,7 +1071,7 @@ public final class RamFixerModule implements Listener {
         }
 
         Runnable finalizeAsync = () -> recordSweepResult(sweep, getSnapshot());
-        TaskHandle asyncHandle = scheduler.runAsync(finalizeAsync);
+        TaskHandle asyncHandle = scheduler == null ? null : scheduler.runAsync(finalizeAsync);
         if (asyncHandle == null || asyncHandle.isCancelled()) {
             finalizeAsync.run();
         }
@@ -1011,21 +1080,22 @@ public final class RamFixerModule implements Listener {
     private void recordSweepResult(Sweep sweep, MemorySnapshot after) {
         double heapDelta = (after.heapUsedBytes() - sweep.before.heapUsedBytes()) / (double) MIB;
         long durationMs = Math.max(0L, (System.nanoTime() - sweep.startedAtNanos) / 1_000_000L);
-        RamFixResult result = new RamFixResult(
-                sweep.before.heapUsedMb(),
-                after.heapUsedMb(),
-                after.heapMaxMb(),
-                sweep.before.heapUsagePercent(),
-                after.heapUsagePercent(),
-                heapDelta,
-                sweep.cacheEntriesRemoved.get(),
-                sweep.chunkUnloadRequests.get(),
-                sweep.chunksActuallyUnloaded.get(),
-                durationMs
-        );
-
-        lastCompletedSweep = sweep;
-        lastResult = result;
+        synchronized (sweep) {
+            RamFixResult result = new RamFixResult(
+                    sweep.before.heapUsedMb(),
+                    after.heapUsedMb(),
+                    after.heapMaxMb(),
+                    sweep.before.heapUsagePercent(),
+                    after.heapUsagePercent(),
+                    heapDelta,
+                    sweep.cacheEntriesRemoved.get(),
+                    sweep.chunkUnloadRequests.get(),
+                    sweep.chunksActuallyUnloaded.get(),
+                    durationMs
+            );
+            lastCompletedSweep = sweep;
+            lastResult = result;
+        }
         lastSnapshot = after;
         pressureTier = after.pressure();
         if (activeSweep == sweep) {
@@ -1209,7 +1279,7 @@ public final class RamFixerModule implements Listener {
     }
 
     public int getTrackedChunkCount() {
-        return scheduler.isFolia() ? trackedChunks.size() : idleObservedAtNanos.size();
+        return isFolia() ? trackedChunks.size() : idleObservedAtNanos.size();
     }
 
     public RamFixResult getLastResult() {

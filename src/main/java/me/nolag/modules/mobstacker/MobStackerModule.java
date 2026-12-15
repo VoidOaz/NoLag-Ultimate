@@ -6,6 +6,7 @@ import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
+import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -61,6 +62,7 @@ public final class MobStackerModule implements Listener {
 
     private static final long PAUSE_RETRY_TICKS = 40L;
     private static final long SLICE_YIELD_TICKS = 2L;
+    private static final long CHUNK_SNAPSHOT_TTL_NANOS = 30_000_000_000L;
     private static final EquipmentSlot[] PROTECTED_EQUIPMENT_SLOTS = {
             EquipmentSlot.HEAD,
             EquipmentSlot.CHEST,
@@ -88,7 +90,8 @@ public final class MobStackerModule implements Listener {
     private int chunkCursorIndex;
     private int entityCursorOffset;
     private UUID cachedWorldId;
-    private Chunk[] cachedWorldChunks;
+    private long[] cachedWorldChunkKeys;
+    private long cachedWorldSnapshotNanos;
     private UUID activeChunkWorldId;
     private int activeChunkX = Integer.MIN_VALUE;
     private int activeChunkZ = Integer.MIN_VALUE;
@@ -159,7 +162,8 @@ public final class MobStackerModule implements Listener {
 
     private void clearChunkSnapshot() {
         cachedWorldId = null;
-        cachedWorldChunks = null;
+        cachedWorldChunkKeys = null;
+        cachedWorldSnapshotNanos = 0L;
         clearActiveChunkSnapshot();
     }
 
@@ -172,13 +176,44 @@ public final class MobStackerModule implements Listener {
         activeChunkMergedIds.clear();
     }
 
-    private Chunk[] getLoadedChunksCached(World world) {
+    private long[] getLoadedChunkKeysCached(World world, long nowNanos) {
         UUID worldId = world.getUID();
-        if (cachedWorldChunks == null || !worldId.equals(cachedWorldId)) {
+        if (cachedWorldChunkKeys == null
+                || !worldId.equals(cachedWorldId)
+                || nowNanos - cachedWorldSnapshotNanos >= CHUNK_SNAPSHOT_TTL_NANOS
+                || nowNanos < cachedWorldSnapshotNanos) {
             cachedWorldId = worldId;
-            cachedWorldChunks = world.getLoadedChunks();
+            cachedWorldChunkKeys = toPackedChunkKeys(world.getLoadedChunks());
+            cachedWorldSnapshotNanos = nowNanos;
+            if (chunkCursorIndex > cachedWorldChunkKeys.length) {
+                chunkCursorIndex = cachedWorldChunkKeys.length;
+            }
         }
-        return cachedWorldChunks;
+        return cachedWorldChunkKeys;
+    }
+
+    static long[] toPackedChunkKeys(Chunk[] chunks) {
+        if (chunks == null || chunks.length == 0) {
+            return new long[0];
+        }
+        long[] keys = new long[chunks.length];
+        for (int i = 0; i < chunks.length; i++) {
+            Chunk chunk = chunks[i];
+            keys[i] = packChunkKey(chunk.getX(), chunk.getZ());
+        }
+        return keys;
+    }
+
+    static long packChunkKey(int chunkX, int chunkZ) {
+        return (((long) chunkX) << 32) | (chunkZ & 0xFFFFFFFFL);
+    }
+
+    static int unpackChunkX(long packedKey) {
+        return (int) (packedKey >> 32);
+    }
+
+    static int unpackChunkZ(long packedKey) {
+        return (int) packedKey;
     }
 
     private synchronized void cancelScanTask() {
@@ -224,14 +259,21 @@ public final class MobStackerModule implements Listener {
         boolean hasMoreWork = false;
         while (worldCursorIndex < worlds.size()) {
             World world = worlds.get(worldCursorIndex);
-            Chunk[] chunks = getLoadedChunksCached(world);
-            while (chunkCursorIndex < chunks.length) {
-                Chunk chunk = chunks[chunkCursorIndex];
-                if (chunk.isLoaded()) {
-                    boolean finishedChunk = processChunkEntities(chunk, started);
-                    if (!finishedChunk) {
-                        hasMoreWork = true;
-                        break;
+            long[] chunkKeys = getLoadedChunkKeysCached(world, started);
+            while (chunkCursorIndex < chunkKeys.length) {
+                long packedKey = chunkKeys[chunkCursorIndex];
+                int chunkX = unpackChunkX(packedKey);
+                int chunkZ = unpackChunkZ(packedKey);
+                if (world.isChunkLoaded(chunkX, chunkZ)) {
+                    Chunk chunk = world.getChunkAt(chunkX, chunkZ);
+                    if (chunk.isEntitiesLoaded()) {
+                        boolean finishedChunk = processChunkEntities(chunk, started);
+                        if (!finishedChunk) {
+                            hasMoreWork = true;
+                            break;
+                        }
+                    } else {
+                        clearActiveChunkSnapshot();
                     }
                 } else {
                     clearActiveChunkSnapshot();
@@ -240,24 +282,29 @@ public final class MobStackerModule implements Listener {
                 entityCursorOffset = 0;
                 clearActiveChunkSnapshot();
                 if (System.nanoTime() - started >= sliceBudgetNanos) {
-                    hasMoreWork = chunkCursorIndex < chunks.length || worldCursorIndex + 1 < worlds.size();
                     break;
                 }
             }
 
-            if (hasMoreWork || System.nanoTime() - started >= sliceBudgetNanos) {
-                if (chunkCursorIndex < chunks.length || worldCursorIndex + 1 < worlds.size()) {
-                    hasMoreWork = true;
-                }
+            if (hasMoreWork) {
                 break;
             }
-            worldCursorIndex++;
-            chunkCursorIndex = 0;
-            entityCursorOffset = 0;
-            clearChunkSnapshot();
+            ScanCursorStep step = advanceCursorAfterSlice(
+                    worldCursorIndex, chunkCursorIndex, chunkKeys.length, worlds.size(),
+                    System.nanoTime() - started >= sliceBudgetNanos);
+            if (step.finishedWorld()) {
+                worldCursorIndex = step.nextWorldCursor();
+                chunkCursorIndex = 0;
+                entityCursorOffset = 0;
+                clearChunkSnapshot();
+            }
+            if (step.shouldPauseSlice()) {
+                hasMoreWork = step.hasMoreWork();
+                break;
+            }
         }
 
-        if (!hasMoreWork && worldCursorIndex >= worlds.size()) {
+        if (!hasMoreWork) {
             resetScanCursors();
         }
 
@@ -265,6 +312,21 @@ public final class MobStackerModule implements Listener {
                 ? SLICE_YIELD_TICKS
                 : Math.max(20L, checkIntervalMinutes * 60L * 20L);
         scheduleNextScan(nextDelay);
+    }
+
+    static ScanCursorStep advanceCursorAfterSlice(int worldCursor, int chunkCursor, int chunkCount,
+                                                    int worldCount, boolean budgetExceeded) {
+        if (chunkCursor < chunkCount) {
+            return new ScanCursorStep(worldCursor, false, true, true);
+        }
+        int nextWorld = worldCursor + 1;
+        if (nextWorld >= worldCount) {
+            return new ScanCursorStep(nextWorld, true, false, true);
+        }
+        return new ScanCursorStep(nextWorld, true, budgetExceeded, budgetExceeded);
+    }
+
+    record ScanCursorStep(int nextWorldCursor, boolean finishedWorld, boolean hasMoreWork, boolean shouldPauseSlice) {
     }
 
     private boolean processChunkEntities(Chunk chunk, long sliceStartNanos) {
@@ -352,6 +414,8 @@ public final class MobStackerModule implements Listener {
             int clusterTotal = currentAmount;
             boolean budgetExceeded = false;
             int peerChecks = 0;
+            String primaryOriginalName =
+                    primary.getPersistentDataContainer().get(originalNameKey, PersistentDataType.STRING);
 
             for (LivingEntity other : typePeers) {
                 if (other == primary || !other.isValid() || other.isDead()
@@ -364,7 +428,7 @@ public final class MobStackerModule implements Listener {
                     break;
                 }
                 peerChecks++;
-                if (!canStackTogether(primary, other)) {
+                if (!canStackTogether(primary, primaryOriginalName, other)) {
                     continue;
                 }
                 Location otherLoc = other.getLocation(reusableOther);
@@ -427,34 +491,55 @@ public final class MobStackerModule implements Listener {
         }
 
         Component tagName = meta.displayName();
+        if (tagName == null) {
+            return;
+        }
 
         int stackAmount = getStackAmount(entity);
+        PersistentDataContainer pdc = entity.getPersistentDataContainer();
+        if (stackAmount <= 1 && Objects.equals(entity.customName(), tagName)) {
+            if (!pdc.has(stackExemptKey, PersistentDataType.BYTE)) {
+                applyStackExemptAndName(entity, tagName);
+            }
+            return;
+        }
+
+        event.setCancelled(true);
+
         if (stackAmount > 1) {
             int remaining = MobStackAmount.normalize(stackAmount - 1);
             Location loc = entity.getLocation();
-            PersistentDataContainer pdc = entity.getPersistentDataContainer();
             String originalName = pdc.get(originalNameKey, PersistentDataType.STRING);
             boolean originalVisible = pdc.getOrDefault(originalNameVisibleKey, PersistentDataType.BYTE, (byte) 0) == 1;
             MobSnapshot splitSnapshot = createSnapshot(entity, originalName, originalVisible);
             applyStackExemptAndName(entity, tagName);
-
+            entity.setRemoveWhenFarAway(false);
+            consumeNameTag(player, hand, used);
             spawnSplitReplacement(entity, loc, remaining, splitSnapshot);
         } else {
             applyStackExemptAndName(entity, tagName);
+            entity.setRemoveWhenFarAway(false);
+            consumeNameTag(player, hand, used);
         }
+    }
 
-        plugin.getSchedulerAdapter().runEntityLater(entity, () -> {
-            if (!entity.isValid() || entity.isDead()) {
-                return;
-            }
-            PersistentDataContainer pdc = entity.getPersistentDataContainer();
-            pdc.set(stackExemptKey, PersistentDataType.BYTE, (byte) 1);
-            Component liveName = entity.customName();
-            if (liveName != null) {
-                pdc.set(originalNameKey, PersistentDataType.STRING, MobSnapshot.serializeName(liveName));
-                pdc.set(originalNameVisibleKey, PersistentDataType.BYTE, (byte) (entity.isCustomNameVisible() ? 1 : 0));
-            }
-        }, 1L);
+    private static void consumeNameTag(Player player, EquipmentSlot hand, ItemStack used) {
+        if (player.getGameMode() == GameMode.CREATIVE) {
+            return;
+        }
+        int amount = used.getAmount();
+        ItemStack updated;
+        if (amount > 1) {
+            updated = used.clone();
+            updated.setAmount(amount - 1);
+        } else {
+            updated = null;
+        }
+        if (hand == EquipmentSlot.OFF_HAND) {
+            player.getInventory().setItemInOffHand(updated);
+        } else {
+            player.getInventory().setItemInMainHand(updated);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -693,6 +778,12 @@ public final class MobStackerModule implements Listener {
     }
 
     private boolean canStackTogether(LivingEntity primary, LivingEntity other) {
+        return canStackTogether(primary,
+                primary.getPersistentDataContainer().get(originalNameKey, PersistentDataType.STRING),
+                other);
+    }
+
+    private boolean canStackTogether(LivingEntity primary, String primaryOriginalName, LivingEntity other) {
         if (primary.getType() != other.getType()) {
             return false;
         }
@@ -727,9 +818,8 @@ public final class MobStackerModule implements Listener {
                 && !Objects.equals(a.getVariant(), b.getVariant())) {
             return false;
         }
-        String aOrig = primary.getPersistentDataContainer().get(originalNameKey, PersistentDataType.STRING);
         String bOrig = other.getPersistentDataContainer().get(originalNameKey, PersistentDataType.STRING);
-        return Objects.equals(aOrig, bOrig);
+        return Objects.equals(primaryOriginalName, bOrig);
     }
 
     private boolean shouldPauseStackingWork() {

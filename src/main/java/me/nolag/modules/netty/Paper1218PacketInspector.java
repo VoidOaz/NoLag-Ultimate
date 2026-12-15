@@ -14,20 +14,25 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 final class Paper1218PacketInspector {
     private static final int MAX_CRASH_STRING_LENGTH = 32_767;
     private static final int MAX_CRASH_BYTE_ARRAY_LENGTH = 2 * 1024 * 1024;
     private static final int MAX_CRASH_COLLECTION_SIZE = 4_096;
-    private static final int MAX_NESTED_DEPTH = 10;
-    private static final int MAX_INSPECTED_NODES = 192;
+    private static final int MAX_NESTED_DEPTH = 6;
+    private static final int MAX_INSPECTED_NODES = 96;
+    private static final int MAX_CONTAINER_ELEMENTS = 128;
+    private static final int MAX_LOGGED_UNSUPPORTED_MOVEMENT_CLASSES = 32;
     private static final float MAX_SAFE_PITCH_DEGREES = 90.1f;
     private static final float MAX_SAFE_YAW_DEGREES = 100_000.0f;
     private static final MethodHandle[] NO_GETTERS = new MethodHandle[0];
-    private static final PacketProfile EMPTY_PROFILE = new PacketProfile(false, false, false, false, false, NO_GETTERS);
+    private static final PacketProfile EMPTY_PROFILE = new PacketProfile(false, false, false, false, false, false, NO_GETTERS);
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.publicLookup();
     private static final MethodHandles.Lookup PRIVATE_CALLER_LOOKUP = MethodHandles.lookup();
     private static final Object[] EMPTY_ARGS = new Object[0];
+    private static final Set<Class<?>> LOGGED_UNSUPPORTED_MOVEMENT_CLASSES = ConcurrentHashMap.newKeySet();
     private static final MethodType OBJECT_TO_DOUBLE = MethodType.methodType(double.class, Object.class);
     private static final MethodType OBJECT_TO_FLOAT = MethodType.methodType(float.class, Object.class);
     private static final MethodType OBJECT_TO_BOOLEAN = MethodType.methodType(boolean.class, Object.class);
@@ -41,6 +46,7 @@ final class Paper1218PacketInspector {
             boolean windowClick,
             boolean crashProne,
             boolean criticalSync,
+            boolean movementPacket,
             MethodHandle[] crashCheckGetters
     ) {
     }
@@ -64,10 +70,24 @@ final class Paper1218PacketInspector {
                     || simpleName.contains("ClientInformation") || simpleName.contains("Settings")
                     || tabComplete;
             boolean criticalSync = isCriticalSyncPacket(type, simpleName);
+            boolean movementPacket = isMovementPacketType(type);
             MethodHandle[] getters = crashProne ? resolveCrashCheckGetters(type) : NO_GETTERS;
-            return new PacketProfile(tabComplete, customPayload, windowClick, crashProne, criticalSync, getters);
+            return new PacketProfile(tabComplete, customPayload, windowClick, crashProne, criticalSync, movementPacket, getters);
         }
     };
+
+    private static boolean isMovementPacketType(Class<?> type) {
+        Class<?> base = type;
+        while (base != null && base != Object.class) {
+            String name = base.getSimpleName();
+            if (name.equals("ServerboundMovePlayerPacket") || name.equals("PacketPlayInFlying")
+                    || name.equals("ServerboundMoveVehiclePacket") || name.equals("PacketPlayInVehicleMove")) {
+                return true;
+            }
+            base = base.getSuperclass();
+        }
+        return false;
+    }
 
     private static final ClassValue<MethodHandle[]> NESTED_CRASH_GETTERS = new ClassValue<>() {
         @Override
@@ -169,21 +189,74 @@ final class Paper1218PacketInspector {
     }
 
     boolean isLikelyCrashPacket(Object packet, PacketProfile profile) {
+        return isLikelyCrashPacket(packet, profile, MAX_CRASH_BYTE_ARRAY_LENGTH);
+    }
+
+    boolean isLikelyCrashPacket(Object packet, int maxByteArrayLength) {
+        if (packet == null) {
+            return false;
+        }
+        return isLikelyCrashPacket(packet, profileFor(packet), Math.max(1, maxByteArrayLength));
+    }
+
+    private boolean isLikelyCrashPacket(Object packet, PacketProfile profile, int maxByteArrayLength) {
         if (packet == null || profile == null || profile.crashCheckGetters().length == 0) {
             return false;
         }
-        InspectionBudget budget = new InspectionBudget();
-        return inspectCrashFields(packet, profile.crashCheckGetters(), 0, budget);
+        InspectionBudget budget = null;
+        for (MethodHandle getter : profile.crashCheckGetters()) {
+            try {
+                Object value = unwrapOptional(getter.invokeExact(packet));
+                if (value == null) {
+                    continue;
+                }
+                if (isOversizedPrimitiveOrBuffer(value, maxByteArrayLength)) {
+                    return true;
+                }
+                if (!needsContainerOrNestedInspection(value)) {
+                    continue;
+                }
+                if (budget == null) {
+                    budget = new InspectionBudget();
+                    budget.visit(packet);
+                }
+                if (inspectValue(value, 0, budget, maxByteArrayLength)) {
+                    return true;
+                }
+                if (budget.exhausted()) {
+                    return false;
+                }
+            } catch (Throwable throwable) {
+                if (throwable instanceof Error error) throw error;
+            }
+        }
+        return false;
     }
 
-    private boolean inspectCrashFields(Object target, MethodHandle[] getters, int depth, InspectionBudget budget) {
+    private static Object unwrapOptional(Object value) {
+        while (value instanceof Optional<?> optional) {
+            value = optional.orElse(null);
+        }
+        return value;
+    }
+
+    private static boolean needsContainerOrNestedInspection(Object value) {
+        return value instanceof Object[]
+                || value instanceof Collection<?>
+                || value instanceof Map<?, ?>
+                || DATA_FIXER_CACHE.get(value.getClass()).kind() != DataFixerKind.NONE
+                || isNestedPayloadCandidate(value.getClass());
+    }
+
+    private boolean inspectCrashFields(Object target, MethodHandle[] getters, int depth,
+                                       InspectionBudget budget, int maxByteArrayLength) {
         if (depth > MAX_NESTED_DEPTH || !budget.visit(target)) {
             return false;
         }
         for (MethodHandle getter : getters) {
             try {
                 Object value = getter.invokeExact(target);
-                if (inspectValue(value, depth, budget)) {
+                if (inspectValue(value, depth, budget, maxByteArrayLength)) {
                     return true;
                 }
             } catch (Throwable throwable) {
@@ -193,14 +266,12 @@ final class Paper1218PacketInspector {
         return false;
     }
 
-    private boolean inspectValue(Object value, int depth, InspectionBudget budget) {
-        while (value instanceof Optional<?> optional) {
-            value = optional.orElse(null);
-        }
+    private boolean inspectValue(Object value, int depth, InspectionBudget budget, int maxByteArrayLength) {
+        value = unwrapOptional(value);
         if (value == null) {
             return false;
         }
-        if (isOversizedPrimitiveOrBuffer(value)) {
+        if (isOversizedPrimitiveOrBuffer(value, maxByteArrayLength)) {
             return true;
         }
         if (depth >= MAX_NESTED_DEPTH) {
@@ -215,7 +286,7 @@ final class Paper1218PacketInspector {
                 if (element != null && element.length() > MAX_CRASH_STRING_LENGTH) {
                     return true;
                 }
-                if (++checked >= 256) {
+                if (++checked >= MAX_CONTAINER_ELEMENTS) {
                     break;
                 }
             }
@@ -230,10 +301,10 @@ final class Paper1218PacketInspector {
             }
             int checked = 0;
             for (Object element : array) {
-                if (inspectValue(element, depth + 1, budget)) {
+                if (inspectValue(element, depth + 1, budget, maxByteArrayLength)) {
                     return true;
                 }
-                if (++checked >= 256 || budget.exhausted()) {
+                if (++checked >= MAX_CONTAINER_ELEMENTS || budget.exhausted()) {
                     break;
                 }
             }
@@ -248,10 +319,10 @@ final class Paper1218PacketInspector {
             }
             int checked = 0;
             for (Object element : collection) {
-                if (inspectValue(element, depth + 1, budget)) {
+                if (inspectValue(element, depth + 1, budget, maxByteArrayLength)) {
                     return true;
                 }
-                if (++checked >= 256 || budget.exhausted()) {
+                if (++checked >= MAX_CONTAINER_ELEMENTS || budget.exhausted()) {
                     break;
                 }
             }
@@ -266,11 +337,11 @@ final class Paper1218PacketInspector {
             }
             int checked = 0;
             for (Map.Entry<?, ?> entry : map.entrySet()) {
-                if (inspectValue(entry.getKey(), depth + 1, budget)
-                        || inspectValue(entry.getValue(), depth + 1, budget)) {
+                if (inspectValue(entry.getKey(), depth + 1, budget, maxByteArrayLength)
+                        || inspectValue(entry.getValue(), depth + 1, budget, maxByteArrayLength)) {
                     return true;
                 }
-                if (++checked >= 256 || budget.exhausted()) {
+                if (++checked >= MAX_CONTAINER_ELEMENTS || budget.exhausted()) {
                     break;
                 }
             }
@@ -284,14 +355,14 @@ final class Paper1218PacketInspector {
             }
             try {
                 Object firstOrLeft = dfuAccess.firstOrLeft() == null ? null : dfuAccess.firstOrLeft().invokeExact(value);
-                if (inspectValue(firstOrLeft, depth + 1, budget)) {
+                if (inspectValue(firstOrLeft, depth + 1, budget, maxByteArrayLength)) {
                     return true;
                 }
                 if (budget.exhausted()) {
                     return false;
                 }
                 Object secondOrRight = dfuAccess.secondOrRight() == null ? null : dfuAccess.secondOrRight().invokeExact(value);
-                return inspectValue(secondOrRight, depth + 1, budget);
+                return inspectValue(secondOrRight, depth + 1, budget, maxByteArrayLength);
             } catch (Throwable throwable) {
                 if (throwable instanceof Error error) throw error;
                 return false;
@@ -299,26 +370,27 @@ final class Paper1218PacketInspector {
         }
         if (!budget.exhausted() && isNestedPayloadCandidate(valueType)) {
             MethodHandle[] nestedGetters = NESTED_CRASH_GETTERS.get(valueType);
-            return nestedGetters.length > 0 && inspectCrashFields(value, nestedGetters, depth + 1, budget);
+            return nestedGetters.length > 0
+                    && inspectCrashFields(value, nestedGetters, depth + 1, budget, maxByteArrayLength);
         }
         return false;
     }
 
-    private static boolean isOversizedPrimitiveOrBuffer(Object value) {
+    private static boolean isOversizedPrimitiveOrBuffer(Object value, int maxByteArrayLength) {
         if (value instanceof CharSequence sequence) {
             return sequence.length() > MAX_CRASH_STRING_LENGTH;
         }
         if (value instanceof byte[] bytes) {
-            return bytes.length > MAX_CRASH_BYTE_ARRAY_LENGTH;
+            return bytes.length > maxByteArrayLength;
         }
         if (value instanceof int[] ints) {
-            return ints.length > MAX_CRASH_BYTE_ARRAY_LENGTH / 4;
+            return ints.length > Math.max(1, maxByteArrayLength / 4);
         }
         if (value instanceof long[] longs) {
-            return longs.length > MAX_CRASH_BYTE_ARRAY_LENGTH / 8;
+            return longs.length > Math.max(1, maxByteArrayLength / 8);
         }
         if (value instanceof ByteBuf buffer) {
-            return buffer.readableBytes() > MAX_CRASH_BYTE_ARRAY_LENGTH;
+            return buffer.readableBytes() > maxByteArrayLength;
         }
         return false;
     }
@@ -374,6 +446,22 @@ final class Paper1218PacketInspector {
                     || name.contains("FinishConfiguration")
                     || name.contains("ContainerClose")
                     || name.contains("CloseWindow")
+                    || name.contains("ContainerClick")
+                    || name.contains("WindowClick")
+                    || name.contains("ContainerButtonClick")
+                    || name.contains("EnchantItem")
+                    || name.contains("ContainerSlotStateChanged")
+                    || name.contains("SelectBundleItem")
+                    || name.contains("PlayerAction")
+                    || name.contains("BlockDig")
+                    || name.contains("SetCarriedItem")
+                    || name.contains("HeldItemSlot")
+                    || name.contains("UseItemOn")
+                    || name.contains("UseItem")
+                    || name.contains("BlockPlace")
+                    || name.contains("Interact")
+                    || name.contains("UseEntity")
+                    || name.contains("PickItem")
                     || name.contains("ResourcePack")
                     || name.contains("CookieResponse")) {
                 return true;
@@ -484,10 +572,28 @@ final class Paper1218PacketInspector {
         }
     }
 
+    enum MovementVerdict {
+        VALID,
+        INVALID,
+        UNSUPPORTED
+    }
+
     boolean isInvalidMovementPacket(Object packet) {
-        if (packet == null) return false;
+        return inspectMovementPacket(packet) == MovementVerdict.INVALID;
+    }
+
+    boolean markUnsupportedMovementLogged(Class<?> packetType) {
+        if (packetType == null || LOGGED_UNSUPPORTED_MOVEMENT_CLASSES.size() >= MAX_LOGGED_UNSUPPORTED_MOVEMENT_CLASSES) {
+            return false;
+        }
+        return LOGGED_UNSUPPORTED_MOVEMENT_CLASSES.add(packetType);
+    }
+
+    MovementVerdict inspectMovementPacket(Object packet) {
+        if (packet == null) return MovementVerdict.VALID;
         MovementAccessors accessors = MOVEMENT_CACHE.get(packet.getClass());
-        if (!accessors.movement() || !accessors.supported()) return false;
+        if (!accessors.movement()) return MovementVerdict.VALID;
+        if (!accessors.supported()) return MovementVerdict.UNSUPPORTED;
         try {
             boolean invalid = false;
             if (accessors.vehicle() || accessors.hasPosition() == null || invokeBoolean(accessors.hasPosition(), packet)) {
@@ -514,10 +620,10 @@ final class Paper1218PacketInspector {
                         || Math.abs(yaw) > MAX_SAFE_YAW_DEGREES
                         || Math.abs(pitch) > MAX_SAFE_PITCH_DEGREES;
             }
-            return invalid;
+            return invalid ? MovementVerdict.INVALID : MovementVerdict.VALID;
         } catch (Throwable failure) {
             if (failure instanceof Error error) throw error;
-            return false;
+            return MovementVerdict.UNSUPPORTED;
         }
     }
 

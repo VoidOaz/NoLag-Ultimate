@@ -10,10 +10,12 @@ import java.util.Locale;
 public final class StatsCommand implements SubCommand {
 
     private final NoLag plugin;
-    private final WorldStatsCache worldStatsCache = new WorldStatsCache();
+    private final WorldStatsCache worldStatsCache;
 
     public StatsCommand(NoLag plugin) {
         this.plugin = plugin;
+        WorldStatsCache shared = plugin != null ? plugin.getWorldStatsCache() : null;
+        this.worldStatsCache = shared != null ? shared : new WorldStatsCache();
     }
 
     @Override

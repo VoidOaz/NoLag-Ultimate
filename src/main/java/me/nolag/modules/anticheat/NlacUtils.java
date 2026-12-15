@@ -62,10 +62,6 @@ final class NlacUtils {
         return a - b >= 0L ? a : b;
     }
 
-    static boolean isBeforeNanos(long a, long b) {
-        return a - b < 0L;
-    }
-
     static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
         if (Modifier.isPublic(method.getModifiers())
                 && Modifier.isPublic(method.getDeclaringClass().getModifiers())) {

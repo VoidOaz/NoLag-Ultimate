@@ -1,24 +1,25 @@
 package me.nolag.util;
 
-import org.bukkit.Bukkit;
 import org.bukkit.World;
 import org.bukkit.entity.Player;
 
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class FeatureGuard {
 
     private static final int MAX_BYPASS_CHUNKS = 2_048;
 
-    private final Map<World, Boolean> whitelistCache = new WeakHashMap<>();
-    private final Map<ChunkRef, Long> chunkBypasses = new ConcurrentHashMap<>();
+    private volatile ConcurrentHashMap<UUID, Boolean> whitelistCache = new ConcurrentHashMap<>();
+    private final Object bypassLock = new Object();
+    private final LinkedHashMap<ChunkRef, Long> chunkBypasses = new LinkedHashMap<>(128, 0.75f, false);
     private volatile Set<String> whitelistedWorldNames = Set.of();
     private volatile String bypassPermission;
     private final long bypassGraceNanos;
@@ -41,27 +42,26 @@ public final class FeatureGuard {
             this.whitelistedWorldNames = Set.copyOf(normalized);
         }
         this.bypassPermission = permission == null ? "" : permission;
-        if (isPrimaryServerThread()) {
-            whitelistCache.clear();
-        }
+        this.whitelistCache = new ConcurrentHashMap<>();
     }
 
     public boolean isWorldWhitelisted(World world) {
-        if (world == null || whitelistedWorldNames.isEmpty()) {
+        if (world == null) {
             return false;
         }
-        if (!isPrimaryServerThread()) {
-            return whitelistedWorldNames.contains(world.getName().toLowerCase(Locale.ROOT));
+        Set<String> allowed = whitelistedWorldNames;
+        if (allowed.isEmpty()) {
+            return false;
         }
-        synchronized (whitelistCache) {
-            Boolean cached = whitelistCache.get(world);
-            if (cached != null) {
-                return cached;
-            }
-            boolean whitelisted = whitelistedWorldNames.contains(world.getName().toLowerCase(Locale.ROOT));
-            whitelistCache.put(world, whitelisted);
-            return whitelisted;
+        UUID worldId = world.getUID();
+        ConcurrentHashMap<UUID, Boolean> cache = whitelistCache;
+        Boolean cached = cache.get(worldId);
+        if (cached != null) {
+            return cached;
         }
+        boolean whitelisted = allowed.contains(world.getName().toLowerCase(Locale.ROOT));
+        cache.put(worldId, whitelisted);
+        return whitelisted;
     }
 
     public boolean hasBypass(Player player) {
@@ -74,47 +74,67 @@ public final class FeatureGuard {
             return;
         }
         ChunkRef key = new ChunkRef(worldId, chunkX, chunkZ);
-        if (!chunkBypasses.containsKey(key) && chunkBypasses.size() >= MAX_BYPASS_CHUNKS) {
-            pruneExpiredBypasses(nowNanos);
-            if (chunkBypasses.size() >= MAX_BYPASS_CHUNKS) {
-                ChunkRef oldestKey = null;
-                Long oldestUntil = null;
-                for (Map.Entry<ChunkRef, Long> entry : chunkBypasses.entrySet()) {
-                    Long until = entry.getValue();
-                    if (oldestUntil == null || until - oldestUntil < 0L) {
-                        oldestUntil = until;
-                        oldestKey = entry.getKey();
+        long expiresAt = nowNanos + bypassGraceNanos;
+        synchronized (bypassLock) {
+            if (chunkBypasses.containsKey(key)) {
+                chunkBypasses.remove(key);
+            } else {
+                evictExpiredHeadLocked(nowNanos);
+                while (chunkBypasses.size() >= MAX_BYPASS_CHUNKS) {
+                    Iterator<Map.Entry<ChunkRef, Long>> iterator = chunkBypasses.entrySet().iterator();
+                    if (!iterator.hasNext()) {
+                        break;
                     }
-                }
-                if (oldestKey != null) {
-                    chunkBypasses.remove(oldestKey, oldestUntil);
+                    iterator.next();
+                    iterator.remove();
                 }
             }
+            chunkBypasses.put(key, expiresAt);
         }
-        chunkBypasses.put(key, nowNanos + bypassGraceNanos);
+    }
+
+    private void evictExpiredHeadLocked(long nowNanos) {
+        int checked = 0;
+        Iterator<Map.Entry<ChunkRef, Long>> iterator = chunkBypasses.entrySet().iterator();
+        while (iterator.hasNext() && checked < 8) {
+            Map.Entry<ChunkRef, Long> entry = iterator.next();
+            if (entry.getValue() - nowNanos <= 0L) {
+                iterator.remove();
+                checked++;
+            } else {
+                break;
+            }
+        }
     }
 
     public boolean isChunkBypassed(UUID worldId, int chunkX, int chunkZ, long nowNanos) {
-        if (worldId == null || chunkBypasses.isEmpty()) {
+        if (worldId == null) {
             return false;
         }
         ChunkRef key = new ChunkRef(worldId, chunkX, chunkZ);
-        Long until = chunkBypasses.get(key);
-        if (until == null) {
+        synchronized (bypassLock) {
+            if (chunkBypasses.isEmpty()) {
+                return false;
+            }
+            Long until = chunkBypasses.get(key);
+            if (until == null) {
+                return false;
+            }
+            if (until - nowNanos > 0L) {
+                return true;
+            }
+            chunkBypasses.remove(key);
             return false;
         }
-        if (until - nowNanos > 0L) {
-            return true;
-        }
-        chunkBypasses.remove(key, until);
-        return false;
     }
 
     public void pruneExpiredBypasses(long nowNanos) {
-        if (chunkBypasses.isEmpty()) {
-            return;
+        synchronized (bypassLock) {
+            if (chunkBypasses.isEmpty()) {
+                return;
+            }
+            chunkBypasses.entrySet().removeIf(entry -> entry.getValue() - nowNanos <= 0L);
         }
-        chunkBypasses.entrySet().removeIf(entry -> entry.getValue() - nowNanos <= 0L);
     }
 
     public void onWorldUnload(World world) {
@@ -122,27 +142,29 @@ public final class FeatureGuard {
             return;
         }
         UUID worldId = world.getUID();
-        if (!chunkBypasses.isEmpty()) {
-            chunkBypasses.keySet().removeIf(ref -> worldId.equals(ref.worldId()));
-        }
-        if (isPrimaryServerThread()) {
-            synchronized (whitelistCache) {
-                whitelistCache.remove(world);
+        synchronized (bypassLock) {
+            if (!chunkBypasses.isEmpty()) {
+                chunkBypasses.keySet().removeIf(ref -> worldId.equals(ref.worldId()));
             }
         }
+        whitelistCache.remove(worldId);
     }
 
     public void clear() {
-        chunkBypasses.clear();
-        if (isPrimaryServerThread()) {
-            synchronized (whitelistCache) {
-                whitelistCache.clear();
-            }
+        synchronized (bypassLock) {
+            chunkBypasses.clear();
+        }
+        whitelistCache.clear();
+    }
+
+    int trackedBypassCountForTest() {
+        synchronized (bypassLock) {
+            return chunkBypasses.size();
         }
     }
 
-    private static boolean isPrimaryServerThread() {
-        return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+    boolean isWorldCachedForTest(UUID worldId) {
+        return worldId != null && whitelistCache.containsKey(worldId);
     }
 
     private record ChunkRef(UUID worldId, int x, int z) {

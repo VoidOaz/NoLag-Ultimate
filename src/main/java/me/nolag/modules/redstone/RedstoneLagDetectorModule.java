@@ -16,7 +16,6 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
-import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.HandlerList;
@@ -29,13 +28,14 @@ import org.bukkit.event.world.WorldUnloadEvent;
 import org.bukkit.plugin.Plugin;
 
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 
 public final class RedstoneLagDetectorModule implements Listener {
 
@@ -72,6 +72,7 @@ public final class RedstoneLagDetectorModule implements Listener {
     private static final int MAX_EXEMPT_BLOCKS_PER_WORLD = 10_000;
     private static final int MAX_ACTIVE_FREEZES_PER_WORLD = 2_048;
     private static final int RECOVERY_RING_CAPACITY = 512;
+    private static final int MAX_RECOVERY_RING_CAPACITY = MAX_ACTIVE_FREEZES_PER_WORLD * 4;
     private static final int RECOVERY_BATCH_PER_WORLD = 128;
     private static final int MIN_PRUNE_BUDGET = 768;
     private static final int MAX_FROZEN_EVICTION_SKIP = 16;
@@ -81,7 +82,7 @@ public final class RedstoneLagDetectorModule implements Listener {
     private static final double PLAYER_NOTIFY_RADIUS_SQUARED = 48.0D * 48.0D;
     private static final int MAX_NOTIFY_COOLDOWN_ENTRIES = 512;
 
-    private static final int[] NEIGHBOUR_OFFSETS = buildNeighbourOffsets();
+    private static final int[] DIAGONAL_OFFSETS = buildDiagonalOffsets();
     private static final int[][] CARDINAL_OFFSETS = {
             {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}
     };
@@ -92,37 +93,31 @@ public final class RedstoneLagDetectorModule implements Listener {
     private final boolean hasNativeBukkitTps;
     private final boolean hasNativeBukkitMspt;
 
-    private final Map<UUID, WorldState> worlds = new HashMap<>();
+    private final Map<UUID, WorldState> worlds = new ConcurrentHashMap<>();
     private final Set<UUID> exemptWorlds = ConcurrentHashMap.newKeySet();
     private final Set<String> exemptWorldNames = ConcurrentHashMap.newKeySet();
-    private final Map<UUID, LongLruMap<Boolean>> exemptBlocks = new HashMap<>();
-    private final Map<UUID, Long> playerNotifyCooldowns = new HashMap<>();
+    private final Map<UUID, LongLruMap<Boolean>> exemptBlocks = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> playerNotifyCooldowns = new ConcurrentHashMap<>();
 
     private volatile DetectorSettings settings;
     private volatile boolean enabled;
 
-    private volatile long observedTransitions;
-    private volatile long suppressedTransitions;
-    private volatile long ineffectiveSuppressions;
-    private volatile long recoveredBlocks;
-    private volatile long confirmedMachines;
-    private volatile long areaAssistedSuppressions;
-    private volatile long detectorErrors;
-    private volatile long tpsGateSkips;
+    private final LongAdder observedTransitions = new LongAdder();
+    private final LongAdder suppressedTransitions = new LongAdder();
+    private final LongAdder ineffectiveSuppressions = new LongAdder();
+    private final LongAdder recoveredBlocks = new LongAdder();
+    private final LongAdder confirmedMachines = new LongAdder();
+    private final LongAdder areaAssistedSuppressions = new LongAdder();
+    private final LongAdder detectorErrors = new LongAdder();
+    private final LongAdder tpsGateSkips = new LongAdder();
 
     private final AtomicBoolean shutdown = new AtomicBoolean(false);
     private volatile SchedulerAdapter.TaskHandle maintenanceTask;
 
-    private long lastErrorLogNanos = Long.MIN_VALUE;
-    private long lastSuppressionLogNanos = Long.MIN_VALUE;
-    private boolean stackTraceLogged;
-    private long tpsSampleNanos = Long.MIN_VALUE;
-    private boolean tpsGateOpen;
-
-    private boolean evalAreaAssisted;
-    private double evalBlockRate;
-    private int evalRegionWeightedEvents;
-    private int evalRegionHotBlocks;
+    private final AtomicLong lastErrorLogNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicLong lastSuppressionLogNanos = new AtomicLong(Long.MIN_VALUE);
+    private final AtomicBoolean stackTraceLogged = new AtomicBoolean();
+    private volatile TpsGateSample cachedTpsGate;
 
     public RedstoneLagDetectorModule(Plugin owner) {
         this(owner, null, DetectorConfig.defaults());
@@ -181,6 +176,9 @@ public final class RedstoneLagDetectorModule implements Listener {
                     DEFAULT_FREEZE_MILLIS, DEFAULT_MIN_EVENTS, DEFAULT_AREA_HOT_BLOCKS,
                     DEFAULT_TPS_GATE, DEFAULT_MAX_FREEZE_MILLIS);
         }
+    }
+
+    private record TpsGateSample(long sampledAtNanos, boolean open) {
     }
 
     private record DetectorSettings(int chunkWarnScore,
@@ -293,17 +291,18 @@ public final class RedstoneLagDetectorModule implements Listener {
         Block block = event.getBlock();
         UUID worldId = block.getWorld().getUID();
         long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
-        LongLruMap<Boolean> worldExempt = exemptBlocks.get(worldId);
-        if (worldExempt != null) {
-            worldExempt.remove(blockKey);
-            if (worldExempt.isEmpty()) {
-                exemptBlocks.remove(worldId);
+        exemptBlocks.computeIfPresent(worldId, (ignored, worldExempt) -> {
+            synchronized (worldExempt) {
+                worldExempt.remove(blockKey);
+                return worldExempt.isEmpty() ? null : worldExempt;
             }
-        }
+        });
         WorldState state = worlds.get(worldId);
         if (state != null) {
-            state.blocks.remove(blockKey);
-            state.activeFreezes.remove(blockKey);
+            synchronized (state) {
+                state.blocks.remove(blockKey);
+                state.activeFreezes.remove(blockKey);
+            }
         }
     }
 
@@ -315,33 +314,33 @@ public final class RedstoneLagDetectorModule implements Listener {
         try {
             handleRedstone(event);
         } catch (RuntimeException | LinkageError ex) {
-            detectorErrors = detectorErrors + 1;
+            detectorErrors.increment();
             logDetectorError(ex);
         }
     }
 
-    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     public void onPistonExtend(BlockPistonExtendEvent event) {
         if (!enabled || shutdown.get()) {
             return;
         }
         try {
-            handlePistonAction(event.getBlock(), true, event);
+            handlePistonAction(event.getBlock(), true);
         } catch (RuntimeException | LinkageError ex) {
-            detectorErrors = detectorErrors + 1;
+            detectorErrors.increment();
             logDetectorError(ex);
         }
     }
 
-    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     public void onPistonRetract(BlockPistonRetractEvent event) {
         if (!enabled || shutdown.get()) {
             return;
         }
         try {
-            handlePistonAction(event.getBlock(), false, event);
+            handlePistonAction(event.getBlock(), false);
         } catch (RuntimeException | LinkageError ex) {
-            detectorErrors = detectorErrors + 1;
+            detectorErrors.increment();
             logDetectorError(ex);
         }
     }
@@ -363,10 +362,10 @@ public final class RedstoneLagDetectorModule implements Listener {
 
         processTrackedBlock(block, type, machineWeight, suppressible,
                 newCurrent > oldCurrent, Math.abs(newCurrent - oldCurrent) >= 8,
-                event, null, oldCurrent);
+                event, oldCurrent);
     }
 
-    private void handlePistonAction(Block block, boolean extending, Cancellable event) {
+    private void handlePistonAction(Block block, boolean extending) {
         final Material type = block.getType();
         final boolean suppressible = RedstoneMaterials.isSuppressible(type);
         if (!suppressible || (type != Material.PISTON && type != Material.STICKY_PISTON)) {
@@ -374,7 +373,7 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
 
         processTrackedBlock(block, type, RedstoneMaterials.machineWeight(type), true,
-                extending, true, null, event, 0);
+                extending, true, null, 0);
     }
 
     private void processTrackedBlock(Block block,
@@ -384,7 +383,6 @@ public final class RedstoneLagDetectorModule implements Listener {
                                      boolean activeEdge,
                                      boolean largeEvent,
                                      BlockRedstoneEvent redstoneEvent,
-                                     Cancellable cancellableEvent,
                                      int oldCurrent) {
         final World world = block.getWorld();
         if (isWorldExempt(world)) {
@@ -393,93 +391,122 @@ public final class RedstoneLagDetectorModule implements Listener {
         final UUID worldId = world.getUID();
         final long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
         final LongLruMap<Boolean> worldExemptBlocks = exemptBlocks.get(worldId);
-        if (worldExemptBlocks != null && worldExemptBlocks.peek(blockKey) != null) {
-            return;
+        if (worldExemptBlocks != null) {
+            boolean isExempt;
+            synchronized (worldExemptBlocks) {
+                isExempt = worldExemptBlocks.peek(blockKey) != null;
+            }
+            if (isExempt) {
+                return;
+            }
         }
 
         final DetectorSettings currentSettings = this.settings;
         final WorldState worldState = worlds.computeIfAbsent(worldId, ignored -> new WorldState());
         final long now = System.nanoTime();
+        final boolean canSuppressSignal = suppressible && redstoneEvent != null;
 
-        BlockHeat blockHeat = null;
-        if (suppressible) {
-            blockHeat = acquireBlockHeat(worldState, blockKey, world.getName(), currentSettings, now);
-            if (blockHeat.isFrozen(now)) {
-                blockHeat.lastSeenNanos = now;
-                if (applySuppression(redstoneEvent, cancellableEvent, oldCurrent)) {
-                    blockHeat.ineffectiveStrikes = 0;
-                    suppressedTransitions = suppressedTransitions + 1;
-                } else {
-                    ineffectiveSuppressions = ineffectiveSuppressions + 1;
-                    blockHeat.ineffectiveStrikes++;
-                    if (blockHeat.ineffectiveStrikes >= MAX_INEFFECTIVE_STRIKES) {
-                        blockHeat.clearFreeze();
-                        worldState.activeFreezes.remove(blockKey);
-                        worldState.enqueueRecovery(blockKey);
-                        blockHeat.nextEvaluationNanos = now + INEFFECTIVE_BACKOFF_NANOS;
+        boolean shouldNotify = false;
+        double notifyConfidence = 0.0D;
+        double notifyBlockRate = 0.0D;
+        int notifyRegionWeighted = 0;
+        int notifyHotBlocks = 0;
+        long notifyFreezeNanos = 0L;
+
+        synchronized (worldState) {
+            BlockHeat blockHeat = null;
+            if (suppressible) {
+                blockHeat = acquireBlockHeat(worldState, blockKey, world.getName(), currentSettings, now);
+                if (canSuppressSignal && blockHeat.isFrozen(now)) {
+                    blockHeat.lastSeenNanos = now;
+                    if (applySuppression(redstoneEvent, oldCurrent)) {
+                        blockHeat.ineffectiveStrikes = 0;
+                        suppressedTransitions.increment();
+                    } else {
+                        ineffectiveSuppressions.increment();
+                        blockHeat.ineffectiveStrikes++;
+                        if (blockHeat.ineffectiveStrikes >= MAX_INEFFECTIVE_STRIKES) {
+                            blockHeat.clearFreeze();
+                            worldState.activeFreezes.remove(blockKey);
+                            worldState.enqueueRecovery(blockKey);
+                            blockHeat.nextEvaluationNanos = now + INEFFECTIVE_BACKOFF_NANOS;
+                        }
                     }
+                    return;
+                }
+                if (blockHeat.clearExpiredFreeze(now)) {
+                    worldState.activeFreezes.remove(blockKey);
+                    worldState.enqueueRecovery(blockKey);
+                }
+            }
+
+            final int chunkX = block.getX() >> 4;
+            final int chunkZ = block.getZ() >> 4;
+            final long chunkKey = RedstoneBlockKey.packChunk(chunkX, chunkZ);
+            final ChunkHeat chunkHeat = acquireChunkHeat(worldState, chunkKey, world.getName(), now);
+            chunkHeat.record(now, machineWeight, currentSettings.chunkScoreHalfLifeNanos, currentSettings.maxSustainedHeat);
+            worldState.worldHeat.record(now, machineWeight,
+                    currentSettings.chunkScoreHalfLifeNanos, currentSettings.maxSustainedHeat * 4.0D);
+
+            observedTransitions.increment();
+
+            if (!suppressible) {
+                return;
+            }
+
+            blockHeat.observe(now, activeEdge, largeEvent, currentSettings.clockWindowNanos);
+            if (!canSuppressSignal) {
+                double quickRate = blockHeat.sampleCount * (1_000_000_000.0D / currentSettings.clockWindowNanos);
+                if (quickRate >= currentSettings.areaAssistedRateThreshold) {
+                    chunkHeat.markHotBlock(now, blockKey);
                 }
                 return;
             }
-            if (blockHeat.clearExpiredFreeze(now)) {
-                worldState.activeFreezes.remove(blockKey);
-                worldState.enqueueRecovery(blockKey);
+
+            if (evaluateAndSuppressLocked(block, machineWeight, worldState, blockHeat, chunkHeat,
+                    chunkX, chunkZ, blockKey, now, currentSettings, redstoneEvent, oldCurrent)) {
+                shouldNotify = true;
+                notifyConfidence = worldState.evalScratch.confidence;
+                notifyBlockRate = worldState.evalScratch.blockRate;
+                notifyRegionWeighted = worldState.evalScratch.regionWeightedEvents;
+                notifyHotBlocks = worldState.evalScratch.regionHotBlocks;
+                notifyFreezeNanos = worldState.evalScratch.freezeNanos;
             }
         }
 
-        final int chunkX = block.getX() >> 4;
-        final int chunkZ = block.getZ() >> 4;
-        final long chunkKey = RedstoneBlockKey.packChunk(chunkX, chunkZ);
-        final ChunkHeat chunkHeat = acquireChunkHeat(worldState, chunkKey, world.getName());
-        chunkHeat.record(now, machineWeight, currentSettings.chunkScoreHalfLifeNanos, currentSettings.maxSustainedHeat);
-        worldState.worldHeat.record(now, machineWeight,
-                currentSettings.chunkScoreHalfLifeNanos, currentSettings.maxSustainedHeat * 4.0D);
-
-        observedTransitions = observedTransitions + 1;
-
-        if (!suppressible) {
-            return;
+        if (shouldNotify) {
+            logSuppression(block, type, notifyConfidence, notifyBlockRate,
+                    notifyRegionWeighted, notifyHotBlocks, notifyFreezeNanos);
+            notifyNearbyPlayers(block, notifyFreezeNanos, now);
         }
-
-        blockHeat.observe(now, activeEdge, largeEvent, currentSettings.clockWindowNanos);
-        evaluateAndSuppress(block, type, worldState, blockHeat, chunkHeat, chunkX, chunkZ,
-                blockKey, now, machineWeight, currentSettings, redstoneEvent, cancellableEvent, oldCurrent);
     }
 
-    private static boolean applySuppression(BlockRedstoneEvent redstoneEvent,
-                                            Cancellable cancellableEvent,
-                                            int oldCurrent) {
+    private static boolean applySuppression(BlockRedstoneEvent redstoneEvent, int oldCurrent) {
         if (redstoneEvent != null) {
             redstoneEvent.setNewCurrent(oldCurrent);
             return redstoneEvent.getNewCurrent() == oldCurrent;
         }
-        if (cancellableEvent != null) {
-            cancellableEvent.setCancelled(true);
-            return cancellableEvent.isCancelled();
-        }
         return false;
     }
 
-    private void evaluateAndSuppress(Block block,
-                                     Material type,
-                                     WorldState worldState,
-                                     BlockHeat blockHeat,
-                                     ChunkHeat chunkHeat,
-                                     int chunkX,
-                                     int chunkZ,
-                                     long blockKey,
-                                     long now,
-                                     int machineWeight,
-                                     DetectorSettings currentSettings,
-                                     BlockRedstoneEvent redstoneEvent,
-                                     Cancellable cancellableEvent,
-                                     int oldCurrent) {
+    private boolean evaluateAndSuppressLocked(Block block,
+                                              int machineWeight,
+                                              WorldState worldState,
+                                              BlockHeat blockHeat,
+                                              ChunkHeat chunkHeat,
+                                              int chunkX,
+                                              int chunkZ,
+                                              long blockKey,
+                                              long now,
+                                              DetectorSettings currentSettings,
+                                              BlockRedstoneEvent redstoneEvent,
+                                              int oldCurrent) {
         if (blockHeat.sampleCount < currentSettings.minEventsBeforeWeighing) {
-            return;
+            return false;
         }
 
         if (blockHeat.nextEvaluationNanos != Long.MIN_VALUE && now - blockHeat.nextEvaluationNanos < 0L) {
-            return;
+            return false;
         }
         blockHeat.nextEvaluationNanos = now + 50_000_000L;
 
@@ -488,52 +515,72 @@ public final class RedstoneLagDetectorModule implements Listener {
             chunkHeat.markHotBlock(now, blockKey);
         }
 
-        final double confidence = evaluate(block, worldState, blockHeat, chunkHeat, chunkX, chunkZ,
-                now, machineWeight, currentSettings);
+        final EvaluationScratch scratch = worldState.evalScratch;
+        evaluate(block, worldState, blockHeat, chunkHeat, chunkX, chunkZ,
+                now, machineWeight, currentSettings, scratch);
+        final double confidence = scratch.confidence;
         if (confidence >= 100.0D) {
             if (!isTpsGateOpen(currentSettings.tpsGate)) {
-                tpsGateSkips = tpsGateSkips + 1;
+                tpsGateSkips.increment();
                 blockHeat.confidence = Math.min(99.0D, confidence);
-                return;
+                return false;
             }
-            if (!applySuppression(redstoneEvent, cancellableEvent, oldCurrent)) {
-                ineffectiveSuppressions = ineffectiveSuppressions + 1;
+            if (!applySuppression(redstoneEvent, oldCurrent)) {
+                ineffectiveSuppressions.increment();
                 blockHeat.nextEvaluationNanos = now + INEFFECTIVE_BACKOFF_NANOS;
-                return;
+                return false;
             }
-            final long freeze = calculateFreezeNanos(blockHeat, currentSettings, evalAreaAssisted);
+            final long freeze = calculateFreezeNanos(blockHeat, currentSettings, scratch.areaAssisted);
             final long freezeUntil = now + freeze;
             blockHeat.freezeUntilNanos = freezeUntil;
             blockHeat.ineffectiveStrikes = 0;
             blockHeat.confirmationStrikes++;
             blockHeat.confidence = confidence;
             worldState.recordFreeze(blockKey, freezeUntil);
+            scratch.freezeNanos = freeze;
 
-            confirmedMachines = confirmedMachines + 1;
-            if (evalAreaAssisted) {
-                areaAssistedSuppressions = areaAssistedSuppressions + 1;
+            confirmedMachines.increment();
+            if (scratch.areaAssisted) {
+                areaAssistedSuppressions.increment();
             }
-            suppressedTransitions = suppressedTransitions + 1;
-            logSuppression(block, type, confidence, evalBlockRate, evalRegionWeightedEvents,
-                    evalRegionHotBlocks, freeze);
-            notifyNearbyPlayers(block, freeze, now);
-            return;
+            suppressedTransitions.increment();
+            return true;
         }
 
         blockHeat.confidence = Math.max(blockHeat.confidence * 0.97D, confidence);
+        return false;
     }
 
-    private ChunkHeat acquireChunkHeat(WorldState worldState, long chunkKey, String worldName) {
+    private ChunkHeat acquireChunkHeat(WorldState worldState, long chunkKey, String worldName, long now) {
         ChunkHeat existing = worldState.chunks.get(chunkKey);
         if (existing != null) {
             return existing;
         }
         if (worldState.chunks.size() >= MAX_TRACKED_CHUNKS_PER_WORLD) {
-            warnCapacityOnce(worldState, worldName, "chunks", MAX_TRACKED_CHUNKS_PER_WORLD);
+            warnChunkCapacityOnce(worldState, worldName, MAX_TRACKED_CHUNKS_PER_WORLD);
+            evictColdestIdleChunk(worldState.chunks, now);
         }
         ChunkHeat created = new ChunkHeat();
         worldState.chunks.put(chunkKey, created);
         return created;
+    }
+
+    private static void evictColdestIdleChunk(LongLruMap<ChunkHeat> chunks, long now) {
+        int slot = chunks.tailSlot();
+        int checked = 0;
+        while (slot != LongLruMap.EMPTY && checked < MAX_FROZEN_EVICTION_SKIP) {
+            ChunkHeat candidate = chunks.valueAtSlot(slot);
+            if (candidate == null || candidate.hotBlockCount(now) == 0) {
+                chunks.removeSlot(slot);
+                return;
+            }
+            slot = chunks.prevSlot(slot);
+            checked++;
+        }
+        int tail = chunks.tailSlot();
+        if (tail != LongLruMap.EMPTY) {
+            chunks.removeSlot(tail);
+        }
     }
 
     private BlockHeat acquireBlockHeat(WorldState worldState,
@@ -546,7 +593,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             return existing;
         }
         if (worldState.blocks.size() >= MAX_TRACKED_BLOCKS_PER_WORLD) {
-            warnCapacityOnce(worldState, worldName, "blocks", MAX_TRACKED_BLOCKS_PER_WORLD);
+            warnBlockCapacityOnce(worldState, worldName, MAX_TRACKED_BLOCKS_PER_WORLD);
             evictColdestNonFrozenBlock(worldState.blocks, now);
         }
         BlockHeat created = new BlockHeat(currentSettings.blockWindowCapacity);
@@ -572,31 +619,37 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
-    private void warnCapacityOnce(WorldState state, String worldName, String cacheName, int limit) {
-        if (!state.capacityWarningLogged) {
-            state.capacityWarningLogged = true;
-            owner.getLogger().warning("[NoLag][Redstone] Tracked " + cacheName + " cache reached capacity ("
+    private void warnBlockCapacityOnce(WorldState state, String worldName, int limit) {
+        if (!state.blockCapacityWarningLogged) {
+            state.blockCapacityWarningLogged = true;
+            owner.getLogger().warning("[NoLag][Redstone] Tracked blocks cache reached capacity ("
                     + limit + ") in world '" + worldName + "'; evicting coldest entries via LRU.");
         }
     }
 
-    private double evaluate(Block block,
-                            WorldState worldState,
-                            BlockHeat blockHeat,
-                            ChunkHeat chunkHeat,
-                            int chunkX,
-                            int chunkZ,
-                            long now,
-                            int machineWeight,
-                            DetectorSettings currentSettings) {
+    private void warnChunkCapacityOnce(WorldState state, String worldName, int limit) {
+        if (!state.chunkCapacityWarningLogged) {
+            state.chunkCapacityWarningLogged = true;
+            owner.getLogger().warning("[NoLag][Redstone] Tracked chunks cache reached capacity ("
+                    + limit + ") in world '" + worldName + "'; evicting coldest entries via LRU.");
+        }
+    }
+
+    private void evaluate(Block block,
+                          WorldState worldState,
+                          BlockHeat blockHeat,
+                          ChunkHeat chunkHeat,
+                          int chunkX,
+                          int chunkZ,
+                          long now,
+                          int machineWeight,
+                          DetectorSettings currentSettings,
+                          EvaluationScratch out) {
         blockHeat.window.updateStats(now, currentSettings.clockWindowNanos);
         final int sampleCount = blockHeat.window.size;
         if (sampleCount < currentSettings.minEventsBeforeWeighing) {
-            evalAreaAssisted = false;
-            evalBlockRate = 0.0D;
-            evalRegionWeightedEvents = 0;
-            evalRegionHotBlocks = 0;
-            return 0.0D;
+            out.reset();
+            return;
         }
 
         if (blockHeat.nextProbeNanos == Long.MIN_VALUE || now - blockHeat.nextProbeNanos >= 0L) {
@@ -713,15 +766,14 @@ public final class RedstoneLagDetectorModule implements Listener {
                 areaAssisted || worldPressure
         );
 
-        evalAreaAssisted = areaAssisted;
-        evalBlockRate = ratePerSecond;
-        evalRegionWeightedEvents = regionWeightedEvents;
-        evalRegionHotBlocks = regionHotBlocks;
-
-        if (!hasClockShape || localWeight < 4) {
-            return Math.min(score, 94.0D);
-        }
-        return Math.min(score, 100.0D);
+        double finalConfidence = (!hasClockShape || localWeight < 4)
+                ? Math.min(score, 94.0D)
+                : Math.min(score, 100.0D);
+        out.confidence = finalConfidence;
+        out.areaAssisted = areaAssisted;
+        out.blockRate = ratePerSecond;
+        out.regionWeightedEvents = regionWeightedEvents;
+        out.regionHotBlocks = regionHotBlocks;
     }
 
     static boolean isClockShape(double ratePerSecond,
@@ -755,8 +807,9 @@ public final class RedstoneLagDetectorModule implements Listener {
             return true;
         }
         final long now = System.nanoTime();
-        if (tpsSampleNanos != Long.MIN_VALUE && now - tpsSampleNanos < 500_000_000L) {
-            return tpsGateOpen;
+        TpsGateSample cached = cachedTpsGate;
+        if (cached != null && now - cached.sampledAtNanos() < 500_000_000L) {
+            return cached.open();
         }
         boolean open;
         TPSMonitor monitor = owner instanceof NoLag noLag ? noLag.getTPSMonitor() : null;
@@ -772,8 +825,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             } else {
                 open = true;
             }
-            tpsSampleNanos = now;
-            tpsGateOpen = open;
+            cachedTpsGate = new TpsGateSample(now, open);
             return open;
         }
         if (hasNativeBukkitMspt) {
@@ -786,8 +838,7 @@ public final class RedstoneLagDetectorModule implements Listener {
                         open = tps[0] <= gate;
                     }
                 }
-                tpsSampleNanos = now;
-                tpsGateOpen = open;
+                cachedTpsGate = new TpsGateSample(now, open);
                 return open;
             }
         }
@@ -797,8 +848,7 @@ public final class RedstoneLagDetectorModule implements Listener {
         } else {
             open = true;
         }
-        tpsSampleNanos = now;
-        tpsGateOpen = open;
+        cachedTpsGate = new TpsGateSample(now, open);
         return open;
     }
 
@@ -823,14 +873,11 @@ public final class RedstoneLagDetectorModule implements Listener {
             return 0;
         }
 
-        for (int i = 0; i < NEIGHBOUR_OFFSETS.length; i += 3) {
-            final int dx = NEIGHBOUR_OFFSETS[i];
-            final int dy = NEIGHBOUR_OFFSETS[i + 1];
-            final int dz = NEIGHBOUR_OFFSETS[i + 2];
+        for (int i = 0; i < DIAGONAL_OFFSETS.length; i += 3) {
+            final int dx = DIAGONAL_OFFSETS[i];
+            final int dy = DIAGONAL_OFFSETS[i + 1];
+            final int dz = DIAGONAL_OFFSETS[i + 2];
 
-            if ((dx == 0 && dy == 0) || (dx == 0 && dz == 0) || (dy == 0 && dz == 0)) {
-                continue;
-            }
             final int weight = RedstoneMaterials.machineWeight(LoadedBlockAccess.type(world,
                     originX + dx, originY + dy, originZ + dz));
             total += weight;
@@ -859,6 +906,11 @@ public final class RedstoneLagDetectorModule implements Listener {
             return;
         }
 
+        if (foliaServer || PlatformDetector.isFolia()) {
+            maintenanceTask = null;
+            return;
+        }
+
         try {
             maintenanceTask = new BukkitTaskHandleAdapter(
                     Bukkit.getScheduler().runTaskTimer(owner, this::maintenance, 100L, 100L));
@@ -876,19 +928,26 @@ public final class RedstoneLagDetectorModule implements Listener {
         try {
             final long now = System.nanoTime();
             pruneExpiredNotifyCooldowns(now);
-            var it = worlds.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<UUID, WorldState> entry = it.next();
+            for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
+                UUID worldId = entry.getKey();
                 WorldState state = entry.getValue();
-                state.collectExpiredFreezes(now);
-                flushRecoveryForWorld(entry.getKey(), state, RECOVERY_BATCH_PER_WORLD);
-                state.pruneLimited(now);
-                if (state.isEmpty()) {
-                    it.remove();
+                boolean empty;
+                synchronized (state) {
+                    state.collectExpiredFreezes(now);
+                    state.pruneLimited(now);
+                    empty = state.isEmpty();
+                }
+                flushRecoveryForWorld(worldId, state, RECOVERY_BATCH_PER_WORLD);
+                if (empty) {
+                    synchronized (state) {
+                        if (state.isEmpty()) {
+                            worlds.remove(worldId, state);
+                        }
+                    }
                 }
             }
         } catch (RuntimeException | LinkageError ex) {
-            detectorErrors = detectorErrors + 1;
+            detectorErrors.increment();
             logDetectorError(ex);
         }
     }
@@ -922,9 +981,12 @@ public final class RedstoneLagDetectorModule implements Listener {
         final WorldState state = worlds.get(block.getWorld().getUID());
         if (state == null) return false;
 
-        final ChunkHeat heat = state.chunks.peek(RedstoneBlockKey.packChunk(block.getX() >> 4, block.getZ() >> 4));
-        if (heat == null) return false;
-        return heat.peekWeightedEvents(System.nanoTime()) >= this.settings.chunkWarnScore;
+        final long chunkKey = RedstoneBlockKey.packChunk(block.getX() >> 4, block.getZ() >> 4);
+        synchronized (state) {
+            final ChunkHeat heat = state.chunks.peek(chunkKey);
+            if (heat == null) return false;
+            return heat.peekWeightedEvents(System.nanoTime()) >= this.settings.chunkWarnScore;
+        }
     }
 
     public boolean isActiveClock(Block block) {
@@ -932,16 +994,22 @@ public final class RedstoneLagDetectorModule implements Listener {
         final WorldState state = worlds.get(block.getWorld().getUID());
         if (state == null) return false;
 
-        final BlockHeat heat = state.blocks.peek(RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ()));
-        return heat != null && heat.isFrozen(System.nanoTime());
+        final long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
+        synchronized (state) {
+            final BlockHeat heat = state.blocks.peek(blockKey);
+            return heat != null && heat.isFrozen(System.nanoTime());
+        }
     }
 
     public double getConfidence(Block block) {
         if (block == null) return 0.0D;
         final WorldState state = worlds.get(block.getWorld().getUID());
         if (state == null) return 0.0D;
-        final BlockHeat heat = state.blocks.peek(RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ()));
-        return heat == null ? 0.0D : heat.confidence;
+        final long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
+        synchronized (state) {
+            final BlockHeat heat = state.blocks.peek(blockKey);
+            return heat == null ? 0.0D : heat.confidence;
+        }
     }
 
     public void clearArea(Block block) {
@@ -951,15 +1019,17 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (state == null) return;
 
         final long chunkKey = RedstoneBlockKey.packChunk(block.getX() >> 4, block.getZ() >> 4);
-        state.chunks.remove(chunkKey);
-        state.blocks.removeMatchingKeys(packed -> RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey);
-        state.activeFreezes.removeMatchingKeys(packed -> {
-            if (RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey) {
-                state.enqueueRecovery(packed);
-                return true;
-            }
-            return false;
-        });
+        synchronized (state) {
+            state.chunks.remove(chunkKey);
+            state.blocks.removeMatchingKeys(packed -> RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey);
+            state.activeFreezes.removeMatchingKeys(packed -> {
+                if (RedstoneBlockKey.chunkFromBlockKey(packed) == chunkKey) {
+                    state.enqueueRecovery(packed);
+                    return true;
+                }
+                return false;
+            });
+        }
         flushRecoveryForWorld(world.getUID(), state, RECOVERY_BATCH_PER_WORLD);
     }
 
@@ -967,14 +1037,21 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (block == null) return;
         final World world = block.getWorld();
         final WorldState state = worlds.get(world.getUID());
-        if (state == null) return;
-        final long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
-        final BlockHeat heat = state.blocks.peek(blockKey);
-        if (heat != null) {
-            heat.clearFreeze();
+        if (state != null) {
+            final long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
+            synchronized (state) {
+                final BlockHeat heat = state.blocks.peek(blockKey);
+                if (heat != null) {
+                    heat.clearFreeze();
+                }
+                state.activeFreezes.remove(blockKey);
+            }
         }
-        state.activeFreezes.remove(blockKey);
-        triggerBlockPhysics(world, block.getX(), block.getY(), block.getZ());
+        if (Bukkit.isPrimaryThread()) {
+            triggerBlockPhysics(world, block.getX(), block.getY(), block.getZ());
+        } else if (schedulerAdapter != null && !foliaServer) {
+            schedulerAdapter.runGlobal(() -> triggerBlockPhysics(world, block.getX(), block.getY(), block.getZ()));
+        }
     }
 
     private boolean isWorldExempt(World world) {
@@ -1042,14 +1119,22 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
         final long now = System.nanoTime();
         int removed = 0;
-        var it = worlds.entrySet().iterator();
-        while (it.hasNext()) {
-            final WorldState state = it.next().getValue();
-            final int before = state.totalEntries();
-            state.pruneLimited(now);
-            removed += Math.max(0, before - state.totalEntries());
-            if (state.isEmpty()) {
-                it.remove();
+        for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
+            final UUID worldId = entry.getKey();
+            final WorldState state = entry.getValue();
+            final boolean empty;
+            synchronized (state) {
+                final int before = state.totalEntries();
+                state.pruneLimited(now);
+                removed += Math.max(0, before - state.totalEntries());
+                empty = state.isEmpty();
+            }
+            if (empty) {
+                synchronized (state) {
+                    if (state.isEmpty()) {
+                        worlds.remove(worldId, state);
+                    }
+                }
             }
         }
         return removed;
@@ -1059,8 +1144,15 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (block != null) {
             UUID worldId = block.getWorld().getUID();
             long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
-            exemptBlocks.computeIfAbsent(worldId, ignored -> new LongLruMap<>(MAX_EXEMPT_BLOCKS_PER_WORLD))
-                    .put(blockKey, Boolean.TRUE);
+            exemptBlocks.compute(worldId, (ignored, worldExempt) -> {
+                LongLruMap<Boolean> target = worldExempt != null
+                        ? worldExempt
+                        : new LongLruMap<>(MAX_EXEMPT_BLOCKS_PER_WORLD);
+                synchronized (target) {
+                    target.put(blockKey, Boolean.TRUE);
+                }
+                return target;
+            });
         }
     }
 
@@ -1068,46 +1160,45 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (block != null) {
             UUID worldId = block.getWorld().getUID();
             long blockKey = RedstoneBlockKey.packBlock(block.getX(), block.getY(), block.getZ());
-            LongLruMap<Boolean> worldExempt = exemptBlocks.get(worldId);
-            if (worldExempt != null) {
-                worldExempt.remove(blockKey);
-                if (worldExempt.isEmpty()) {
-                    exemptBlocks.remove(worldId);
+            exemptBlocks.computeIfPresent(worldId, (ignored, worldExempt) -> {
+                synchronized (worldExempt) {
+                    worldExempt.remove(blockKey);
+                    return worldExempt.isEmpty() ? null : worldExempt;
                 }
-            }
+            });
         }
     }
 
     public long getObservedTransitions() {
-        return observedTransitions;
+        return observedTransitions.sum();
     }
 
     public long getSuppressedTransitions() {
-        return suppressedTransitions;
+        return suppressedTransitions.sum();
     }
 
     public long getIneffectiveSuppressions() {
-        return ineffectiveSuppressions;
+        return ineffectiveSuppressions.sum();
     }
 
     public long getRecoveredBlocks() {
-        return recoveredBlocks;
+        return recoveredBlocks.sum();
     }
 
     public long getConfirmedMachines() {
-        return confirmedMachines;
+        return confirmedMachines.sum();
     }
 
     public long getAreaAssistedSuppressions() {
-        return areaAssistedSuppressions;
+        return areaAssistedSuppressions.sum();
     }
 
     public long getDetectorErrors() {
-        return detectorErrors;
+        return detectorErrors.sum();
     }
 
     public long getTpsGateSkips() {
-        return tpsGateSkips;
+        return tpsGateSkips.sum();
     }
 
     public int getChunkBlockScore() {
@@ -1137,7 +1228,9 @@ public final class RedstoneLagDetectorModule implements Listener {
     public int getTrackedBlockCount() {
         int total = 0;
         for (WorldState state : worlds.values()) {
-            total += state.blocks.size();
+            synchronized (state) {
+                total += state.blocks.size();
+            }
         }
         return total;
     }
@@ -1145,21 +1238,25 @@ public final class RedstoneLagDetectorModule implements Listener {
     public int getTrackedChunkCount() {
         int total = 0;
         for (WorldState state : worlds.values()) {
-            total += state.chunks.size();
+            synchronized (state) {
+                total += state.chunks.size();
+            }
         }
         return total;
     }
 
     private void logDetectorError(Throwable ex) {
         final long now = System.nanoTime();
-        if (lastErrorLogNanos != Long.MIN_VALUE && now - lastErrorLogNanos < LOG_COOLDOWN_NANOS) {
+        final long previous = lastErrorLogNanos.get();
+        if (previous != Long.MIN_VALUE && now - previous < LOG_COOLDOWN_NANOS) {
             return;
         }
-        lastErrorLogNanos = now;
+        if (!lastErrorLogNanos.compareAndSet(previous, now)) {
+            return;
+        }
         final String message = "[NoLag][Redstone] detector failed open: "
                 + ex.getClass().getSimpleName() + ": " + ex.getMessage();
-        if (!stackTraceLogged) {
-            stackTraceLogged = true;
+        if (stackTraceLogged.compareAndSet(false, true)) {
             owner.getLogger().log(java.util.logging.Level.WARNING, message, ex);
             return;
         }
@@ -1178,10 +1275,13 @@ public final class RedstoneLagDetectorModule implements Listener {
                                 int hotBlocks,
                                 long freezeNanos) {
         final long now = System.nanoTime();
-        if (lastSuppressionLogNanos != Long.MIN_VALUE && now - lastSuppressionLogNanos < LOG_COOLDOWN_NANOS) {
+        final long previous = lastSuppressionLogNanos.get();
+        if (previous != Long.MIN_VALUE && now - previous < LOG_COOLDOWN_NANOS) {
             return;
         }
-        lastSuppressionLogNanos = now;
+        if (!lastSuppressionLogNanos.compareAndSet(previous, now)) {
+            return;
+        }
 
         final String kind;
         if (type == Material.REDSTONE_WIRE) {
@@ -1260,8 +1360,12 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
         for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
             WorldState state = entry.getValue();
-            state.collectAllActiveFreezes();
-            flushRecoveryForWorld(entry.getKey(), state, RECOVERY_RING_CAPACITY);
+            int totalQueued;
+            synchronized (state) {
+                state.collectAllActiveFreezes();
+                totalQueued = state.recoveryQueue.size();
+            }
+            flushRecoveryForWorld(entry.getKey(), state, Math.max(RECOVERY_RING_CAPACITY, totalQueued));
         }
     }
 
@@ -1278,20 +1382,28 @@ public final class RedstoneLagDetectorModule implements Listener {
         if (batch.length == 0) {
             return;
         }
-        final boolean onPrimaryThread = Bukkit.isPrimaryThread();
-        for (long packed : batch) {
-            int x = RedstoneBlockKey.blockX(packed);
-            int y = RedstoneBlockKey.blockY(packed);
-            int z = RedstoneBlockKey.blockZ(packed);
-            if (y < world.getMinHeight() || y >= world.getMaxHeight()) {
-                continue;
+        final int minY = world.getMinHeight();
+        final int maxY = world.getMaxHeight();
+        if (Bukkit.isPrimaryThread()) {
+            for (long packed : batch) {
+                int y = RedstoneBlockKey.blockY(packed);
+                if (y < minY || y >= maxY) {
+                    continue;
+                }
+                triggerBlockPhysics(world, RedstoneBlockKey.blockX(packed), y, RedstoneBlockKey.blockZ(packed));
             }
-            if (schedulerAdapter != null && !onPrimaryThread) {
-                schedulerAdapter.runRegion(new Location(world, x, y, z),
-                        () -> triggerBlockPhysics(world, x, y, z));
-            } else if (onPrimaryThread) {
-                triggerBlockPhysics(world, x, y, z);
-            }
+            return;
+        }
+        if (schedulerAdapter != null && !foliaServer) {
+            schedulerAdapter.runGlobal(() -> {
+                for (long packed : batch) {
+                    int y = RedstoneBlockKey.blockY(packed);
+                    if (y < minY || y >= maxY) {
+                        continue;
+                    }
+                    triggerBlockPhysics(world, RedstoneBlockKey.blockX(packed), y, RedstoneBlockKey.blockZ(packed));
+                }
+            });
         }
     }
 
@@ -1303,7 +1415,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             Block block = world.getBlockAt(x, y, z);
             if (block.getType() != Material.AIR) {
                 block.getState().update(false, true);
-                recoveredBlocks = recoveredBlocks + 1;
+                recoveredBlocks.increment();
             }
         } catch (RuntimeException ignored) {
         }
@@ -1315,10 +1427,6 @@ public final class RedstoneLagDetectorModule implements Listener {
         return Math.min(MAX_BLOCK_SAMPLES, Math.max(floorCapacity, scaled));
     }
 
-    int getBlockWindowCapacity() {
-        return this.settings.blockWindowCapacity;
-    }
-
     private static int clamp(int value, int min, int max) {
         return value < min ? min : (value > max ? max : value);
     }
@@ -1328,13 +1436,15 @@ public final class RedstoneLagDetectorModule implements Listener {
         return boundedMillis * 1_000_000L;
     }
 
-    private static int[] buildNeighbourOffsets() {
-        final int[] offsets = new int[26 * 3];
+    private static int[] buildDiagonalOffsets() {
+        final int[] offsets = new int[20 * 3];
         int cursor = 0;
         for (int x = -1; x <= 1; x++) {
             for (int y = -1; y <= 1; y++) {
                 for (int z = -1; z <= 1; z++) {
-                    if (x == 0 && y == 0 && z == 0) continue;
+                    if ((x == 0 && y == 0) || (x == 0 && z == 0) || (y == 0 && z == 0)) {
+                        continue;
+                    }
                     offsets[cursor++] = x;
                     offsets[cursor++] = y;
                     offsets[cursor++] = z;
@@ -1355,7 +1465,9 @@ public final class RedstoneLagDetectorModule implements Listener {
             if (previousCapacity != nextCapacity) {
                 final long now = System.nanoTime();
                 for (WorldState state : worlds.values()) {
-                    state.adjustBlockWindowCapacity(nextCapacity, now);
+                    synchronized (state) {
+                        state.adjustBlockWindowCapacity(nextCapacity, now);
+                    }
                 }
                 owner.getLogger().info("[NoLag][Redstone] Block window capacity changed from "
                         + previousCapacity + " to " + nextCapacity
@@ -1380,7 +1492,9 @@ public final class RedstoneLagDetectorModule implements Listener {
         } else {
             final long now = System.nanoTime();
             for (WorldState state : worlds.values()) {
-                state.pruneLimited(now);
+                synchronized (state) {
+                    state.pruneLimited(now);
+                }
             }
             if (maintenanceTask == null || maintenanceTask.isCancelled()) {
                 startMaintenanceTask();
@@ -1415,13 +1529,33 @@ public final class RedstoneLagDetectorModule implements Listener {
         boolean test(long value);
     }
 
+    static final class EvaluationScratch {
+        double confidence;
+        boolean areaAssisted;
+        double blockRate;
+        int regionWeightedEvents;
+        int regionHotBlocks;
+        long freezeNanos;
+
+        void reset() {
+            confidence = 0.0D;
+            areaAssisted = false;
+            blockRate = 0.0D;
+            regionWeightedEvents = 0;
+            regionHotBlocks = 0;
+            freezeNanos = 0L;
+        }
+    }
+
     static final class WorldState {
         final LongLruMap<BlockHeat> blocks = new LongLruMap<>(MAX_TRACKED_BLOCKS_PER_WORLD);
         final LongLruMap<ChunkHeat> chunks = new LongLruMap<>(MAX_TRACKED_CHUNKS_PER_WORLD);
-        final LongLruMap<Long> activeFreezes = new LongLruMap<>(MAX_ACTIVE_FREEZES_PER_WORLD);
+        final LongLongLruMap activeFreezes = new LongLongLruMap(MAX_ACTIVE_FREEZES_PER_WORLD);
         final RecoveryRing recoveryQueue = new RecoveryRing(RECOVERY_RING_CAPACITY);
         final ChunkHeat worldHeat = new ChunkHeat();
-        boolean capacityWarningLogged;
+        final EvaluationScratch evalScratch = new EvaluationScratch();
+        boolean blockCapacityWarningLogged;
+        boolean chunkCapacityWarningLogged;
 
         int totalEntries() {
             return blocks.size() + chunks.size();
@@ -1440,7 +1574,7 @@ public final class RedstoneLagDetectorModule implements Listener {
                 return;
             }
             activeFreezes.pruneAll((slot, freezeUntil) -> {
-                if (freezeUntil == null || now - freezeUntil >= 0L) {
+                if (now - freezeUntil >= 0L) {
                     long blockKey = activeFreezes.keyAtSlot(slot);
                     recoveryQueue.add(blockKey);
                     BlockHeat heat = blocks.peek(blockKey);
@@ -2167,6 +2301,266 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
     }
 
+    static final class LongLongLruMap {
+        static final int EMPTY = -1;
+
+        @FunctionalInterface
+        interface SlotPredicate {
+            boolean shouldRemove(int slot, long value);
+        }
+
+        private final int maxCapacity;
+        private int[] buckets;
+        private long[] keys;
+        private long[] values;
+        private boolean[] occupied;
+        private int[] hashNext;
+        private int[] lruPrev;
+        private int[] lruNext;
+        private int lruHead = EMPTY;
+        private int lruTail = EMPTY;
+        private int freeHead = EMPTY;
+        private int allocated;
+        private int size;
+
+        LongLongLruMap(int maxCapacity) {
+            this.maxCapacity = Math.max(1, maxCapacity);
+            int initialSlots = Math.min(32, this.maxCapacity);
+            this.buckets = new int[64];
+            Arrays.fill(this.buckets, EMPTY);
+            this.keys = new long[initialSlots];
+            this.values = new long[initialSlots];
+            this.occupied = new boolean[initialSlots];
+            this.hashNext = new int[initialSlots];
+            this.lruPrev = new int[initialSlots];
+            this.lruNext = new int[initialSlots];
+            Arrays.fill(this.hashNext, EMPTY);
+            Arrays.fill(this.lruPrev, EMPTY);
+            Arrays.fill(this.lruNext, EMPTY);
+        }
+
+        long peekOrDefault(long key, long fallback) {
+            int slot = findSlot(key);
+            return slot == EMPTY ? fallback : values[slot];
+        }
+
+        void put(long key, long value) {
+            int slot = findSlot(key);
+            if (slot != EMPTY) {
+                values[slot] = value;
+                moveToHead(slot);
+                return;
+            }
+            if (size >= maxCapacity && lruTail != EMPTY) {
+                removeSlot(lruTail);
+            }
+            int targetSlot = allocateSlot();
+            if (size + 1 > (buckets.length * 3) / 4) {
+                rehash(buckets.length * 2);
+            }
+            int b = hashIndex(key, buckets.length - 1);
+            keys[targetSlot] = key;
+            values[targetSlot] = value;
+            occupied[targetSlot] = true;
+            hashNext[targetSlot] = buckets[b];
+            buckets[b] = targetSlot;
+            linkAsHead(targetSlot);
+            size++;
+        }
+
+        boolean remove(long key) {
+            int b = hashIndex(key, buckets.length - 1);
+            int cur = buckets[b];
+            int prevHash = EMPTY;
+            while (cur != EMPTY) {
+                if (keys[cur] == key) {
+                    if (prevHash == EMPTY) {
+                        buckets[b] = hashNext[cur];
+                    } else {
+                        hashNext[prevHash] = hashNext[cur];
+                    }
+                    unlinkLru(cur);
+                    releaseSlot(cur);
+                    size--;
+                    return true;
+                }
+                prevHash = cur;
+                cur = hashNext[cur];
+            }
+            return false;
+        }
+
+        void removeSlot(int slot) {
+            long key = keys[slot];
+            int b = hashIndex(key, buckets.length - 1);
+            int cur = buckets[b];
+            int prevHash = EMPTY;
+            while (cur != EMPTY) {
+                if (cur == slot) {
+                    if (prevHash == EMPTY) {
+                        buckets[b] = hashNext[cur];
+                    } else {
+                        hashNext[prevHash] = hashNext[cur];
+                    }
+                    unlinkLru(slot);
+                    releaseSlot(slot);
+                    size--;
+                    return;
+                }
+                prevHash = cur;
+                cur = hashNext[cur];
+            }
+        }
+
+        void removeMatchingKeys(LongPredicate predicate) {
+            for (int i = 0; i < allocated; i++) {
+                if (occupied[i] && predicate.test(keys[i])) {
+                    removeSlot(i);
+                }
+            }
+        }
+
+        void pruneFromTail(int budget, SlotPredicate predicate) {
+            if (size == 0 || budget <= 0) {
+                return;
+            }
+            int cur = lruTail;
+            int checked = 0;
+            while (cur != EMPTY && checked < budget) {
+                int prev = lruPrev[cur];
+                if (occupied[cur] && predicate.shouldRemove(cur, values[cur])) {
+                    removeSlot(cur);
+                }
+                cur = prev;
+                checked++;
+            }
+        }
+
+        void pruneAll(SlotPredicate predicate) {
+            pruneFromTail(size, predicate);
+        }
+
+        long keyAtSlot(int slot) {
+            return keys[slot];
+        }
+
+        int size() {
+            return size;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        private int findSlot(long key) {
+            int b = hashIndex(key, buckets.length - 1);
+            int slot = buckets[b];
+            while (slot != EMPTY) {
+                if (keys[slot] == key) {
+                    return slot;
+                }
+                slot = hashNext[slot];
+            }
+            return EMPTY;
+        }
+
+        private int allocateSlot() {
+            if (freeHead != EMPTY) {
+                int slot = freeHead;
+                freeHead = hashNext[slot];
+                hashNext[slot] = EMPTY;
+                return slot;
+            }
+            if (allocated == keys.length) {
+                growSlots();
+            }
+            return allocated++;
+        }
+
+        private void releaseSlot(int slot) {
+            occupied[slot] = false;
+            values[slot] = 0L;
+            keys[slot] = 0L;
+            hashNext[slot] = freeHead;
+            freeHead = slot;
+        }
+
+        private void growSlots() {
+            int nextLength = Math.min(maxCapacity, keys.length * 2);
+            if (nextLength <= keys.length) {
+                nextLength = keys.length + 1;
+            }
+            int oldLength = keys.length;
+            keys = Arrays.copyOf(keys, nextLength);
+            values = Arrays.copyOf(values, nextLength);
+            occupied = Arrays.copyOf(occupied, nextLength);
+            hashNext = Arrays.copyOf(hashNext, nextLength);
+            lruPrev = Arrays.copyOf(lruPrev, nextLength);
+            lruNext = Arrays.copyOf(lruNext, nextLength);
+            Arrays.fill(hashNext, oldLength, nextLength, EMPTY);
+            Arrays.fill(lruPrev, oldLength, nextLength, EMPTY);
+            Arrays.fill(lruNext, oldLength, nextLength, EMPTY);
+        }
+
+        private void rehash(int nextBucketCount) {
+            int[] nextBuckets = new int[nextBucketCount];
+            Arrays.fill(nextBuckets, EMPTY);
+            int mask = nextBucketCount - 1;
+            for (int slot = 0; slot < allocated; slot++) {
+                if (occupied[slot]) {
+                    int b = hashIndex(keys[slot], mask);
+                    hashNext[slot] = nextBuckets[b];
+                    nextBuckets[b] = slot;
+                }
+            }
+            buckets = nextBuckets;
+        }
+
+        private void moveToHead(int slot) {
+            if (slot == lruHead) {
+                return;
+            }
+            unlinkLru(slot);
+            linkAsHead(slot);
+        }
+
+        private void linkAsHead(int slot) {
+            lruPrev[slot] = EMPTY;
+            lruNext[slot] = lruHead;
+            if (lruHead != EMPTY) {
+                lruPrev[lruHead] = slot;
+            }
+            lruHead = slot;
+            if (lruTail == EMPTY) {
+                lruTail = slot;
+            }
+        }
+
+        private void unlinkLru(int slot) {
+            int p = lruPrev[slot];
+            int n = lruNext[slot];
+            if (p != EMPTY) {
+                lruNext[p] = n;
+            } else {
+                lruHead = n;
+            }
+            if (n != EMPTY) {
+                lruPrev[n] = p;
+            } else {
+                lruTail = p;
+            }
+            lruPrev[slot] = EMPTY;
+            lruNext[slot] = EMPTY;
+        }
+
+        private static int hashIndex(long k, int mask) {
+            k ^= (k >>> 33);
+            k *= 0xff51afd7ed558ccdL;
+            k ^= (k >>> 33);
+            return ((int) k) & mask;
+        }
+    }
+
     private static final class BukkitTaskHandleAdapter implements SchedulerAdapter.TaskHandle {
         private final org.bukkit.scheduler.BukkitTask task;
 
@@ -2191,12 +2585,19 @@ public final class RedstoneLagDetectorModule implements Listener {
     }
 
     static final class RecoveryRing {
-        private final long[] keys;
+        private final int maxCapacity;
+        private long[] keys;
         private int head;
         private int count;
 
         RecoveryRing(int capacity) {
-            this.keys = new long[Math.max(16, capacity)];
+            this(capacity, MAX_RECOVERY_RING_CAPACITY);
+        }
+
+        RecoveryRing(int initialCapacity, int maxCapacity) {
+            int startCap = Math.max(16, initialCapacity);
+            this.maxCapacity = Math.max(startCap, maxCapacity);
+            this.keys = new long[startCap];
         }
 
         synchronized void add(long key) {
@@ -2206,11 +2607,28 @@ public final class RedstoneLagDetectorModule implements Listener {
                 }
             }
             if (count == keys.length) {
-                head = (head + 1) % keys.length;
-                count--;
+                if (keys.length < maxCapacity) {
+                    grow();
+                } else {
+                    head = (head + 1) % keys.length;
+                    count--;
+                }
             }
             keys[(head + count) % keys.length] = key;
             count++;
+        }
+
+        private void grow() {
+            int nextLength = Math.min(maxCapacity, keys.length * 2);
+            if (nextLength <= keys.length) {
+                return;
+            }
+            long[] grown = new long[nextLength];
+            for (int i = 0; i < count; i++) {
+                grown[i] = keys[(head + i) % keys.length];
+            }
+            keys = grown;
+            head = 0;
         }
 
         synchronized long[] drain(int maxCount) {
@@ -2234,6 +2652,10 @@ public final class RedstoneLagDetectorModule implements Listener {
 
         synchronized int size() {
             return count;
+        }
+
+        synchronized int capacity() {
+            return keys.length;
         }
     }
 }

@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -93,5 +94,17 @@ class CommandSecurityModuleTest {
                 "gamemode", "gamemode", List.of(), "minecraft", Set.of()));
         assertFalse(CommandSecurityModule.matchesBlockedTarget(
                 "gamemode", "gamemode", List.of(), "minecraft", null));
+    }
+
+    @Test
+    void adminNotificationsAreThrottledWithinCooldownWindow() {
+        AtomicLong lastSent = new AtomicLong(Long.MIN_VALUE);
+        long cooldown = 2_000L;
+
+        assertTrue(CommandSecurityModule.shouldBroadcastAdminNotify(lastSent, 10_000L, cooldown));
+        assertFalse(CommandSecurityModule.shouldBroadcastAdminNotify(lastSent, 10_500L, cooldown));
+        assertFalse(CommandSecurityModule.shouldBroadcastAdminNotify(lastSent, 11_999L, cooldown));
+        assertTrue(CommandSecurityModule.shouldBroadcastAdminNotify(lastSent, 12_000L, cooldown));
+        assertFalse(CommandSecurityModule.shouldBroadcastAdminNotify(lastSent, 12_100L, cooldown));
     }
 }

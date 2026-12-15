@@ -31,9 +31,22 @@ class ItemExpiryModuleTest {
     }
 
     @Test
-    void defaultLifetimeMatchesVanilla() {
-        assertEquals(300, ItemExpiryModule.DEFAULT_LIFETIME_SECONDS);
+    void defaultLifetimeMatchesDocumentedDefaultAndExposesVanillaConstant() {
+        assertEquals(240, ItemExpiryModule.DEFAULT_LIFETIME_SECONDS);
+        assertEquals(300, ItemExpiryModule.VANILLA_LIFETIME_SECONDS);
         assertEquals(ItemExpiryModule.VANILLA_LIFETIME_SECONDS, ItemExpiryModule.getVanillaLifetimeSeconds());
+    }
+
+    @Test
+    void resolveSweepBudgetScalesDownUnderLowTpsOrHighMspt() {
+        ItemExpiryModule.SweepBudget healthy = ItemExpiryModule.resolveSweepBudget(20.0D, 15.0D);
+        ItemExpiryModule.SweepBudget moderate = ItemExpiryModule.resolveSweepBudget(18.0D, 35.0D);
+        ItemExpiryModule.SweepBudget critical = ItemExpiryModule.resolveSweepBudget(14.5D, 60.0D);
+
+        assertTrue(healthy.discoveryChunkLimit() > moderate.discoveryChunkLimit());
+        assertEquals(0, critical.discoveryChunkLimit());
+        assertEquals(0, critical.discoveryEntityLimit());
+        assertTrue(critical.expirySweepBudget() < moderate.expirySweepBudget());
     }
 
     @Test
@@ -58,5 +71,14 @@ class ItemExpiryModuleTest {
                 List.of(Enchantment.BINDING_CURSE, Enchantment.VANISHING_CURSE)));
         assertTrue(ItemExpiryModule.hasNonCurseEnchantments(
                 List.of(Enchantment.VANISHING_CURSE, Enchantment.UNBREAKING)));
+    }
+
+    @Test
+    void bootstrapRadiusAndChunkLimitAreStrictlyBounded() {
+        assertEquals(2, ItemExpiryModule.clampBootstrapPlayerRadius(0));
+        assertEquals(4, ItemExpiryModule.clampBootstrapPlayerRadius(4));
+        assertEquals(ItemExpiryModule.MAX_BOOTSTRAP_PLAYER_RADIUS,
+                ItemExpiryModule.clampBootstrapPlayerRadius(32));
+        assertEquals(4_096, ItemExpiryModule.MAX_BOOTSTRAP_CHUNKS);
     }
 }

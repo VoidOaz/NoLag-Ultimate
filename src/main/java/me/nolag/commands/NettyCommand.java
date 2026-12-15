@@ -75,6 +75,9 @@ public final class NettyCommand implements SubCommand {
 
     @Override
     public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length != 2) {
+            return List.of();
+        }
         List<String> options = new ArrayList<>(ADMIN_SUBCOMMANDS.size() + READ_SUBCOMMANDS.size());
         options.addAll(READ_SUBCOMMANDS);
         if (ctx.has("nolag.netty.admin")) {

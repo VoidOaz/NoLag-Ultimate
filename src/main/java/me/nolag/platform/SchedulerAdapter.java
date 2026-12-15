@@ -3,7 +3,6 @@ package me.nolag.platform;
 import me.nolag.NoLag;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
-import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -487,6 +486,46 @@ public final class SchedulerAdapter {
         return handle;
     }
 
+    public boolean runEntityForShutdown(Entity entity, Runnable runnable) {
+        if (runnable == null || entity == null) {
+            return false;
+        }
+        if (!foliaDetected) {
+            if (Bukkit.isPrimaryThread()) {
+                if (entity.isValid()) {
+                    runnable.run();
+                }
+                return true;
+            }
+            if (!plugin.isEnabled()) {
+                return false;
+            }
+            try {
+                Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (entity.isValid()) {
+                        runnable.run();
+                    }
+                });
+                return true;
+            } catch (RuntimeException | LinkageError ignored) {
+                return false;
+            }
+        }
+        if (!foliaEnabled || !plugin.isEnabled() || entityGetScheduler == null || entityRun == null) {
+            return false;
+        }
+        Object scheduler = invokeEntityGetScheduler(entity);
+        if (scheduler == null) {
+            return false;
+        }
+        Runnable guarded = () -> {
+            if (entity.isValid()) {
+                runnable.run();
+            }
+        };
+        return invokeEntityRun(scheduler, asConsumer(guarded), null) != null;
+    }
+
     public TaskHandle runEntityLater(Entity entity, Runnable runnable, long delayTicks) {
         return runEntityLater(entity, runnable, null, delayTicks);
     }
@@ -952,11 +991,11 @@ public final class SchedulerAdapter {
     }
 
     @SuppressWarnings("unchecked")
-    private static Consumer<Object> asConsumer(Runnable runnable) {
+    static Consumer<Object> asConsumer(Runnable runnable) {
         if (runnable instanceof Consumer<?> consumer) {
             return (Consumer<Object>) consumer;
         }
-        return new Callback(runnable);
+        return ignored -> runnable.run();
     }
 
     private static Runnable asConsumerRunnable(Runnable runnable, Runnable cleanup) {

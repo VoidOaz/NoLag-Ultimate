@@ -258,4 +258,64 @@ class FluidFloodStructuresTest {
         assertFalse(module.tryConsumeInspectionTick(tick0, 4));
         assertTrue(module.tryConsumeInspectionTick(tick0 + 1L, 4));
     }
+
+    @Test
+    void netherLavaScalingRaisesEffectiveBurstThresholds() {
+        assertEquals(128, FluidFloodProtectionModule.effectiveFlowBurstThreshold(false, 128));
+        assertEquals(256, FluidFloodProtectionModule.effectiveFlowBurstThreshold(true, 128));
+        assertEquals(256, FluidFloodProtectionModule.effectiveCriticalFlowBurstThreshold(false, 128, 256));
+        assertEquals(512, FluidFloodProtectionModule.effectiveCriticalFlowBurstThreshold(true, 256, 256));
+    }
+
+    @Test
+    void stationaryFarmsAreNotConfirmedWithoutActiveFloodEvidence() {
+        FluidFloodProtectionModule.Settings cfg =
+                new FluidFloodProtectionModule.Settings(3, 16, 4, 2, 128, 256, 16);
+
+        FluidFloodProtectionModule.MachineSignature stationaryFarmSig =
+                new FluidFloodProtectionModule.MachineSignature(true, false, true, false, true, true, 3);
+        FluidFloodProtectionModule.MachineTrack stationaryFarm =
+                new FluidFloodProtectionModule.MachineTrack(0, 64, 0, BlockFace.NORTH, 1, 1_000L);
+        for (int i = 0; i < 6; i++) {
+            stationaryFarm.observe(0, 64, 0, BlockFace.NORTH, 1,
+                    stationaryFarmSig, false, 1_000L + i * 100L, 1_800_000_000L);
+        }
+        stationaryFarm.noteFlowBurst(1_700L);
+        assertFalse(stationaryFarm.moving);
+        assertFalse(stationaryFarm.isConfirmedForSuppression(cfg));
+
+        FluidFloodProtectionModule.MachineSignature flyingFlooderSig =
+                new FluidFloodProtectionModule.MachineSignature(true, true, true, false, false, true, 2);
+        FluidFloodProtectionModule.MachineTrack flyingFlooder =
+                new FluidFloodProtectionModule.MachineTrack(10, 80, 10, BlockFace.EAST, 15, 1_000L);
+        for (int i = 0; i < 5; i++) {
+            flyingFlooder.observe(10 + i, 80, 10, BlockFace.EAST, 15,
+                    flyingFlooderSig, true, 1_000L + i * 100L, 1_800_000_000L);
+        }
+        for (int i = 0; i < 4; i++) {
+            flyingFlooder.noteFlowBurst(1_600L + i * 10L);
+        }
+        assertTrue(flyingFlooder.moving);
+        assertTrue(flyingFlooder.isConfirmedForSuppression(cfg));
+    }
+
+    @Test
+    void packedSignatureMatchesMachineHintAndMaskWithoutAllocation() {
+        long empty = FluidFloodProtectionModule.packSignature(
+                false, false, false, false, false, false, 0);
+        assertFalse(FluidFloodProtectionModule.hasMachineHint(empty));
+        assertEquals(0, FluidFloodProtectionModule.signatureMask(empty, false));
+        assertEquals(0, FluidFloodProtectionModule.signatureRedstoneSignals(empty));
+
+        long packed = FluidFloodProtectionModule.packSignature(
+                true, true, false, true, true, true, 5);
+        assertTrue(FluidFloodProtectionModule.hasMachineHint(packed));
+        assertEquals(5, FluidFloodProtectionModule.signatureRedstoneSignals(packed));
+        assertEquals(1 | 2 | 4 | 16 | 32, FluidFloodProtectionModule.signatureMask(packed, false));
+
+        FluidFloodProtectionModule.MachineTrack track =
+                new FluidFloodProtectionModule.MachineTrack(5, 70, 5, BlockFace.EAST, 1, 1_000L);
+        track.observe(6, 70, 5, BlockFace.EAST, 1, packed, true, 2_000L, 1_800_000_000L);
+        assertEquals(1 | 2 | 4 | 16 | 32, track.recentSignatureMask());
+    }
 }

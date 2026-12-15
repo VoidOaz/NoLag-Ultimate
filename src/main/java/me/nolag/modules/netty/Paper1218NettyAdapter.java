@@ -18,6 +18,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -33,6 +34,8 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
 
     private volatile ResolvedBindings bindings;
     private volatile long lastInitializationAttemptNanos = Long.MIN_VALUE;
+    private final AtomicBoolean loggedPlayerLookupFailure = new AtomicBoolean();
+    private final AtomicBoolean loggedListenerDiscoveryFailure = new AtomicBoolean();
 
     private record ResolvedBindings(
             MethodHandle craftServerGetServer,
@@ -85,7 +88,8 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             if (throwable instanceof Error error) {
                 throw error;
             }
-            logger.log(Level.FINE, "[NoLag-Netty] Player channel lookup failed for " + player.getName(), throwable);
+            Level level = loggedPlayerLookupFailure.compareAndSet(false, true) ? Level.WARNING : Level.FINE;
+            logger.log(level, "[NoLag-Netty] Player channel lookup failed for " + player.getName(), throwable);
             return null;
         }
     }
@@ -153,7 +157,8 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             if (throwable instanceof Error error) {
                 throw error;
             }
-            logger.log(Level.FINE, "[NoLag-Netty] Listener channel discovery failed", throwable);
+            Level level = loggedListenerDiscoveryFailure.compareAndSet(false, true) ? Level.WARNING : Level.FINE;
+            logger.log(level, "[NoLag-Netty] Listener channel discovery failed", throwable);
             return List.of();
         }
     }
@@ -195,19 +200,19 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             MethodHandle minecraftServerGetConnection = null;
             List<MethodHandle> listenerListGetters = List.of();
             if (craftServerGetServerMethod == null) {
-                logger.fine("[NoLag-Netty] CraftServer#getServer was not found; early listener guard is unavailable.");
+                logger.warning("[NoLag-Netty] CraftServer#getServer was not found; early listener guard is unavailable.");
             } else {
                 craftServerGetServer = unreflectMethod(craftServerGetServerMethod).asType(OBJECT_TO_OBJECT);
                 Class<?> minecraftServerClass = craftServerGetServerMethod.getReturnType();
                 Method getConnectionMethod = findMethod(minecraftServerClass, "getConnection");
                 if (getConnectionMethod == null) {
-                    logger.fine("[NoLag-Netty] MinecraftServer#getConnection was not found; early listener guard is unavailable.");
+                    logger.warning("[NoLag-Netty] MinecraftServer#getConnection was not found; early listener guard is unavailable.");
                 } else {
                     minecraftServerGetConnection = unreflectMethod(getConnectionMethod).asType(OBJECT_TO_OBJECT);
                     Class<?> serverConnectionClass = getConnectionMethod.getReturnType();
                     List<Field> listenerListFields = findListFields(serverConnectionClass);
                     if (listenerListFields.isEmpty()) {
-                        logger.fine("[NoLag-Netty] Server connection listener lists were not found; early listener guard is unavailable.");
+                        logger.warning("[NoLag-Netty] Server connection listener lists were not found; early listener guard is unavailable.");
                     } else {
                         List<MethodHandle> getters = new ArrayList<>(listenerListFields.size());
                         for (Field field : listenerListFields) {
@@ -227,7 +232,7 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
 
             Class<?> serverPlayerClass = craftPlayerGetHandleMethod.getReturnType();
             Field playerConnectionField = findField(serverPlayerClass,
-                    field -> containsConnectionType(field.getType()),
+                    field -> containsConnectionType(field.getType()) && hasChannelChain(field.getType()),
                     "connection", "b", "c");
             if (playerConnectionField == null) {
                 throw new NoSuchFieldException("Server player connection");
@@ -236,9 +241,7 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
                     .asType(OBJECT_TO_OBJECT);
 
             Class<?> packetListenerClass = playerConnectionField.getType();
-            Field networkManagerField = findField(packetListenerClass,
-                    field -> containsNetworkManagerType(field.getType()),
-                    "connection", "networkManager", "a", "c", "e", "h");
+            Field networkManagerField = findNetworkManagerField(packetListenerClass);
             MethodHandle networkManagerGetter = networkManagerField == null
                     ? null
                     : PRIVATE_LOOKUP.unreflectGetter(networkManagerField).asType(OBJECT_TO_OBJECT);
@@ -246,9 +249,7 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             Class<?> channelOwnerClass = networkManagerField == null
                     ? packetListenerClass
                     : networkManagerField.getType();
-            Field channelField = findField(channelOwnerClass,
-                    field -> Channel.class.isAssignableFrom(field.getType()),
-                    "channel", "m", "k", "n");
+            Field channelField = findChannelField(channelOwnerClass);
             if (channelField == null) {
                 throw new NoSuchFieldException("Netty channel");
             }
@@ -379,6 +380,22 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             }
         }
         return null;
+    }
+
+    private static Field findNetworkManagerField(Class<?> packetListenerClass) {
+        return findField(packetListenerClass,
+                field -> containsNetworkManagerType(field.getType()) && findChannelField(field.getType()) != null,
+                "connection", "networkManager", "a", "c", "e", "h");
+    }
+
+    private static Field findChannelField(Class<?> channelOwnerClass) {
+        return findField(channelOwnerClass,
+                field -> Channel.class.isAssignableFrom(field.getType()),
+                "channel", "m", "k", "n");
+    }
+
+    private static boolean hasChannelChain(Class<?> packetListenerClass) {
+        return findNetworkManagerField(packetListenerClass) != null || findChannelField(packetListenerClass) != null;
     }
 
     private static boolean containsConnectionType(Class<?> type) {

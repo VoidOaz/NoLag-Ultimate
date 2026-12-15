@@ -1,11 +1,13 @@
 package me.nolag;
 
+import me.nolag.commands.Chat;
 import me.nolag.commands.NoLagCommand;
+import me.nolag.commands.WorldStatsCache;
+import me.nolag.config.ConfigIOStore;
+import me.nolag.config.ConfigMigrationService;
+import me.nolag.gui.DashboardGUI;
 import me.nolag.modules.anticheat.AntiCheatModule;
 import me.nolag.modules.antidupe.DupeProtectionModule;
-import me.nolag.gui.DashboardGUI;
-import org.bstats.bukkit.Metrics;
-import org.bstats.charts.SimplePie;
 import me.nolag.modules.antiexploit.NetherChunkProtectionModule;
 import me.nolag.modules.armorstand.ArmorStandModule;
 import me.nolag.modules.chunk.ChunkOptimizationModule;
@@ -18,52 +20,62 @@ import me.nolag.modules.item.ItemStackerModule;
 import me.nolag.modules.mobstacker.MobStackerModule;
 import me.nolag.modules.netty.NettyProtectionModule;
 import me.nolag.modules.physics.PhysicsOptimizationModule;
-import me.nolag.modules.redstone.RedstoneLagDetectorModule;
 import me.nolag.modules.plugins.PluginLagWatcherModule;
 import me.nolag.modules.ramfixer.RamFixerModule;
+import me.nolag.modules.redstone.RedstoneLagDetectorModule;
 import me.nolag.modules.tnt.TNTProtectionModule;
 import me.nolag.modules.world.WorldOptimizationModule;
 import me.nolag.performance.PerformanceImpactAnalyzer;
 import me.nolag.platform.PlatformDetector;
 import me.nolag.platform.SchedulerAdapter;
-import me.nolag.tps.TPSMonitor;
-import me.nolag.version.VersionChecker;
-import me.nolag.text.AdventureText;
-import net.kyori.adventure.text.Component;
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.AtomicMoveNotSupportedException;
-import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Consumer;
-import java.util.function.IntSupplier;
-import java.util.logging.Level;
-import me.nolag.commands.Chat;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import me.nolag.status.ModuleStatusRegistry;
+import me.nolag.text.AdventureText;
+import me.nolag.tps.TPSMonitor;
+import me.nolag.version.VersionChecker;
+import net.kyori.adventure.text.Component;
+import org.bstats.bukkit.Metrics;
+import org.bstats.charts.SimplePie;
 import org.bukkit.command.PluginCommand;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+
 public final class NoLag extends JavaPlugin {
 
-    private static final int ANTICHEAT_CONFIG_VERSION = 2;
     private static final long RELOAD_LOCK_STALE_NANOS = 30_000_000_000L;
     private static final long CACHE_TRIM_BUDGET_NANOS = 2_000_000L;
+    private static final String DEFAULT_RELOAD_SUCCESS = "&aConfiguration successfully reloaded!";
 
     public record MessageSettings(String prefix, String noPermission, String reloadSuccess) { }
 
-    private record ReloadLock(long token, long startedAtNanos) { }
+    record ReloadLock(long token, long startedAtNanos) { }
+
+    record TrimStep(String name, IntSupplier action) { }
+
+    static final class TrimExecutionState {
+        int cursor;
+    }
 
     private SchedulerAdapter schedulerAdapter;
     private VersionChecker versionChecker;
@@ -90,22 +102,31 @@ public final class NoLag extends JavaPlugin {
     private Metrics metrics;
     private AntiCheatModule antiCheatModule;
     private DupeProtectionModule dupeProtectionModule;
+    private final WorldStatsCache worldStatsCache = new WorldStatsCache();
+    private final ConfigIOStore configStore = new ConfigIOStore();
     private final Object configMemoryLock = new Object();
-    private final Object configDiskLock = new Object();
+    private final Object reloadApplyMonitor = new Object();
     private final AtomicReference<ReloadLock> reloadLock = new AtomicReference<>();
     private final AtomicLong reloadSequence = new AtomicLong();
-    private final AtomicLong configSaveSequence = new AtomicLong();
-    private final AtomicLong latestWrittenSaveSequence = new AtomicLong();
+    private final Set<String> failedStartupModules = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final ReentrantLock cacheTrimLock = new ReentrantLock();
+    private final AtomicInteger cacheTrimCursor = new AtomicInteger();
+    private volatile FileConfiguration activeConfig;
+    private volatile boolean lastConfigLoadHealthy;
+    private volatile boolean startupCompleted;
+    private volatile boolean shuttingDown;
     private volatile MessageSettings messageSettings = new MessageSettings(
             Chat.DEFAULT_PREFIX,
             Chat.DEFAULT_NO_PERMISSION,
-            "&aConfiguration successfully reloaded!"
+            DEFAULT_RELOAD_SUCCESS
     );
     private TaskHandle cacheTrimTask;
-    private int cacheTrimCursor;
 
     @Override
     public void onEnable() {
+        this.startupCompleted = false;
+        this.shuttingDown = false;
+        this.failedStartupModules.clear();
         PlatformDetector.resetCache();
         if (!PlatformDetector.enforceSupportedPlatform(this)) {
             return;
@@ -120,9 +141,16 @@ public final class NoLag extends JavaPlugin {
         registerModuleListeners();
         startModuleTasks();
         setupMetricsAndCommands();
+        this.startupCompleted = true;
 
+        String version = getPluginVersion();
         getLogger().info("=========================================================");
-        getLogger().info(" NoLag-Ultimate v" + getPluginMeta().getVersion() + " successfully activated!");
+        if (failedStartupModules.isEmpty()) {
+            getLogger().info(" NoLag-Ultimate v" + version + " successfully activated!");
+        } else {
+            getLogger().warning(" NoLag-Ultimate v" + version + " activated with degraded modules ("
+                    + String.join(", ", failedStartupModules) + "); check earlier errors.");
+        }
         getLogger().info(" Running on MC " + versionChecker.getServerVersionString() + " (" + PlatformDetector.getPlatformName(detectedPlatform) + " Optimized)");
         getLogger().info(" Core optimization layers are active; platform-specific features use safe fallbacks.");
         getLogger().info("=========================================================");
@@ -157,12 +185,22 @@ public final class NoLag extends JavaPlugin {
         }
 
         saveDefaultConfig();
-        boolean migratedInitial;
-        synchronized (configMemoryLock) {
-            migratedInitial = runConfigMigrations();
-        }
-        if (migratedInitial) {
-            saveConfig();
+        reloadConfigInternal();
+        boolean migratedInitial = false;
+        if (lastConfigLoadHealthy) {
+            synchronized (configMemoryLock) {
+                FileConfiguration current = getConfig();
+                YamlConfiguration workingCopy = ConfigIOStore.cloneWithDefaults(current);
+                migratedInitial = runConfigMigrations(workingCopy);
+                if (migratedInitial) {
+                    this.activeConfig = workingCopy;
+                }
+            }
+            if (migratedInitial) {
+                saveConfig();
+            }
+        } else {
+            getLogger().warning("Skipping config migrations and saving on startup because config.yml could not be parsed cleanly.");
         }
         refreshMessageSettings();
         final int cooldownCacheSize;
@@ -171,93 +209,181 @@ public final class NoLag extends JavaPlugin {
         }
         me.nolag.commands.CommandCooldowns.configure(cooldownCacheSize);
 
-        this.tpsMonitor = new TPSMonitor(this);
-        this.tpsMonitor.start();
-        this.performanceAnalyzer = new PerformanceImpactAnalyzer(this);
+        this.tpsMonitor = initModuleSafely("TPSMonitor", () -> {
+            TPSMonitor monitor = new TPSMonitor(this);
+            monitor.start();
+            return monitor;
+        });
+        this.performanceAnalyzer = initModuleSafely("PerformanceImpactAnalyzer", () -> new PerformanceImpactAnalyzer(this));
         return true;
     }
 
+    private <T> T initModuleSafely(String moduleName, Supplier<T> factory) {
+        try {
+            return factory.get();
+        } catch (RuntimeException | LinkageError exception) {
+            failedStartupModules.add(moduleName);
+            getLogger().log(Level.SEVERE, "Failed to initialize module " + moduleName + "; continuing without it.", exception);
+            return null;
+        }
+    }
+
+    private void runModuleActionSafely(String moduleName, String phase, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException | LinkageError exception) {
+            failedStartupModules.add(moduleName);
+            getLogger().log(Level.SEVERE, "Failed during " + phase + " for module " + moduleName + "; continuing.", exception);
+        }
+    }
+
     private void initializeModules() {
-        this.ramFixerModule = new RamFixerModule(this);
-        this.entityCullingModule = new EntityCullingModule(this);
-        this.mobStackerModule = new MobStackerModule(this);
-        this.itemStackerModule = new ItemStackerModule(this);
-        this.itemExpiryModule = new ItemExpiryModule(this);
-        this.chunkModule = new ChunkOptimizationModule(this);
-        this.physicsModule = new PhysicsOptimizationModule(this);
-        this.tntModule = new TNTProtectionModule(this);
-        this.armorStandModule = new ArmorStandModule(this);
-        this.worldModule = new WorldOptimizationModule(this);
-        this.commandSecurityModule = new CommandSecurityModule(this);
-        this.entityAIModule = new EntityAIOptimizationModule(this);
-        this.dashboardGUI = new DashboardGUI(this);
-        this.netherChunkModule = new NetherChunkProtectionModule(this);
-        this.fluidFloodModule = new FluidFloodProtectionModule(this);
-        this.redstoneLagDetectorModule = new RedstoneLagDetectorModule(this, this.schedulerAdapter);
-        this.pluginWatcherModule = new PluginLagWatcherModule(this);
-        this.nettyProtectionModule = new NettyProtectionModule(this);
-        this.antiCheatModule = new AntiCheatModule(this);
-        this.dupeProtectionModule = new DupeProtectionModule(this);
+        this.ramFixerModule = initModuleSafely("RamFixer", () -> new RamFixerModule(this));
+        this.entityCullingModule = initModuleSafely("EntityCulling", () -> new EntityCullingModule(this));
+        this.mobStackerModule = initModuleSafely("MobStacker", () -> new MobStackerModule(this));
+        this.itemStackerModule = initModuleSafely("ItemStacker", () -> new ItemStackerModule(this));
+        this.itemExpiryModule = initModuleSafely("ItemExpiry", () -> new ItemExpiryModule(this));
+        this.chunkModule = initModuleSafely("ChunkOptimization", () -> new ChunkOptimizationModule(this));
+        this.physicsModule = initModuleSafely("PhysicsOptimization", () -> new PhysicsOptimizationModule(this));
+        this.tntModule = initModuleSafely("TNTProtection", () -> new TNTProtectionModule(this));
+        this.armorStandModule = initModuleSafely("ArmorStand", () -> new ArmorStandModule(this));
+        this.worldModule = initModuleSafely("WorldOptimization", () -> new WorldOptimizationModule(this));
+        this.commandSecurityModule = initModuleSafely("CommandSecurity", () -> new CommandSecurityModule(this));
+        this.entityAIModule = initModuleSafely("EntityAIOptimization", () -> new EntityAIOptimizationModule(this));
+        this.dashboardGUI = initModuleSafely("DashboardGUI", () -> new DashboardGUI(this));
+        this.netherChunkModule = initModuleSafely("NetherChunkProtection", () -> new NetherChunkProtectionModule(this));
+        this.fluidFloodModule = initModuleSafely("FluidFloodProtection", () -> new FluidFloodProtectionModule(this));
+        this.redstoneLagDetectorModule = initModuleSafely("RedstoneLagDetector", () -> new RedstoneLagDetectorModule(this, this.schedulerAdapter));
+        this.pluginWatcherModule = initModuleSafely("PluginLagWatcher", () -> new PluginLagWatcherModule(this));
+        this.nettyProtectionModule = initModuleSafely("NettyProtection", () -> new NettyProtectionModule(this));
+        this.antiCheatModule = initModuleSafely("AntiCheat", () -> new AntiCheatModule(this));
+        this.dupeProtectionModule = initModuleSafely("DupeProtection", () -> new DupeProtectionModule(this));
     }
 
     private void registerModuleListeners() {
         var pm = getServer().getPluginManager();
-        pm.registerEvents(ramFixerModule, this);
-        ramFixerModule.start();
-        pm.registerEvents(entityCullingModule, this);
-        pm.registerEvents(mobStackerModule, this);
-        pm.registerEvents(itemStackerModule, this);
-        pm.registerEvents(itemExpiryModule, this);
-        pm.registerEvents(chunkModule, this);
-        pm.registerEvents(physicsModule, this);
-        pm.registerEvents(tntModule, this);
-        pm.registerEvents(armorStandModule, this);
-        var paperArmorStandListener = armorStandModule.createPaperListenerIfSupported();
-        if (paperArmorStandListener != null) {
-            pm.registerEvents(paperArmorStandListener, this);
+        if (ramFixerModule != null) {
+            runModuleActionSafely("RamFixer", "listener registration", () -> {
+                pm.registerEvents(ramFixerModule, this);
+                ramFixerModule.start();
+            });
         }
-        pm.registerEvents(worldModule, this);
-        pm.registerEvents(commandSecurityModule, this);
-        pm.registerEvents(entityAIModule, this);
-        pm.registerEvents(dashboardGUI, this);
-        pm.registerEvents(netherChunkModule, this);
-        pm.registerEvents(fluidFloodModule, this);
-        fluidFloodModule.start();
-        pm.registerEvents(redstoneLagDetectorModule, this);
-        redstoneLagDetectorModule.start();
-        pm.registerEvents(nettyProtectionModule, this);
-        antiCheatModule.registerListeners(pm);
-        pm.registerEvents(dupeProtectionModule, this);
+        if (entityCullingModule != null) {
+            runModuleActionSafely("EntityCulling", "listener registration", () -> {
+                pm.registerEvents(entityCullingModule, this);
+                var paperListener = entityCullingModule.createPaperListenerIfSupported();
+                if (paperListener != null) {
+                    pm.registerEvents(paperListener, this);
+                }
+            });
+        }
+        if (mobStackerModule != null) {
+            runModuleActionSafely("MobStacker", "listener registration", () -> pm.registerEvents(mobStackerModule, this));
+        }
+        if (itemStackerModule != null) {
+            runModuleActionSafely("ItemStacker", "listener registration", () -> {
+                pm.registerEvents(itemStackerModule, this);
+                var paperListener = itemStackerModule.createPaperListenerIfSupported();
+                if (paperListener != null) {
+                    pm.registerEvents(paperListener, this);
+                }
+            });
+        }
+        if (itemExpiryModule != null) {
+            runModuleActionSafely("ItemExpiry", "listener registration", () -> {
+                pm.registerEvents(itemExpiryModule, this);
+                var paperListener = itemExpiryModule.createPaperListenerIfSupported();
+                if (paperListener != null) {
+                    pm.registerEvents(paperListener, this);
+                }
+            });
+        }
+        if (chunkModule != null) {
+            runModuleActionSafely("ChunkOptimization", "listener registration", () -> pm.registerEvents(chunkModule, this));
+        }
+        if (physicsModule != null) {
+            runModuleActionSafely("PhysicsOptimization", "listener registration", () -> pm.registerEvents(physicsModule, this));
+        }
+        if (tntModule != null) {
+            runModuleActionSafely("TNTProtection", "listener registration", () -> {
+                pm.registerEvents(tntModule, this);
+                var paperListener = tntModule.createPaperListenerIfSupported();
+                if (paperListener != null) {
+                    pm.registerEvents(paperListener, this);
+                }
+            });
+        }
+        if (armorStandModule != null) {
+            runModuleActionSafely("ArmorStand", "listener registration", () -> {
+                pm.registerEvents(armorStandModule, this);
+                var paperArmorStandListener = armorStandModule.createPaperListenerIfSupported();
+                if (paperArmorStandListener != null) {
+                    pm.registerEvents(paperArmorStandListener, this);
+                }
+            });
+        }
+        if (worldModule != null) {
+            runModuleActionSafely("WorldOptimization", "listener registration", () -> pm.registerEvents(worldModule, this));
+        }
+        if (commandSecurityModule != null) {
+            runModuleActionSafely("CommandSecurity", "listener registration", () -> pm.registerEvents(commandSecurityModule, this));
+        }
+        if (entityAIModule != null) {
+            runModuleActionSafely("EntityAIOptimization", "listener registration", () -> pm.registerEvents(entityAIModule, this));
+        }
+        if (dashboardGUI != null) {
+            runModuleActionSafely("DashboardGUI", "listener registration", () -> pm.registerEvents(dashboardGUI, this));
+        }
+        if (netherChunkModule != null) {
+            runModuleActionSafely("NetherChunkProtection", "listener registration", () -> pm.registerEvents(netherChunkModule, this));
+        }
+        if (fluidFloodModule != null) {
+            runModuleActionSafely("FluidFloodProtection", "listener registration", () -> {
+                pm.registerEvents(fluidFloodModule, this);
+                fluidFloodModule.start();
+            });
+        }
+        if (redstoneLagDetectorModule != null) {
+            runModuleActionSafely("RedstoneLagDetector", "listener registration", () -> {
+                pm.registerEvents(redstoneLagDetectorModule, this);
+                redstoneLagDetectorModule.start();
+            });
+        }
+        if (nettyProtectionModule != null) {
+            runModuleActionSafely("NettyProtection", "listener registration", () -> pm.registerEvents(nettyProtectionModule, this));
+        }
+        if (antiCheatModule != null) {
+            runModuleActionSafely("AntiCheat", "listener registration", () -> antiCheatModule.registerListeners(pm));
+        }
+        if (dupeProtectionModule != null) {
+            runModuleActionSafely("DupeProtection", "listener registration", () -> pm.registerEvents(dupeProtectionModule, this));
+        }
     }
 
     private void startModuleTasks() {
-        chunkModule.startTasks();
-        entityCullingModule.startTask();
-        mobStackerModule.startTask();
-        entityAIModule.startTask();
-        pluginWatcherModule.start();
-        this.itemExpiryModule.start();
-        refreshFallbackCacheTrimTask();
+        if (chunkModule != null) {
+            runModuleActionSafely("ChunkOptimization", "task startup", chunkModule::startTasks);
+        }
+        if (entityCullingModule != null) {
+            runModuleActionSafely("EntityCulling", "task startup", entityCullingModule::startTask);
+        }
+        if (mobStackerModule != null) {
+            runModuleActionSafely("MobStacker", "task startup", mobStackerModule::startTask);
+        }
+        if (entityAIModule != null) {
+            runModuleActionSafely("EntityAIOptimization", "task startup", entityAIModule::startTask);
+        }
+        if (pluginWatcherModule != null) {
+            runModuleActionSafely("PluginLagWatcher", "task startup", pluginWatcherModule::start);
+        }
+        if (itemExpiryModule != null) {
+            runModuleActionSafely("ItemExpiry", "task startup", itemExpiryModule::start);
+        }
+        runModuleActionSafely("FallbackCacheTrim", "task startup", this::refreshFallbackCacheTrimTask);
     }
 
     private void setupMetricsAndCommands() {
-        if (getConfig().getBoolean("bstats.enabled", true)) {
-            try {
-                int bStatsId = 34793;
-                this.metrics = new Metrics(this, bStatsId);
-                this.metrics.addCustomChart(new SimplePie("server_platform",
-                        () -> PlatformDetector.getPlatformName(PlatformDetector.detect())));
-                this.metrics.addCustomChart(new SimplePie("folia_enabled",
-                        () -> schedulerAdapter.isFolia() ? "Folia" : "Non-Folia"));
-                this.metrics.addCustomChart(new SimplePie("minecraft_version",
-                        () -> versionChecker.getServerVersionString()));
-                this.metrics.addCustomChart(new SimplePie("plugin_version",
-                        () -> getPluginMeta().getVersion()));
-                getLogger().info("bStats metrics enabled (Plugin ID: " + bStatsId + ").");
-            } catch (RuntimeException | LinkageError t) {
-                getLogger().warning("Could not initialize bStats metrics: " + t.getMessage());
-            }
-        }
+        syncMetricsWithConfig();
 
         PluginCommand cmd = getCommand("nolag");
         if (cmd != null) {
@@ -269,243 +395,63 @@ public final class NoLag extends JavaPlugin {
         }
     }
 
-    private boolean runConfigMigrations() {
-        boolean migrated = migrateLegacyChunkSettings();
-        migrated |= migrateAntiCheatSettings();
-        migrated |= migrateLegacyRamFixerSettings();
-        migrated |= migrateLegacyFeatureFlags();
-        migrated |= removeUnsupportedFeatureSettings();
-        return migrated;
-    }
-
-    private void backupConfigBeforeMigration(String migrationTag) {
-        File configFile = new File(getDataFolder(), "config.yml");
-        if (!configFile.exists()) {
+    private void syncMetricsWithConfig() {
+        boolean bstatsEnabled;
+        synchronized (configMemoryLock) {
+            bstatsEnabled = getConfig().getBoolean("bstats.enabled", true);
+        }
+        if (!bstatsEnabled) {
+            if (metrics != null) {
+                try {
+                    metrics.shutdown();
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+                metrics = null;
+                getLogger().info("bStats metrics disabled via configuration.");
+            }
             return;
         }
-        File backupFile = new File(getDataFolder(), "config.yml." + migrationTag + ".bak");
-        if (backupFile.exists()) {
+        if (metrics != null) {
             return;
         }
         try {
-            Files.copy(configFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-            getLogger().info("Backed up existing config.yml to " + backupFile.getName() + " before migrating.");
-        } catch (IOException exception) {
-            getLogger().warning("Could not back up config.yml before migration: " + exception.getMessage());
+            int bStatsId = 34793;
+            this.metrics = new Metrics(this, bStatsId);
+            this.metrics.addCustomChart(new SimplePie("server_platform",
+                    () -> PlatformDetector.getPlatformName(PlatformDetector.detect())));
+            this.metrics.addCustomChart(new SimplePie("folia_enabled",
+                    () -> schedulerAdapter != null && schedulerAdapter.isFolia() ? "Folia" : "Non-Folia"));
+            this.metrics.addCustomChart(new SimplePie("minecraft_version",
+                    () -> versionChecker != null ? versionChecker.getServerVersionString() : "unknown"));
+            this.metrics.addCustomChart(new SimplePie("plugin_version", this::getPluginVersion));
+            getLogger().info("bStats metrics enabled (Plugin ID: " + bStatsId + ").");
+        } catch (RuntimeException | LinkageError t) {
+            getLogger().warning("Could not initialize bStats metrics: " + t.getMessage());
         }
     }
 
-    private boolean migrateLegacyChunkSettings() {
-        var config = getConfig();
-        String[] obsoleteChunkKeys = {
-                "chunk-optimizer.min-chunks",
-                "chunk-optimizer.max-chunks",
-                "chunk-optimizer.direction-bias-enabled",
-                "chunk-optimizer.speed-reduction",
-                "chunk-optimizer.fast-travel-threshold",
-                "chunk-optimizer.max-step-per-cycle",
-                "chunk-optimizer.hysteresis-chunks",
-                "chunk-optimizer.rate-limit-enabled",
-                "chunk-optimizer.min-step-cycles",
-                "chunk-optimizer.async-chunk-prioritization",
-                "chunk-optimizer.bias-interval-ticks",
-                "chunk-optimizer.manage-simulation-distance",
-                "settings.view-distance",
-                "optimization.chunk-cleaner",
-                "features.dynamic-view-distance"
-        };
-
-        boolean hasObsoleteKey = false;
-        for (String key : obsoleteChunkKeys) {
-            if (config.contains(key)) {
-                hasObsoleteKey = true;
-                break;
-            }
+    private String getPluginVersion() {
+        try {
+            return getPluginMeta().getVersion();
+        } catch (LinkageError ignored) {
+            return getDescription().getVersion();
         }
-        if (!hasObsoleteKey) {
-            return false;
-        }
-
-        backupConfigBeforeMigration("chunk-migration");
-
-        if (!config.isSet("chunk-optimizer.enabled")) {
-            config.set("chunk-optimizer.enabled", true);
-        }
-        if (config.contains("chunk-optimizer.hysteresis-chunks")
-                && !config.isSet("chunk-optimizer.healthy-checks-to-recover")) {
-            int checks = Math.max(1, Math.min(8, config.getInt("chunk-optimizer.hysteresis-chunks", 2)));
-            config.set("chunk-optimizer.healthy-checks-to-recover", checks);
-        }
-        if (config.contains("chunk-optimizer.min-step-cycles")
-                && !config.isSet("chunk-optimizer.increase-cooldown-cycles")) {
-            int cooldown = Math.max(0, Math.min(100, config.getInt("chunk-optimizer.min-step-cycles", 3)));
-            config.set("chunk-optimizer.increase-cooldown-cycles", cooldown);
-        }
-        if (config.contains("chunk-optimizer.min-chunks")
-                && config.contains("chunk-optimizer.max-chunks")
-                && !config.isSet("chunk-optimizer.max-view-reduction")) {
-            int minChunks = config.getInt("chunk-optimizer.min-chunks");
-            int maxChunks = config.getInt("chunk-optimizer.max-chunks");
-            int viewReduction = Math.max(0, Math.min(8, maxChunks - minChunks));
-            config.set("chunk-optimizer.max-view-reduction", viewReduction);
-        }
-        if (config.contains("chunk-optimizer.manage-simulation-distance")
-                && !config.getBoolean("chunk-optimizer.manage-simulation-distance", true)
-                && !config.isSet("chunk-optimizer.max-simulation-reduction")) {
-            config.set("chunk-optimizer.max-simulation-reduction", 0);
-        }
-
-        List<String> removedKeys = new ArrayList<>();
-        for (String key : obsoleteChunkKeys) {
-            if (config.contains(key)) {
-                config.set(key, null);
-                removedKeys.add(key);
-            }
-        }
-        if (!removedKeys.isEmpty()) {
-            getLogger().warning("Migrated legacy chunk settings to PressureSettings and backed up prior config; "
-                    + "removed obsolete keys without a 1:1 equivalent: " + String.join(", ", removedKeys));
-        }
-        return !removedKeys.isEmpty();
     }
 
-    private boolean migrateAntiCheatSettings() {
-        var config = getConfig();
-        String[] obsoletePaths = {
-                "anticheat.log-detections",
-                "anticheat.detection",
-                "anticheat.enforcement",
-                "anticheat.exemptions",
-                "anticheat.checks",
-                "anticheat.messages"
-        };
-        boolean changed = false;
-        for (String path : obsoletePaths) {
-            if (config.contains(path)) {
-                config.set(path, null);
-                changed = true;
-            }
-        }
-        boolean legacyAutoTotemConfig = changed;
-        if (config.contains("anticheat.auto-totem.packet.minimum-offhand-packets")) {
-            config.set("anticheat.auto-totem.packet.minimum-offhand-packets", null);
-            changed = true;
-            legacyAutoTotemConfig = true;
-        }
-        boolean legacyAnticheatValues = config.getInt("anticheat.config-version", 0) < ANTICHEAT_CONFIG_VERSION;
-        if (legacyAutoTotemConfig && legacyAnticheatValues) {
-            if (config.getInt("anticheat.auto-totem.packet.minimum-click-packets", 2) == 3) {
-                config.set("anticheat.auto-totem.packet.minimum-click-packets", 2);
-                changed = true;
-            }
-            if (config.getInt("anticheat.auto-totem.packet.window-ms", 750) == 120) {
-                config.set("anticheat.auto-totem.packet.window-ms", 750);
-                changed = true;
-            }
-            if (config.getInt("anticheat.auto-totem.detection.maximum-refill-delay-ms", 1000) == 120) {
-                config.set("anticheat.auto-totem.detection.maximum-refill-delay-ms", 1000);
-                changed = true;
-            }
-            if (config.getInt("anticheat.auto-totem.detection.instant-refill-delay-ms", 350) == 60) {
-                config.set("anticheat.auto-totem.detection.instant-refill-delay-ms", 350);
-                changed = true;
-            }
-            if (config.getInt("anticheat.auto-totem.detection.required-confirmations", 3) == 2) {
-                config.set("anticheat.auto-totem.detection.required-confirmations", 3);
-                changed = true;
-            }
-            if (config.getInt("anticheat.auto-totem.detection.confirmation-window-ms", 30000) == 90000) {
-                config.set("anticheat.auto-totem.detection.confirmation-window-ms", 30000);
-                changed = true;
-            }
-        }
-        if (legacyAnticheatValues
-                && "&8[&cNLAC&8] &e{player} &7| &cAutoTotem confirmed &7| &e{confirmations} rapid refills"
-                .equals(config.getString("anticheat.auto-totem.messages.alert"))) {
-            config.set("anticheat.auto-totem.messages.alert", "&8[&cNLAC&8] &e{player} &7| &c{type} suspicion detected &7| &e{confirmations}/{required}");
-            changed = true;
-        }
-        if (legacyAnticheatValues) {
-            config.set("anticheat.config-version", ANTICHEAT_CONFIG_VERSION);
-            changed = true;
-        }
-        return changed;
+    private boolean runConfigMigrations(FileConfiguration config) {
+        return ConfigMigrationService.runAll(config, getLogger(),
+                tag -> configStore.backupConfigBeforeMigration(getDataFolder(), tag, getLogger()));
     }
 
-    private boolean migrateLegacyFeatureFlags() {
-        var config = getConfig();
-        if (config.isConfigurationSection("features.item-stacker")
-                || !config.isSet("features.item-stacker")) {
-            return false;
-        }
-        boolean enabled = config.getBoolean("features.item-stacker", true);
-        config.set("features.item-stacker", null);
-        config.set("features.item-stacker.enabled", enabled);
-        getLogger().info("Migrated features.item-stacker to the features.item-stacker.enabled section format.");
-        return true;
-    }
-
-    private boolean removeUnsupportedFeatureSettings() {
-        var config = getConfig();
-        boolean changed = false;
-        String[] removedPaths = {
-                "features.autosave-optimizer.enabled",
-                "features.autosave-optimizer.disable-vanilla-autosave",
-                "features.hopper-throttling"
-        };
-        for (String path : removedPaths) {
-            if (config.contains(path)) {
-                config.set(path, null);
-                changed = true;
-            }
-        }
-        if (changed) {
-            getLogger().info("Removed settings for unavailable autosave and hopper optimization features.");
-        }
-        return changed;
-    }
-
-    private boolean migrateLegacyRamFixerSettings() {
-        var config = getConfig();
-        String[] obsoleteKeys = {
-                "features.ram-fixer.interval-minutes",
-                "features.ram-fixer.medium-threshold-percent-old",
-                "features.ram-fixer.auto-trim-threshold-percent",
-                "features.ram-fixer.ghost-chunk-eviction",
-                "features.ram-fixer.dead-entity-sweep",
-                "features.ram-fixer.promotion-watchdog",
-                "features.ram-fixer.allow-explicit-gc",
-                "features.ram-fixer.allow-emergency-gc",
-                "features.ram-fixer.manual-gc-after-sweep",
-                "features.ram-fixer.manual-gc-threshold-percent",
-                "features.ram-fixer.manual-gc-delay-ticks",
-                "features.ram-fixer.max-manual-chunk-unloads",
-                "features.ram-fixer.gc-cooldown-seconds",
-                "features.ram-fixer.slice-budget-ms",
-                "features.ram-fixer.ghost-chunk-safety-padding",
-                "features.ram-fixer.manual-gc.enabled",
-                "features.ram-fixer.manual-gc.minimum-heap-percent",
-                "features.ram-fixer.manual-gc.cooldown-seconds"
-        };
-        boolean changed = false;
-        for (String key : obsoleteKeys) {
-            if (config.contains(key)) {
-                config.set(key, null);
-                changed = true;
-            }
-        }
-        if (config.contains("features.memory-optimization")) {
-            config.set("features.memory-optimization", null);
-            changed = true;
-        }
-        if (changed) {
-            getLogger().info("Migrated legacy RAM settings to the new RamFixer engine.");
-        }
-        return changed;
+    static boolean migrateAntiCheatSettings(FileConfiguration config) {
+        return ConfigMigrationService.migrateAntiCheatSettings(config);
     }
 
     @Override
     public void onDisable() {
+        boolean wasStarted = this.startupCompleted;
+        this.startupCompleted = false;
+        this.shuttingDown = true;
         reloadLock.set(null);
         if (metrics != null) {
             try {
@@ -582,15 +528,41 @@ public final class NoLag extends JavaPlugin {
             cacheTrimTask.cancel();
             cacheTrimTask = null;
         }
+        File configFile = new File(getDataFolder(), "config.yml");
+        configStore.flushPendingWrites(configFile, getLogger());
         if (schedulerAdapter != null) {
             schedulerAdapter.cancelAll();
         }
+        configStore.writePendingIfUnwritten(configFile, getLogger());
 
         AdventureText.clearCache();
         me.nolag.commands.CommandCooldowns.clear();
         ModuleStatusRegistry.invalidateCache();
         PlatformDetector.resetCache();
-        getLogger().info("NoLag-Ultimate disabled cleanly.");
+        if (wasStarted) {
+            getLogger().info("NoLag-Ultimate disabled cleanly.");
+        } else {
+            getLogger().info("NoLag-Ultimate disabled after incomplete startup.");
+        }
+    }
+
+    @Override
+    public FileConfiguration getConfig() {
+        FileConfiguration current = activeConfig;
+        if (current != null) {
+            return current;
+        }
+        synchronized (configMemoryLock) {
+            current = activeConfig;
+            if (current == null) {
+                reloadConfigInternal();
+                current = activeConfig;
+                if (current == null) {
+                    return new YamlConfiguration();
+                }
+            }
+            return current;
+        }
     }
 
     @Override
@@ -599,35 +571,43 @@ public final class NoLag extends JavaPlugin {
         final long sequence;
         synchronized (configMemoryLock) {
             yamlContent = getConfig().saveToString();
-            sequence = configSaveSequence.incrementAndGet();
+            sequence = configStore.nextSaveSequence();
         }
-        dispatchConfigWrite(yamlContent, sequence);
+        configStore.saveSync(new File(getDataFolder(), "config.yml"), yamlContent, sequence, getLogger());
     }
 
     @Override
     public void reloadConfig() {
+        reloadConfigInternal();
+    }
+
+    private boolean reloadConfigInternal() {
         File configFile = new File(getDataFolder(), "config.yml");
-        String rawYaml = null;
-        YamlConfiguration parsedConfig = null;
-        try {
-            rawYaml = readOrCreateConfigString(configFile);
-            parsedConfig = new YamlConfiguration();
-            parsedConfig.loadFromString(rawYaml);
-        } catch (IOException | InvalidConfigurationException | RuntimeException exception) {
-            getLogger().warning("Failed to load config.yml cleanly during reload: " + exception.getMessage());
-        }
-        YamlConfiguration defaultConfig = loadEmbeddedDefaults();
+        YamlConfiguration parsedConfig = configStore.parseConfigSnapshotFromDisk(
+                configFile, () -> getResource("config.yml"), "reload", getLogger());
+        YamlConfiguration defaultConfig = configStore.loadEmbeddedDefaults(() -> getResource("config.yml"), getLogger());
         synchronized (configMemoryLock) {
-            if (rawYaml != null && parsedConfig != null) {
-                var config = getConfig();
-                applyParsedConfiguration(config, rawYaml, parsedConfig);
+            if (parsedConfig != null) {
                 if (defaultConfig != null) {
-                    config.setDefaults(defaultConfig);
+                    parsedConfig.setDefaults(defaultConfig);
                 }
-            } else {
-                super.reloadConfig();
+                this.activeConfig = parsedConfig;
+                this.lastConfigLoadHealthy = true;
+                refreshMessageSettingsUnsafe(parsedConfig);
+                return true;
             }
-            refreshMessageSettingsUnsafe();
+            this.lastConfigLoadHealthy = false;
+            if (this.activeConfig == null) {
+                YamlConfiguration fallback = new YamlConfiguration();
+                if (defaultConfig != null) {
+                    fallback.setDefaults(defaultConfig);
+                }
+                this.activeConfig = fallback;
+            }
+            if (this.activeConfig != null) {
+                refreshMessageSettingsUnsafe(this.activeConfig);
+            }
+            return false;
         }
     }
 
@@ -637,128 +617,60 @@ public final class NoLag extends JavaPlugin {
 
     private void refreshMessageSettings() {
         synchronized (configMemoryLock) {
-            refreshMessageSettingsUnsafe();
+            refreshMessageSettingsUnsafe(getConfig());
         }
     }
 
-    private void refreshMessageSettingsUnsafe() {
-        var config = getConfig();
+    private void refreshMessageSettingsUnsafe(FileConfiguration config) {
+        if (config == null) {
+            return;
+        }
         String prefix = config.getString("messages.prefix", Chat.DEFAULT_PREFIX);
-        if (prefix == null || prefix.isEmpty()) {
+        if (prefix.isEmpty()) {
             prefix = Chat.DEFAULT_PREFIX;
         }
         String noPermission = config.getString("messages.no-permission", Chat.DEFAULT_NO_PERMISSION);
-        if (noPermission == null || noPermission.isEmpty()) {
+        if (noPermission.isEmpty()) {
             noPermission = Chat.DEFAULT_NO_PERMISSION;
         }
-        String reloadSuccess = config.getString("messages.reload-success", "&aConfiguration successfully reloaded!");
-        if (reloadSuccess == null || reloadSuccess.isEmpty()) {
-            reloadSuccess = "&aConfiguration successfully reloaded!";
+        String reloadSuccess = config.getString("messages.reload-success", DEFAULT_RELOAD_SUCCESS);
+        if (reloadSuccess.isEmpty()) {
+            reloadSuccess = DEFAULT_RELOAD_SUCCESS;
         }
         this.messageSettings = new MessageSettings(prefix, noPermission, reloadSuccess);
     }
 
     public void saveConfigAsync() {
-        if (schedulerAdapter != null && isEnabled() && !schedulerAdapter.isGlobalThread()) {
-            TaskHandle marshalTask = schedulerAdapter.runGlobal(this::captureAndWriteConfigAsync);
-            if (marshalTask != null && !marshalTask.isCancelled()) {
-                return;
-            }
-        }
-        captureAndWriteConfigAsync();
-    }
-
-    private void captureAndWriteConfigAsync() {
         final String yamlContent;
         final long sequence;
         synchronized (configMemoryLock) {
             yamlContent = getConfig().saveToString();
-            sequence = configSaveSequence.incrementAndGet();
+            sequence = configStore.nextSaveSequence();
         }
-        dispatchConfigWrite(yamlContent, sequence);
+        configStore.dispatchWrite(
+                new File(getDataFolder(), "config.yml"),
+                yamlContent,
+                sequence,
+                schedulerAdapter,
+                !shuttingDown && isEnabled(),
+                getLogger());
     }
 
-    private void dispatchConfigWrite(String yamlContent, long sequence) {
-        File configFile = new File(getDataFolder(), "config.yml");
-        if (schedulerAdapter == null || !isEnabled()) {
-            writeConfigString(configFile, yamlContent, sequence);
-            return;
-        }
-        var task = schedulerAdapter.runAsync(() -> writeConfigString(configFile, yamlContent, sequence));
-        if (task == null || task.isCancelled()) {
-            writeConfigString(configFile, yamlContent, sequence);
-        }
+    static void writeConfigAtomically(Path target, String yamlContent) throws IOException {
+        ConfigIOStore.writeConfigAtomically(target, yamlContent);
     }
 
-    private void writeConfigString(File configFile, String yamlContent, long sequence) {
-        synchronized (configDiskLock) {
-            if (sequence < latestWrittenSaveSequence.get()) {
-                return;
-            }
-
-            Path target = configFile.toPath();
-            Path parent = target.getParent();
-            Path temporary = null;
-            try {
-                if (parent != null) {
-                    Files.createDirectories(parent);
-                    temporary = Files.createTempFile(parent, "config.yml-", ".tmp");
-                } else {
-                    temporary = Files.createTempFile("nolag-config-", ".tmp");
-                }
-
-                Files.writeString(temporary, yamlContent, StandardCharsets.UTF_8);
-                try {
-                    Files.move(temporary, target,
-                            StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                } catch (AtomicMoveNotSupportedException ignored) {
-                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-                }
-                latestWrittenSaveSequence.accumulateAndGet(sequence, Math::max);
-            } catch (IOException | RuntimeException exception) {
-                getLogger().log(Level.WARNING, "Failed to save config.yml asynchronously", exception);
-            } finally {
-                if (temporary != null) {
-                    try {
-                        Files.deleteIfExists(temporary);
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
-        }
-    }
-
-    private String readOrCreateConfigString(File configFile) throws IOException {
-        synchronized (configDiskLock) {
-            if (!configFile.exists()) {
-                File parent = configFile.getParentFile();
-                if (parent != null && !parent.exists()) {
-                    parent.mkdirs();
-                }
-                try (InputStream defaults = getResource("config.yml")) {
-                    String defaultYaml = defaults == null
-                            ? ""
-                            : new String(defaults.readAllBytes(), StandardCharsets.UTF_8);
-                    Files.writeString(configFile.toPath(), defaultYaml, StandardCharsets.UTF_8);
-                    return defaultYaml;
-                }
-            }
-            return Files.readString(configFile.toPath(), StandardCharsets.UTF_8);
-        }
-    }
-
-    private YamlConfiguration loadEmbeddedDefaults() {
-        try (InputStream defaultsStream = getResource("config.yml")) {
-            if (defaultsStream == null) {
-                return null;
-            }
-            try (InputStreamReader reader = new InputStreamReader(defaultsStream, StandardCharsets.UTF_8)) {
-                return YamlConfiguration.loadConfiguration(reader);
-            }
-        } catch (IOException | RuntimeException exception) {
-            getLogger().warning("Failed to read embedded config.yml defaults: " + exception.getMessage());
+    static ReloadLock tryAcquireReloadLock(
+            AtomicReference<ReloadLock> lockRef,
+            AtomicLong sequence,
+            long nowNanos,
+            long staleNanos) {
+        ReloadLock current = lockRef.get();
+        if (current != null && nowNanos - current.startedAtNanos() < staleNanos) {
             return null;
         }
+        ReloadLock acquired = new ReloadLock(sequence.incrementAndGet(), nowNanos);
+        return lockRef.compareAndSet(current, acquired) ? acquired : null;
     }
 
     public void reloadPluginConfigAsync(Consumer<Boolean> completionCallback) {
@@ -766,98 +678,107 @@ public final class NoLag extends JavaPlugin {
             marshalReloadCallback(completionCallback, false);
             return;
         }
-        long now = System.nanoTime();
-        ReloadLock current = reloadLock.get();
-        if (current != null && now - current.startedAtNanos() < RELOAD_LOCK_STALE_NANOS) {
-            marshalReloadCallback(completionCallback, false);
-            return;
-        }
-        ReloadLock acquired = new ReloadLock(reloadSequence.incrementAndGet(), now);
-        if (!reloadLock.compareAndSet(current, acquired)) {
+        ReloadLock acquired = tryAcquireReloadLock(reloadLock, reloadSequence, System.nanoTime(), RELOAD_LOCK_STALE_NANOS);
+        if (acquired == null) {
             marshalReloadCallback(completionCallback, false);
             return;
         }
         File configFile = new File(getDataFolder(), "config.yml");
+        AtomicBoolean callbackDispatched = new AtomicBoolean(false);
         var asyncTask = schedulerAdapter.runAsync(() -> {
             boolean dispatchedApply = false;
             try {
-                String rawYaml;
                 YamlConfiguration parsedConfig;
                 YamlConfiguration defaultConfig;
                 try {
-                    rawYaml = readOrCreateConfigString(configFile);
-                    parsedConfig = new YamlConfiguration();
-                    parsedConfig.loadFromString(rawYaml);
-                    defaultConfig = loadEmbeddedDefaults();
-                } catch (IOException | InvalidConfigurationException | RuntimeException exception) {
+                    String rawYaml = configStore.readOrCreateConfigString(
+                            configFile, () -> getResource("config.yml"), getLogger());
+                    YamlConfiguration candidate = new YamlConfiguration();
+                    candidate.loadFromString(rawYaml);
+                    parsedConfig = candidate;
+                    defaultConfig = configStore.loadEmbeddedDefaults(() -> getResource("config.yml"), getLogger());
+                } catch (IOException | InvalidConfigurationException | RuntimeException | LinkageError exception) {
                     getLogger().warning("Failed to load config.yml asynchronously: " + exception.getMessage());
-                    reloadLock.compareAndSet(acquired, null);
-                    marshalReloadCallback(completionCallback, false);
                     return;
                 }
 
                 var applyTask = schedulerAdapter.runGlobal(() -> {
                     boolean succeeded = false;
                     try {
-                        if (isEnabled()) {
-                            String migratedYaml = null;
-                            long migratedSeq = 0L;
-                            synchronized (configMemoryLock) {
-                                var config = getConfig();
-                                applyParsedConfiguration(config, rawYaml, parsedConfig);
-                                if (defaultConfig != null) {
-                                    config.setDefaults(defaultConfig);
+                        synchronized (reloadApplyMonitor) {
+                            if (isEnabled() && !shuttingDown && acquired.equals(reloadLock.get())) {
+                                String migratedYaml = null;
+                                long migratedSeq = 0L;
+                                synchronized (configMemoryLock) {
+                                    if (defaultConfig != null) {
+                                        parsedConfig.setDefaults(defaultConfig);
+                                    }
+                                    if (runConfigMigrations(parsedConfig)) {
+                                        migratedYaml = parsedConfig.saveToString();
+                                        migratedSeq = configStore.nextSaveSequence();
+                                    }
+                                    this.activeConfig = parsedConfig;
+                                    this.lastConfigLoadHealthy = true;
+                                    refreshMessageSettingsUnsafe(parsedConfig);
                                 }
-                                if (runConfigMigrations()) {
-                                    migratedYaml = config.saveToString();
-                                    migratedSeq = configSaveSequence.incrementAndGet();
+                                if (migratedYaml != null) {
+                                    configStore.dispatchWrite(
+                                            configFile,
+                                            migratedYaml,
+                                            migratedSeq,
+                                            schedulerAdapter,
+                                            !shuttingDown && isEnabled(),
+                                            getLogger());
                                 }
-                                refreshMessageSettingsUnsafe();
+                                applyReloadedModules();
+                                succeeded = true;
                             }
-                            if (migratedYaml != null) {
-                                dispatchConfigWrite(migratedYaml, migratedSeq);
-                            }
-                            applyReloadedModules();
-                            succeeded = true;
                         }
-                    } catch (RuntimeException exception) {
+                    } catch (RuntimeException | LinkageError exception) {
                         getLogger().warning("Failed to apply reloaded config.yml: " + exception.getMessage());
                     } finally {
                         reloadLock.compareAndSet(acquired, null);
+                        if (callbackDispatched.compareAndSet(false, true)) {
+                            completeReloadCallback(completionCallback, succeeded);
+                        }
                     }
-                    completeReloadCallback(completionCallback, succeeded);
                 });
                 if (applyTask != null && !applyTask.isCancelled()) {
                     dispatchedApply = true;
-                } else {
-                    reloadLock.compareAndSet(acquired, null);
-                    marshalReloadCallback(completionCallback, false);
                 }
+            } catch (RuntimeException | LinkageError exception) {
+                getLogger().warning("Failed to schedule config.yml reload: " + exception.getMessage());
             } finally {
                 if (!dispatchedApply) {
                     reloadLock.compareAndSet(acquired, null);
+                    if (callbackDispatched.compareAndSet(false, true)) {
+                        marshalReloadCallback(completionCallback, false);
+                    }
                 }
             }
         });
         if (asyncTask == null || asyncTask.isCancelled()) {
             reloadLock.compareAndSet(acquired, null);
-            marshalReloadCallback(completionCallback, false);
+            if (callbackDispatched.compareAndSet(false, true)) {
+                marshalReloadCallback(completionCallback, false);
+            }
         }
     }
 
-    static void applyParsedConfiguration(FileConfiguration target, String rawYaml, YamlConfiguration fallbackSnapshot) {
+    static boolean applyParsedConfiguration(FileConfiguration target, String rawYaml, YamlConfiguration fallbackSnapshot) {
         if (target == null) {
-            return;
+            return false;
         }
         if (rawYaml != null) {
             try {
                 target.loadFromString(rawYaml);
-                return;
-            } catch (InvalidConfigurationException ignored) {
+                return true;
+            } catch (InvalidConfigurationException exception) {
+                return false;
             }
         }
         if (fallbackSnapshot == null) {
-            return;
+            return false;
         }
         for (String staleKey : new ArrayList<>(target.getKeys(false))) {
             target.set(staleKey, null);
@@ -871,6 +792,7 @@ public final class NoLag extends JavaPlugin {
                 target.set(path, value);
             }
         }
+        return true;
     }
 
     private void marshalReloadCallback(Consumer<Boolean> completionCallback, boolean success) {
@@ -893,90 +815,149 @@ public final class NoLag extends JavaPlugin {
     }
 
     public void reloadPluginConfig() {
-        reloadConfig();
-        String migratedYaml = null;
-        long migratedSeq = 0L;
-        synchronized (configMemoryLock) {
-            if (runConfigMigrations()) {
-                migratedYaml = getConfig().saveToString();
-                migratedSeq = configSaveSequence.incrementAndGet();
+        if (schedulerAdapter != null && isEnabled() && !schedulerAdapter.isGlobalThread()) {
+            getLogger().warning("reloadPluginConfig() was called off the global server thread; use reloadPluginConfigAsync() for thread-safe reloads.");
+        }
+        ReloadLock acquired = tryAcquireReloadLock(reloadLock, reloadSequence, System.nanoTime(), RELOAD_LOCK_STALE_NANOS);
+        if (acquired == null) {
+            getLogger().warning("Skipped synchronous config reload because another reload is already in progress.");
+            return;
+        }
+        try {
+            synchronized (reloadApplyMonitor) {
+                File configFile = new File(getDataFolder(), "config.yml");
+                YamlConfiguration parsedConfig = configStore.parseConfigSnapshotFromDisk(
+                        configFile, () -> getResource("config.yml"), "synchronous reload", getLogger());
+                if (parsedConfig == null) {
+                    synchronized (configMemoryLock) {
+                        this.lastConfigLoadHealthy = false;
+                        if (this.activeConfig == null) {
+                            YamlConfiguration defaultConfig = configStore.loadEmbeddedDefaults(
+                                    () -> getResource("config.yml"), getLogger());
+                            YamlConfiguration fallback = new YamlConfiguration();
+                            if (defaultConfig != null) {
+                                fallback.setDefaults(defaultConfig);
+                            }
+                            this.activeConfig = fallback;
+                            refreshMessageSettingsUnsafe(fallback);
+                        }
+                    }
+                    getLogger().warning("Aborted synchronous config reload to preserve existing in-memory settings.");
+                    return;
+                }
+                YamlConfiguration defaultConfig = configStore.loadEmbeddedDefaults(() -> getResource("config.yml"), getLogger());
+                String migratedYaml = null;
+                long migratedSeq = 0L;
+                synchronized (configMemoryLock) {
+                    if (defaultConfig != null) {
+                        parsedConfig.setDefaults(defaultConfig);
+                    }
+                    if (runConfigMigrations(parsedConfig)) {
+                        migratedYaml = parsedConfig.saveToString();
+                        migratedSeq = configStore.nextSaveSequence();
+                    }
+                    this.activeConfig = parsedConfig;
+                    this.lastConfigLoadHealthy = true;
+                    refreshMessageSettingsUnsafe(parsedConfig);
+                }
+                if (migratedYaml != null) {
+                    configStore.dispatchWrite(
+                            configFile,
+                            migratedYaml,
+                            migratedSeq,
+                            schedulerAdapter,
+                            !shuttingDown && isEnabled(),
+                            getLogger());
+                }
+                applyReloadedModules();
             }
+        } finally {
+            reloadLock.compareAndSet(acquired, null);
         }
-        if (migratedYaml != null) {
-            dispatchConfigWrite(migratedYaml, migratedSeq);
+    }
+
+    private void reloadModuleSafely(String moduleName, Runnable reloadAction) {
+        try {
+            reloadAction.run();
+        } catch (RuntimeException | LinkageError exception) {
+            getLogger().log(Level.WARNING, "Failed to reload module " + moduleName + ": " + exception.getMessage(), exception);
         }
-        applyReloadedModules();
     }
 
     private void applyReloadedModules() {
         AdventureText.clearCache();
         refreshMessageSettings();
         ModuleStatusRegistry.invalidateCache();
+        syncMetricsWithConfig();
         final int cooldownCacheSize;
         synchronized (configMemoryLock) {
             cooldownCacheSize = getConfig().getInt("settings.command-cooldown-cache-size", 512);
         }
         me.nolag.commands.CommandCooldowns.configure(cooldownCacheSize);
         if (tpsMonitor != null) {
-            tpsMonitor.reload();
+            reloadModuleSafely("TPSMonitor", tpsMonitor::reload);
         }
         if (performanceAnalyzer != null) {
-            performanceAnalyzer.reload();
+            reloadModuleSafely("PerformanceImpactAnalyzer", performanceAnalyzer::reload);
         }
         if (ramFixerModule != null) {
-            ramFixerModule.reload();
+            reloadModuleSafely("RamFixer", ramFixerModule::reload);
         }
         if (entityCullingModule != null) {
-            entityCullingModule.reload();
+            reloadModuleSafely("EntityCulling", entityCullingModule::reload);
         }
         if (mobStackerModule != null) {
-            mobStackerModule.reload();
+            reloadModuleSafely("MobStacker", mobStackerModule::reload);
         }
         if (chunkModule != null) {
-            chunkModule.reload();
+            reloadModuleSafely("ChunkOptimization", chunkModule::reload);
         }
         if (entityAIModule != null) {
-            entityAIModule.reload();
+            reloadModuleSafely("EntityAIOptimization", entityAIModule::reload);
         }
         if (itemExpiryModule != null) {
-            itemExpiryModule.reload();
+            reloadModuleSafely("ItemExpiry", itemExpiryModule::reload);
         }
         if (itemStackerModule != null) {
-            itemStackerModule.reload();
+            reloadModuleSafely("ItemStacker", itemStackerModule::reload);
         }
         if (physicsModule != null) {
-            physicsModule.reload();
+            reloadModuleSafely("PhysicsOptimization", physicsModule::reload);
         }
         if (tntModule != null) {
-            tntModule.reload();
+            reloadModuleSafely("TNTProtection", tntModule::reload);
         }
         if (armorStandModule != null) {
-            armorStandModule.reload();
+            reloadModuleSafely("ArmorStand", armorStandModule::reload);
         }
         if (worldModule != null) {
-            worldModule.reload();
+            reloadModuleSafely("WorldOptimization", worldModule::reload);
         }
         if (commandSecurityModule != null) {
-            commandSecurityModule.reload();
+            reloadModuleSafely("CommandSecurity", commandSecurityModule::reload);
         }
         if (netherChunkModule != null) {
-            netherChunkModule.reload();
+            reloadModuleSafely("NetherChunkProtection", netherChunkModule::reload);
         }
         if (fluidFloodModule != null) {
-            fluidFloodModule.reload();
+            reloadModuleSafely("FluidFloodProtection", fluidFloodModule::reload);
         }
         if (redstoneLagDetectorModule != null) {
-            redstoneLagDetectorModule.reload();
+            reloadModuleSafely("RedstoneLagDetector", redstoneLagDetectorModule::reload);
         }
         if (pluginWatcherModule != null) {
-            pluginWatcherModule.reload();
+            reloadModuleSafely("PluginLagWatcher", pluginWatcherModule::reload);
         }
         if (nettyProtectionModule != null) {
-            nettyProtectionModule.reload();
+            reloadModuleSafely("NettyProtection", nettyProtectionModule::reload);
         }
-        if (antiCheatModule != null) antiCheatModule.reload();
-        if (dupeProtectionModule != null) dupeProtectionModule.reload();
-        refreshFallbackCacheTrimTask();
+        if (antiCheatModule != null) {
+            reloadModuleSafely("AntiCheat", antiCheatModule::reload);
+        }
+        if (dupeProtectionModule != null) {
+            reloadModuleSafely("DupeProtection", dupeProtectionModule::reload);
+        }
+        reloadModuleSafely("FallbackCacheTrim", this::refreshFallbackCacheTrimTask);
     }
 
     private void refreshFallbackCacheTrimTask() {
@@ -1000,62 +981,97 @@ public final class NoLag extends JavaPlugin {
     }
 
     public int trimModuleCaches() {
-        List<IntSupplier> trimSteps = buildTrimSteps();
+        if (!cacheTrimLock.tryLock()) {
+            return 0;
+        }
+        try {
+            List<TrimStep> trimSteps = buildTrimSteps();
+            if (trimSteps.isEmpty()) {
+                return 0;
+            }
+            TrimExecutionState state = new TrimExecutionState();
+            state.cursor = cacheTrimCursor.get();
+            int removed = runTrimSteps(trimSteps, state, CACHE_TRIM_BUDGET_NANOS,
+                    (name, exception) -> getLogger().log(Level.WARNING,
+                            "Cache trim failed for module " + name + ": " + exception.getMessage(), exception));
+            cacheTrimCursor.set(state.cursor);
+            return removed;
+        } finally {
+            cacheTrimLock.unlock();
+        }
+    }
+
+    static int runTrimSteps(
+            List<TrimStep> trimSteps,
+            TrimExecutionState state,
+            long budgetNanos,
+            BiConsumer<String, Throwable> errorReporter) {
         int stepCount = trimSteps.size();
         if (stepCount == 0) {
             return 0;
         }
-        int startIndex = Math.floorMod(cacheTrimCursor, stepCount);
+        int startIndex = Math.floorMod(state.cursor, stepCount);
         long startNanos = System.nanoTime();
         int removed = 0;
         int executed = 0;
         while (executed < stepCount) {
             int index = (startIndex + executed) % stepCount;
-            removed += Math.max(0, trimSteps.get(index).getAsInt());
-            executed++;
-            if (executed < stepCount && (System.nanoTime() - startNanos) >= CACHE_TRIM_BUDGET_NANOS) {
+            TrimStep step = trimSteps.get(index);
+            try {
+                removed += Math.max(0, step.action().getAsInt());
+            } catch (RuntimeException | LinkageError exception) {
+                if (errorReporter != null) {
+                    errorReporter.accept(step.name(), exception);
+                }
+            } finally {
+                executed++;
+                state.cursor = (startIndex + executed) % stepCount;
+            }
+            if (executed < stepCount && (System.nanoTime() - startNanos) >= budgetNanos) {
                 break;
             }
         }
-        cacheTrimCursor = (startIndex + executed) % stepCount;
         return Math.max(0, removed);
     }
 
-    private List<IntSupplier> buildTrimSteps() {
-        List<IntSupplier> steps = new ArrayList<>(11);
+    private List<TrimStep> buildTrimSteps() {
+        List<TrimStep> steps = new ArrayList<>(11);
         if (itemExpiryModule != null) {
-            steps.add(itemExpiryModule::trimCaches);
+            steps.add(new TrimStep("ItemExpiry", itemExpiryModule::trimCaches));
         }
         if (worldModule != null) {
-            steps.add(worldModule::trimCaches);
+            steps.add(new TrimStep("WorldOptimization", worldModule::trimCaches));
         }
         if (dupeProtectionModule != null) {
-            steps.add(dupeProtectionModule::trimCaches);
+            steps.add(new TrimStep("DupeProtection", dupeProtectionModule::trimCaches));
         }
         if (tntModule != null) {
-            steps.add(tntModule::trimCaches);
+            steps.add(new TrimStep("TNTProtection", tntModule::trimCaches));
         }
         if (redstoneLagDetectorModule != null) {
-            steps.add(redstoneLagDetectorModule::trimCaches);
+            steps.add(new TrimStep("RedstoneLagDetector", redstoneLagDetectorModule::trimCaches));
         }
         if (physicsModule != null) {
-            steps.add(physicsModule::trimCaches);
+            steps.add(new TrimStep("PhysicsOptimization", physicsModule::trimCaches));
         }
         if (armorStandModule != null) {
-            steps.add(armorStandModule::trimCaches);
+            steps.add(new TrimStep("ArmorStand", armorStandModule::trimCaches));
+        }
+        if (chunkModule != null) {
+            steps.add(new TrimStep("ChunkOptimization", chunkModule::trimCaches));
         }
         if (schedulerAdapter == null || !schedulerAdapter.isFolia()) {
             if (fluidFloodModule != null) {
-                steps.add(fluidFloodModule::trimCaches);
+                steps.add(new TrimStep("FluidFloodProtection", fluidFloodModule::trimCaches));
             }
             if (netherChunkModule != null) {
-                steps.add(netherChunkModule::trimCaches);
+                steps.add(new TrimStep("NetherChunkProtection", netherChunkModule::trimCaches));
             }
             if (entityCullingModule != null) {
-                steps.add(entityCullingModule::trimCaches);
+                steps.add(new TrimStep("EntityCulling", entityCullingModule::trimCaches));
             }
-            if (chunkModule != null) {
-                steps.add(chunkModule::trimCaches);
+            if (entityAIModule != null) {
+                steps.add(new TrimStep("EntityAIOptimization", entityAIModule::trimCaches));
             }
         }
         return steps;
@@ -1141,6 +1157,10 @@ public final class NoLag extends JavaPlugin {
         return dashboardGUI;
     }
 
+    public WorldStatsCache getWorldStatsCache() {
+        return worldStatsCache;
+    }
+
     public NetherChunkProtectionModule getNetherChunkModule() {
         return netherChunkModule;
     }
@@ -1172,5 +1192,4 @@ public final class NoLag extends JavaPlugin {
     public Metrics getMetrics() {
         return metrics;
     }
-
 }

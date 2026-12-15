@@ -29,12 +29,18 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class ItemExpiryModule implements Listener {
 
     public static final int VANILLA_LIFETIME_SECONDS = 300;
-    public static final int DEFAULT_LIFETIME_SECONDS = VANILLA_LIFETIME_SECONDS;
+    public static final int DEFAULT_LIFETIME_SECONDS = 240;
     private static final long VANILLA_DESPAWN_GRACE_MILLIS = 5_000L;
+
+    static final int MAX_BOOTSTRAP_CHUNKS = 4_096;
+    static final int MAX_BOOTSTRAP_SPAWN_RADIUS = 8;
+    static final int MAX_BOOTSTRAP_PLAYER_RADIUS = 6;
 
     private final NoLag plugin;
     private final NamespacedKey expireKey;
@@ -191,39 +197,95 @@ public final class ItemExpiryModule implements Listener {
     }
 
     private void performExpirySweep() {
-        discoverLoadedItems();
-        sweepExpired(512);
+        SweepBudget budget = currentSweepBudget();
+        discoverLoadedItems(budget);
+        sweepExpired(budget.expirySweepBudget());
+    }
+
+    private SweepBudget currentSweepBudget() {
+        var monitor = plugin.getTPSMonitor();
+        if (monitor == null) {
+            return resolveSweepBudget(20.0D, 0.0D);
+        }
+        return resolveSweepBudget(monitor.getTPS(), monitor.getMSPT());
+    }
+
+    static SweepBudget resolveSweepBudget(double tps, double mspt) {
+        double safeTps = Double.isFinite(tps) ? tps : 20.0D;
+        double safeMspt = Double.isFinite(mspt) ? mspt : 0.0D;
+        if (safeTps < 15.0D || safeMspt >= 55.0D) {
+            return new SweepBudget(0, 0, 0L, 64);
+        }
+        if (safeTps < 17.5D || safeMspt >= 42.0D) {
+            return new SweepBudget(64, 2, 350_000L, 192);
+        }
+        if (safeTps < 19.0D || safeMspt >= 30.0D) {
+            return new SweepBudget(128, 4, 600_000L, 320);
+        }
+        return new SweepBudget(256, 8, 1_000_000L, 512);
+    }
+
+    record SweepBudget(int discoveryEntityLimit, int discoveryChunkLimit,
+                       long discoveryBudgetNanos, int expirySweepBudget) {
+    }
+
+    static int clampBootstrapPlayerRadius(int worldViewDistance) {
+        return Math.max(2, Math.min(MAX_BOOTSTRAP_PLAYER_RADIUS, worldViewDistance));
+    }
+
+    private static long packChunkKey(int cx, int cz) {
+        return ((long) cx << 32) | (cz & 0xFFFFFFFFL);
     }
 
     private void populateBootstrapCoords() {
         bootstrapCoords.clear();
         bootstrapEntities = null;
         bootstrapEntityCursor = 0;
-        Set<BootstrapCoord> seen = new HashSet<>();
+        Set<Long> seenChunksInWorld = new HashSet<>(512);
         for (org.bukkit.World world : org.bukkit.Bukkit.getWorlds()) {
+            if (bootstrapCoords.size() >= MAX_BOOTSTRAP_CHUNKS) {
+                return;
+            }
+            seenChunksInWorld.clear();
             UUID worldId = world.getUID();
             org.bukkit.Location spawn = world.getSpawnLocation();
             int scx = spawn.getBlockX() >> 4;
             int scz = spawn.getBlockZ() >> 4;
-            int spawnRadius = 8;
-            for (int dx = -spawnRadius; dx <= spawnRadius; dx++) {
-                for (int dz = -spawnRadius; dz <= spawnRadius; dz++) {
-                    BootstrapCoord coord = new BootstrapCoord(worldId, scx + dx, scz + dz);
-                    if (seen.add(coord)) {
-                        bootstrapCoords.addLast(coord);
+            for (int dx = -MAX_BOOTSTRAP_SPAWN_RADIUS; dx <= MAX_BOOTSTRAP_SPAWN_RADIUS; dx++) {
+                for (int dz = -MAX_BOOTSTRAP_SPAWN_RADIUS; dz <= MAX_BOOTSTRAP_SPAWN_RADIUS; dz++) {
+                    if (bootstrapCoords.size() >= MAX_BOOTSTRAP_CHUNKS) {
+                        return;
+                    }
+                    int cx = scx + dx;
+                    int cz = scz + dz;
+                    if (!world.isChunkLoaded(cx, cz)) {
+                        continue;
+                    }
+                    if (seenChunksInWorld.add(packChunkKey(cx, cz))) {
+                        bootstrapCoords.addLast(new BootstrapCoord(worldId, cx, cz));
                     }
                 }
             }
-            int viewRadius = Math.max(2, Math.min(16, world.getViewDistance()));
+            int viewRadius = clampBootstrapPlayerRadius(world.getViewDistance());
             for (org.bukkit.entity.Player player : world.getPlayers()) {
+                if (bootstrapCoords.size() >= MAX_BOOTSTRAP_CHUNKS) {
+                    return;
+                }
                 org.bukkit.Location loc = player.getLocation();
                 int pcx = loc.getBlockX() >> 4;
                 int pcz = loc.getBlockZ() >> 4;
                 for (int dx = -viewRadius; dx <= viewRadius; dx++) {
                     for (int dz = -viewRadius; dz <= viewRadius; dz++) {
-                        BootstrapCoord coord = new BootstrapCoord(worldId, pcx + dx, pcz + dz);
-                        if (seen.add(coord)) {
-                            bootstrapCoords.addLast(coord);
+                        if (bootstrapCoords.size() >= MAX_BOOTSTRAP_CHUNKS) {
+                            return;
+                        }
+                        int cx = pcx + dx;
+                        int cz = pcz + dz;
+                        if (!world.isChunkLoaded(cx, cz)) {
+                            continue;
+                        }
+                        if (seenChunksInWorld.add(packChunkKey(cx, cz))) {
+                            bootstrapCoords.addLast(new BootstrapCoord(worldId, cx, cz));
                         }
                     }
                 }
@@ -231,16 +293,24 @@ public final class ItemExpiryModule implements Listener {
         }
     }
 
-    private void discoverLoadedItems() {
+    private void discoverLoadedItems(SweepBudget budget) {
         if ((bootstrapCoords.isEmpty() && bootstrapEntities == null)
-                || plugin.getSchedulerAdapter().isFolia()) {
+                || plugin.getSchedulerAdapter().isFolia()
+                || budget.discoveryEntityLimit() <= 0
+                || budget.discoveryChunkLimit() <= 0
+                || budget.discoveryBudgetNanos() <= 0L) {
+            return;
+        }
+        if (plugin.getWorldModule() != null && plugin.getWorldModule().shouldPauseBackgroundWork()) {
             return;
         }
         int inspected = 0;
         int chunksInspected = 0;
-        long deadline = System.nanoTime() + 1_000_000L;
+        long deadline = System.nanoTime() + budget.discoveryBudgetNanos();
 
-        while (inspected < 256 && chunksInspected < 8 && System.nanoTime() < deadline) {
+        while (inspected < budget.discoveryEntityLimit()
+                && chunksInspected < budget.discoveryChunkLimit()
+                && System.nanoTime() < deadline) {
             if (bootstrapEntities != null && bootstrapEntityCursor < bootstrapEntities.length) {
                 Entity entity = bootstrapEntities[bootstrapEntityCursor];
                 bootstrapEntities[bootstrapEntityCursor++] = null;
@@ -302,20 +372,33 @@ public final class ItemExpiryModule implements Listener {
                         || (now - pendingSince > 10_000L && pendingExpirations.replace(id, pendingSince, now));
                 if (scheduledNow) {
                     long scheduledAt = now;
+                    AtomicReference<TaskHandle> handleRef = new AtomicReference<>();
+                    AtomicBoolean finished = new AtomicBoolean();
+                    Runnable releaseTracking = () -> {
+                        finished.set(true);
+                        pendingExpirations.remove(id, scheduledAt);
+                        TaskHandle completed = handleRef.get();
+                        if (completed != null) {
+                            pendingExpiryTasks.remove(completed);
+                        }
+                    };
                     TaskHandle handle = plugin.getSchedulerAdapter().runEntity(item, () -> {
                         try {
                             processScheduledExpiry(id, entry.expireAtMillis());
                         } finally {
-                            pendingExpirations.remove(id, scheduledAt);
+                            releaseTracking.run();
                         }
-                    }, () -> pendingExpirations.remove(id, scheduledAt));
+                    }, releaseTracking);
                     if (handle == null || handle.isCancelled()) {
-                        pendingExpirations.remove(id, scheduledAt);
+                        releaseTracking.run();
                     } else {
-                        if (pendingExpiryTasks.size() >= 256) {
-                            pendingExpiryTasks.removeIf(TaskHandle::isCancelled);
+                        handleRef.set(handle);
+                        if (!finished.get() && !handle.isCancelled()) {
+                            pendingExpiryTasks.add(handle);
+                            if (finished.get() || handle.isCancelled()) {
+                                pendingExpiryTasks.remove(handle);
+                            }
                         }
-                        pendingExpiryTasks.add(handle);
                         scheduled++;
                     }
                 }
@@ -360,6 +443,7 @@ public final class ItemExpiryModule implements Listener {
                 removed++;
             }
         }
+        pendingExpiryTasks.removeIf(TaskHandle::isCancelled);
         return removed;
     }
 
@@ -375,7 +459,7 @@ public final class ItemExpiryModule implements Listener {
         long fallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(item));
         long stored = getStoredExpiry(item, 0L);
         boolean hasStored = stored > 0L;
-        registerItemAt(item, hasStored ? stored : fallback, false, hasStored);
+        registerItemAtPrevalidated(item, hasStored ? stored : fallback, false, hasStored);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -395,7 +479,7 @@ public final class ItemExpiryModule implements Listener {
     }
 
     private void registerOrExpireLoadedItem(Item item) {
-        if (!enabled || isProtected(item)) {
+        if (!enabled || !item.isValid() || item.isDead()) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -411,7 +495,7 @@ public final class ItemExpiryModule implements Listener {
             }
             return;
         }
-        registerItemAt(item, expiry, false, hasStored);
+        registerItemAtPrevalidated(item, expiry, false, hasStored);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -432,10 +516,20 @@ public final class ItemExpiryModule implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onEntityRemoved(com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent event) {
+    public Listener createPaperListenerIfSupported() {
+        try {
+            Class.forName("com.destroystokyo.paper.event.entity.EntityRemoveFromWorldEvent",
+                    false, plugin.getClass().getClassLoader());
+            return new PaperItemExpiryListener(this);
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
+    }
 
-        if (event.getEntity() instanceof Item item) unregisterItem(item.getUniqueId());
+    void handleEntityRemoved(Entity entity) {
+        if (entity instanceof Item item) {
+            unregisterItem(item.getUniqueId());
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -449,33 +543,59 @@ public final class ItemExpiryModule implements Listener {
         int maxStackSize = Math.max(1, targetStack.getMaxStackSize());
         int targetRemainingCapacity = Math.max(0, maxStackSize - targetStack.getAmount());
         boolean fullyConsumed = sourceStack.getAmount() <= targetRemainingCapacity;
-        handleMerge(source, target, fullyConsumed);
+        boolean sourceProtected = isProtectedItemStack(sourceStack, protectNamedItems,
+                protectEnchantedItems, protectCustomMetaItems, expireKey);
+        boolean targetProtected = isProtectedItemStack(targetStack, protectNamedItems,
+                protectEnchantedItems, protectCustomMetaItems, expireKey);
+        handleMerge(source, target, fullyConsumed, sourceProtected, targetProtected);
     }
 
     public void onItemsMerged(Item source, Item target, boolean sourceFullyConsumed) {
         if (!enabled || source == null || target == null) {
             return;
         }
-        handleMerge(source, target, sourceFullyConsumed);
+        handleMerge(source, target, sourceFullyConsumed, isProtected(source), isProtected(target));
     }
 
-    private void handleMerge(Item source, Item target, boolean fullyConsumed) {
+    private void handleMerge(Item source, Item target, boolean fullyConsumed,
+                             boolean sourceProtected, boolean targetProtected) {
+        if (targetProtected) {
+            if (fullyConsumed || sourceProtected) {
+                unregisterItem(source.getUniqueId());
+            }
+            unregisterItem(target.getUniqueId());
+            if (!fullyConsumed && !sourceProtected) {
+                long sourceExpiry = resolveKnownOrFallbackExpiry(source, System.currentTimeMillis());
+                registerItemAtPrevalidated(source, sourceExpiry, false, false);
+            }
+            return;
+        }
+
         long now = System.currentTimeMillis();
-        long sourceFallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(source));
-        long targetFallback = computeInitialExpiryMillis(now, lifetimeSeconds, readSafeTicksLived(target));
-        long sourceExpiry = resolveKnownExpiry(source, sourceFallback);
-        long targetExpiry = resolveKnownExpiry(target, targetFallback);
-        long mergedExpiry = computeMergedExpiry(sourceExpiry, targetExpiry);
-        if (fullyConsumed || isProtected(source)) {
+        long sourceExpiry = resolveKnownOrFallbackExpiry(source, now);
+        if (fullyConsumed || sourceProtected) {
             unregisterItem(source.getUniqueId());
         } else {
-            registerItemAt(source, sourceExpiry, false, false);
+            registerItemAtPrevalidated(source, sourceExpiry, false, false);
         }
-        if (isProtected(target)) {
-            unregisterItem(target.getUniqueId());
-        } else {
-            registerItemAt(target, mergedExpiry, false, true);
+        ExpiryEntry existingTarget = trackedItems.get(target.getUniqueId());
+        long targetExpiry = existingTarget != null
+                ? existingTarget.expireAtMillis()
+                : resolveKnownOrFallbackExpiry(target, now);
+        long mergedExpiry = computeMergedExpiry(sourceExpiry, targetExpiry);
+        if (existingTarget != null && existingTarget.expireAtMillis() == mergedExpiry) {
+            return;
         }
+        registerItemAtPrevalidated(target, mergedExpiry, false, true);
+    }
+
+    private long resolveKnownOrFallbackExpiry(Item item, long nowMillis) {
+        ExpiryEntry tracked = trackedItems.get(item.getUniqueId());
+        if (tracked != null) {
+            return tracked.expireAtMillis();
+        }
+        long fallback = computeInitialExpiryMillis(nowMillis, lifetimeSeconds, readSafeTicksLived(item));
+        return getStoredExpiry(item, fallback);
     }
 
     static long computeMergedExpiry(long sourceExpiryMillis, long targetExpiryMillis) {
@@ -499,14 +619,6 @@ public final class ItemExpiryModule implements Listener {
         } catch (RuntimeException | LinkageError ignored) {
             return 0;
         }
-    }
-
-    private long resolveKnownExpiry(Item item, long fallback) {
-        ExpiryEntry tracked = trackedItems.get(item.getUniqueId());
-        if (tracked != null) {
-            return tracked.expireAtMillis();
-        }
-        return getStoredExpiry(item, fallback);
     }
 
     public boolean isEnabled() {
@@ -664,7 +776,7 @@ public final class ItemExpiryModule implements Listener {
         long now = System.currentTimeMillis();
         long expiry = now > Long.MAX_VALUE - lifetimeMillis
                 ? Long.MAX_VALUE : now + lifetimeMillis;
-        registerItemAt(item, expiry, true, true);
+        registerItemAtPrevalidated(item, expiry, true, true);
     }
 
     static int clampLifetimeSeconds(int configuredSeconds) {
@@ -677,11 +789,11 @@ public final class ItemExpiryModule implements Listener {
             unregisterItem(item.getUniqueId());
             return;
         }
-        registerItemAt(item, expiryAtMillis, true, true);
+        registerItemAtPrevalidated(item, expiryAtMillis, true, true);
     }
 
-    private void registerItemAt(Item item, long expiryAtMillis, boolean writePdc, boolean explicitCustom) {
-        if (!enabled || isProtected(item)) return;
+    private void registerItemAtPrevalidated(Item item, long expiryAtMillis, boolean writePdc, boolean explicitCustom) {
+        if (!enabled || item == null || !item.isValid() || item.isDead()) return;
         if (writePdc) {
             item.getPersistentDataContainer().set(expireKey, PersistentDataType.LONG, expiryAtMillis);
         }
@@ -704,7 +816,11 @@ public final class ItemExpiryModule implements Listener {
 
         long stored = getStoredExpiry(item, entry.expireAtMillis());
         if (stored != entry.expireAtMillis()) {
-            registerItemAt(item, stored, false, true);
+            if (isProtected(item)) {
+                trackedItems.remove(id, entry);
+            } else {
+                registerItemAtPrevalidated(item, stored, false, true);
+            }
             return;
         }
         long remaining = entry.expireAtMillis() - System.currentTimeMillis();

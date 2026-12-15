@@ -61,7 +61,7 @@ public final class PhysicsCommand implements SubCommand {
             ctx.prefixed("&cPhysics anti-lag module is unavailable on this server.");
             return;
         }
-        String action = args.length > 1 ? args[1].toLowerCase(Locale.ROOT) : "status";
+        String action = args.length > 1 && args[1] != null ? args[1].toLowerCase(Locale.ROOT) : "status";
         switch (action) {
             case "status" -> sendStatus(ctx, module);
             case "restore" -> {

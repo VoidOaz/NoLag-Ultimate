@@ -1,6 +1,5 @@
 package me.nolag.modules.anticheat;
 
-import io.papermc.paper.event.player.PlayerInventorySlotChangeEvent;
 import me.nolag.NoLag;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.text.AdventureText;
@@ -45,7 +44,7 @@ import java.util.logging.Logger;
 public final class AutoTotemCheck implements Listener {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final long INHUMAN_HOTBAR_SWAP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
-    private static final long INHUMAN_SWAP_REACTION_NANOS = TimeUnit.MILLISECONDS.toNanos(120);
+    private static final long INHUMAN_SWAP_REACTION_NANOS = TimeUnit.MILLISECONDS.toNanos(60);
     private static final long BUKKIT_FALLBACK_REFILL_NANOS = TimeUnit.MILLISECONDS.toNanos(180);
     private static final long MINIMUM_EVIDENCE_SPAN_NANOS = TimeUnit.MILLISECONDS.toNanos(1);
     private static final long POST_SWAP_SWITCH_BACK_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(80L);
@@ -57,7 +56,6 @@ public final class AutoTotemCheck implements Listener {
     private static final String SWAP_ACTION_NAME = "SWAP_ITEM_WITH_OFFHAND";
     private static final MethodType OBJECT_TO_INT = MethodType.methodType(int.class, Object.class);
     private static final MethodType OBJECT_TO_OBJECT = MethodType.methodType(Object.class, Object.class);
-    private static final Logger CLASS_LOGGER = Logger.getLogger(AutoTotemCheck.class.getName());
 
     private static final ClassValue<AtomicBoolean> UNSUPPORTED_LOGGED = new ClassValue<>() {
         @Override
@@ -90,7 +88,7 @@ public final class AutoTotemCheck implements Listener {
             boolean clickPacket = false;
             while (current != null && current != Object.class) {
                 String name = current.getSimpleName();
-                if (name.equals("ServerboundContainerClickPacket")) {
+                if (name.equals("ServerboundContainerClickPacket") || name.equals("PacketPlayInWindowClick")) {
                     clickPacket = true;
                     break;
                 }
@@ -98,18 +96,19 @@ public final class AutoTotemCheck implements Listener {
             }
             if (!clickPacket) return ClickAccessors.NOT_CLICK;
             try {
-                MethodHandle container = intGetter(type, new String[]{"containerId", "getContainerId"}, new String[]{"containerId"});
-                MethodHandle slot = intGetter(type, new String[]{"slotNum", "getSlotNum", "getSlot"}, new String[]{"slotNum"});
-                MethodHandle button = intGetter(type, new String[]{"buttonNum", "getButtonNum", "getButton"}, new String[]{"buttonNum"});
-                MethodHandle clickType = objectGetter(type, new String[]{"clickType", "getClickType"}, new String[]{"clickType"});
-                MethodHandle changed = objectGetter(type, new String[]{"changedSlots", "getChangedSlots"}, new String[]{"changedSlots"});
+                MethodHandle container = intGetter(type, new String[]{"containerId", "getContainerId"}, new String[]{"containerId", "windowId", "a"});
+                MethodHandle slot = intGetter(type, new String[]{"slotNum", "getSlotNum", "getSlot"}, new String[]{"slotNum", "slot", "c", "b"});
+                MethodHandle button = intGetter(type, new String[]{"buttonNum", "getButtonNum", "getButton"}, new String[]{"buttonNum", "button", "d", "c"});
+                MethodHandle clickType = objectGetter(type, new String[]{"clickType", "getClickType"}, new String[]{"clickType", "shift", "e"});
+                if (clickType == null) {
+                    clickType = enumGetterWithConstant(type, "SWAP");
+                }
+                MethodHandle changed = objectGetter(type, new String[]{"changedSlots", "getChangedSlots"}, new String[]{"changedSlots", "g"});
                 if (container == null || slot == null) {
-                    warnUnsupportedReflection("click packet accessors", type);
                     return ClickAccessors.UNSUPPORTED;
                 }
                 return new ClickAccessors(true, container, slot, button, clickType, changed);
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
-                warnUnsupportedReflection("click packet accessors", type);
                 return ClickAccessors.UNSUPPORTED;
             }
         }
@@ -122,7 +121,7 @@ public final class AutoTotemCheck implements Listener {
             boolean actionPacket = false;
             while (current != null && current != Object.class) {
                 String name = current.getSimpleName();
-                if (name.equals("ServerboundPlayerActionPacket")) {
+                if (name.equals("ServerboundPlayerActionPacket") || name.equals("PacketPlayInBlockDig")) {
                     actionPacket = true;
                     break;
                 }
@@ -130,14 +129,15 @@ public final class AutoTotemCheck implements Listener {
             }
             if (!actionPacket) return ActionAccessors.NOT_ACTION;
             try {
-                MethodHandle action = objectGetter(type, new String[]{"action", "getAction"}, new String[]{"action"});
+                MethodHandle action = objectGetter(type, new String[]{"action", "getAction"}, new String[]{"action", "c", "d", "status"});
                 if (action == null) {
-                    warnUnsupportedReflection("action packet accessors", type);
+                    action = enumGetterWithConstant(type, SWAP_ACTION_NAME);
+                }
+                if (action == null) {
                     return ActionAccessors.UNSUPPORTED;
                 }
                 return new ActionAccessors(true, action);
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
-                warnUnsupportedReflection("action packet accessors", type);
                 return ActionAccessors.UNSUPPORTED;
             }
         }
@@ -150,7 +150,7 @@ public final class AutoTotemCheck implements Listener {
             boolean carriedPacket = false;
             while (current != null && current != Object.class) {
                 String name = current.getSimpleName();
-                if (name.equals("ServerboundSetCarriedItemPacket")) {
+                if (name.equals("ServerboundSetCarriedItemPacket") || name.equals("PacketPlayInHeldItemSlot")) {
                     carriedPacket = true;
                     break;
                 }
@@ -158,14 +158,12 @@ public final class AutoTotemCheck implements Listener {
             }
             if (!carriedPacket) return CarriedItemAccessors.NOT_CARRIED;
             try {
-                MethodHandle slot = intGetter(type, new String[]{"slot", "getSlot"}, new String[]{"slot"});
+                MethodHandle slot = intGetter(type, new String[]{"slot", "getSlot"}, new String[]{"slot", "itemInHandIndex", "a"});
                 if (slot == null) {
-                    warnUnsupportedReflection("carried item accessors", type);
                     return CarriedItemAccessors.UNSUPPORTED;
                 }
                 return new CarriedItemAccessors(true, slot);
             } catch (IllegalAccessException | RuntimeException | LinkageError exception) {
-                warnUnsupportedReflection("carried item accessors", type);
                 return CarriedItemAccessors.UNSUPPORTED;
             }
         }
@@ -278,24 +276,37 @@ public final class AutoTotemCheck implements Listener {
         Session session = sessions.get(player.getUniqueId());
         long now = System.nanoTime();
         if (!eligible(session, player)) return;
-        session.lastTotemUsePacketSequence = session.packetSequence.get();
-        session.lastTotemUseNanos.set(now);
-        session.resetPacketBurst();
+        session.beginTotemUseWindow(now);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR)
-    public void onInventorySlotChange(PlayerInventorySlotChangeEvent event) {
-        if (event.getSlot() != PLAYER_INVENTORY_OFFHAND_SLOT) return;
-        Player player = event.getPlayer();
+    public Listener createPaperListenerIfSupported() {
+        try {
+            Class.forName("io.papermc.paper.event.player.PlayerInventorySlotChangeEvent",
+                    false, AutoTotemCheck.class.getClassLoader());
+            return new PaperAutoTotemListener(this);
+        } catch (ClassNotFoundException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    void handleInventorySlotChange(Player player, int slot, ItemStack previous, ItemStack current) {
+        if (player == null || slot != PLAYER_INVENTORY_OFFHAND_SLOT) return;
         Session session = sessions.get(player.getUniqueId());
         if (session == null || session.lastTotemUseNanos.get() == Long.MIN_VALUE) return;
         long now = System.nanoTime();
         if (!eligible(session, player)) return;
-        ItemStack previous = event.getOldItemStack();
-        ItemStack current = event.getNewItemStack();
-        if (current.getType() != Material.TOTEM_OF_UNDYING
-                || previous.getType() == Material.TOTEM_OF_UNDYING) return;
+        if (!isTotemRefillTransition(previous, current)) return;
         evaluateRefill(session, player, now);
+    }
+
+    static boolean isTotemRefillTransition(ItemStack previous, ItemStack current) {
+        return current != null && isTotemRefillTransition(
+                previous == null ? null : previous.getType(),
+                current.getType());
+    }
+
+    static boolean isTotemRefillTransition(Material previousType, Material currentType) {
+        return currentType == Material.TOTEM_OF_UNDYING && previousType != Material.TOTEM_OF_UNDYING;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -395,50 +406,62 @@ public final class AutoTotemCheck implements Listener {
         switch (kind) {
             case CONTAINER_CLICK -> {
                 ClickAccessors clickAccessors = CLICK_ACCESSORS.get(messageClass);
-                if (clickAccessors.clickPacket() && clickAccessors.supported()) {
-                    try {
-                        int containerId = (int) clickAccessors.containerId().invokeExact(message);
-                        int clickedSlot = (int) clickAccessors.slot().invokeExact(message);
-                        int button = clickAccessors.button() == null
-                                ? -1 : (int) clickAccessors.button().invokeExact(message);
-                        Object clickType = clickAccessors.clickType() == null
-                                ? null : clickAccessors.clickType().invokeExact(message);
-                        boolean touchesOffhand = touchesOffhand(containerId, clickedSlot, button, clickType,
-                                clickAccessors.changedSlots(), message);
-                        if (containerId == 0 || touchesOffhand) {
-                            session.recordInventoryPacket(now, touchesOffhand, sequence, settings);
+                if (clickAccessors.clickPacket()) {
+                    if (!clickAccessors.supported()) {
+                        warnUnsupportedReflection("click packet accessors", messageClass);
+                    } else {
+                        try {
+                            int containerId = (int) clickAccessors.containerId().invokeExact(message);
+                            int clickedSlot = (int) clickAccessors.slot().invokeExact(message);
+                            int button = clickAccessors.button() == null
+                                    ? -1 : (int) clickAccessors.button().invokeExact(message);
+                            Object clickType = clickAccessors.clickType() == null
+                                    ? null : clickAccessors.clickType().invokeExact(message);
+                            boolean touchesOffhand = touchesOffhand(containerId, clickedSlot, button, clickType,
+                                    clickAccessors.changedSlots(), message);
+                            if (containerId == 0 || touchesOffhand) {
+                                session.recordInventoryPacket(now, touchesOffhand, sequence, settings);
+                            }
+                        } catch (Throwable failure) {
+                            if (failure instanceof Error error) throw error;
+                            logPacketFailure(session, failure);
                         }
-                    } catch (Throwable failure) {
-                        if (failure instanceof Error error) throw error;
-                        logPacketFailure(session, failure);
                     }
                 }
             }
             case CARRIED_ITEM -> {
                 CarriedItemAccessors carriedAccessors = CARRIED_ITEM_ACCESSORS.get(messageClass);
-                if (carriedAccessors.carriedPacket() && carriedAccessors.supported()) {
-                    try {
-                        int slot = (int) carriedAccessors.slot().invokeExact(message);
-                        if (slot >= 0 && slot <= 8) {
-                            session.recordHotbarSwitchPacket(now, slot, sequence, settings);
+                if (carriedAccessors.carriedPacket()) {
+                    if (!carriedAccessors.supported()) {
+                        warnUnsupportedReflection("carried item accessors", messageClass);
+                    } else {
+                        try {
+                            int slot = (int) carriedAccessors.slot().invokeExact(message);
+                            if (slot >= 0 && slot <= 8) {
+                                session.recordHotbarSwitchPacket(now, slot, sequence, settings);
+                            }
+                        } catch (Throwable failure) {
+                            if (failure instanceof Error error) throw error;
+                            logPacketFailure(session, failure);
                         }
-                    } catch (Throwable failure) {
-                        if (failure instanceof Error error) throw error;
-                        logPacketFailure(session, failure);
                     }
                 }
             }
             case PLAYER_ACTION -> {
                 ActionAccessors actionAccessors = ACTION_ACCESSORS.get(messageClass);
-                if (actionAccessors.actionPacket() && actionAccessors.supported()) {
-                    try {
-                        Object actionValue = actionAccessors.action().invokeExact(message);
-                        if (isEnumConstant(actionValue, SWAP_ACTION_NAME)) {
-                            session.recordSwapPacket(now, sequence, settings);
+                if (actionAccessors.actionPacket()) {
+                    if (!actionAccessors.supported()) {
+                        warnUnsupportedReflection("action packet accessors", messageClass);
+                    } else {
+                        try {
+                            Object actionValue = actionAccessors.action().invokeExact(message);
+                            if (isEnumConstant(actionValue, SWAP_ACTION_NAME)) {
+                                session.recordSwapPacket(now, sequence, settings);
+                            }
+                        } catch (Throwable failure) {
+                            if (failure instanceof Error error) throw error;
+                            logPacketFailure(session, failure);
                         }
-                    } catch (Throwable failure) {
-                        if (failure instanceof Error error) throw error;
-                        logPacketFailure(session, failure);
                     }
                 }
             }
@@ -524,9 +547,8 @@ public final class AutoTotemCheck implements Listener {
                 session.lastNotifiedConfirmations = currentConfirmations;
                 shouldNotify = true;
             }
+            session.resetPacketBurstLocked();
         }
-
-        session.resetPacketBurst();
         if (!triggerKick) {
             if (shouldNotify) {
                 notifyOperators(session, currentConfirmations, currentSettings);
@@ -545,7 +567,7 @@ public final class AutoTotemCheck implements Listener {
                 .replace("{type}", "AutoTotem"))
                 .replaceText(builder -> builder.matchLiteral("{player}").replacement(Component.text(session.name)));
 
-        NlacNettyBridge.dispatchAlert(scheduler, logger, alert, "AutoTotem", session.name);
+        nettyBridge.dispatchAlert(scheduler, logger, alert, "AutoTotem", session.name);
     }
 
     private void enforce(Session session, Player player, int confirmations, Settings currentSettings) {
@@ -630,6 +652,21 @@ public final class AutoTotemCheck implements Listener {
         return field == null ? null : MethodHandles.lookup().unreflectGetter(field).asType(OBJECT_TO_OBJECT);
     }
 
+    private static MethodHandle enumGetterWithConstant(Class<?> type, String constantName) throws IllegalAccessException {
+        for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
+            for (Field field : current.getDeclaredFields()) {
+                Class<?> fieldType = field.getType();
+                if (!fieldType.isEnum()) {
+                    continue;
+                }
+                if (ENUM_CONSTANTS.get(fieldType).containsKey(constantName) && field.trySetAccessible()) {
+                    return MethodHandles.lookup().unreflectGetter(field).asType(OBJECT_TO_OBJECT);
+                }
+            }
+        }
+        return null;
+    }
+
     private static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
         return NlacUtils.unreflectMethod(method);
     }
@@ -657,9 +694,9 @@ public final class AutoTotemCheck implements Listener {
         return null;
     }
 
-    private static void warnUnsupportedReflection(String description, Class<?> type) {
+    private void warnUnsupportedReflection(String description, Class<?> type) {
         if (UNSUPPORTED_LOGGED.get(type).compareAndSet(false, true)) {
-            CLASS_LOGGER.log(Level.WARNING, "[NLAC] AutoTotem " + description
+            logger.log(Level.WARNING, "[NLAC] AutoTotem " + description
                     + " reflection unavailable for " + type.getName());
         }
     }
@@ -866,26 +903,38 @@ public final class AutoTotemCheck implements Listener {
             }
         }
 
+        private void beginTotemUseWindow(long now) {
+            synchronized (packetLock) {
+                lastTotemUsePacketSequence = packetSequence.get();
+                lastTotemUseNanos.set(now);
+                resetPacketBurstLocked();
+            }
+        }
+
         private void resetPacketBurst() {
             synchronized (packetLock) {
-                packetBurstStarted = Long.MIN_VALUE;
-                packetBurstCount = 0;
-                offhandPacketCount = 0;
-                swapPacketCount = 0;
-                hotbarSwitchCount = 0;
-                postSwapSwitchBack = false;
-                lastInventoryPacketNanos = Long.MIN_VALUE;
-                lastOffhandPacketNanos = Long.MIN_VALUE;
-                lastInventoryPacketSequence = 0L;
-                lastOffhandPacketSequence = 0L;
-                lastSwapPacketSequence = 0L;
-                lastHotbarSwitchSequence = 0L;
-                preSwapHotbarSwitchSequence = 0L;
-                lastSwapPacketNanos = Long.MIN_VALUE;
-                lastHotbarSwitchNanos = Long.MIN_VALUE;
-                preSwapHotbarSwitchNanos = Long.MIN_VALUE;
-                preSwapHotbarSwitchSlot = -1;
+                resetPacketBurstLocked();
             }
+        }
+
+        private void resetPacketBurstLocked() {
+            packetBurstStarted = Long.MIN_VALUE;
+            packetBurstCount = 0;
+            offhandPacketCount = 0;
+            swapPacketCount = 0;
+            hotbarSwitchCount = 0;
+            postSwapSwitchBack = false;
+            lastInventoryPacketNanos = Long.MIN_VALUE;
+            lastOffhandPacketNanos = Long.MIN_VALUE;
+            lastInventoryPacketSequence = 0L;
+            lastOffhandPacketSequence = 0L;
+            lastSwapPacketSequence = 0L;
+            lastHotbarSwitchSequence = 0L;
+            preSwapHotbarSwitchSequence = 0L;
+            lastSwapPacketNanos = Long.MIN_VALUE;
+            lastHotbarSwitchNanos = Long.MIN_VALUE;
+            preSwapHotbarSwitchNanos = Long.MIN_VALUE;
+            preSwapHotbarSwitchSlot = -1;
         }
     }
 
@@ -962,8 +1011,11 @@ public final class AutoTotemCheck implements Listener {
         if (!clickEvidence) {
             return false;
         }
-        long spanNanos = endNanos - packetBurstStarted;
-        if (spanNanos < MINIMUM_EVIDENCE_SPAN_NANOS) return false;
+        long rawSpanNanos = endNanos - packetBurstStarted;
+        if (rawSpanNanos < 0L) {
+            return false;
+        }
+        long spanNanos = Math.max(MINIMUM_EVIDENCE_SPAN_NANOS, rawSpanNanos);
         double ratePerSecond = (packetBurstCount * (double) SECOND) / spanNanos;
         return ratePerSecond >= minimumPacketRate;
     }

@@ -87,6 +87,9 @@ public final class DupeCommand implements SubCommand {
 
     @Override
     public List<String> complete(CommandContext ctx, String[] args) {
+        if (args.length != 2) {
+            return List.of();
+        }
         List<String> options = new ArrayList<>(READ_SUBCOMMANDS.size() + 1);
         options.addAll(READ_SUBCOMMANDS);
         if (ctx.has("nolag.antidupe.admin")) {

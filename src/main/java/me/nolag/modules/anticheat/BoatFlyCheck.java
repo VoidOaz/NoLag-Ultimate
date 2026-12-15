@@ -79,6 +79,8 @@ public final class BoatFlyCheck implements Listener {
     private static final MethodType DOUBLE_ACCESSOR_TYPE = MethodType.methodType(double.class, Object.class);
     private static final MethodType OBJECT_ACCESSOR_TYPE = MethodType.methodType(Object.class, Object.class);
 
+    private static final long ENTITY_SUPPORT_SCAN_NANOS = TimeUnit.MILLISECONDS.toNanos(100L);
+    private static final long PLAYER_MOVE_DEDUP_NANOS = TimeUnit.MILLISECONDS.toNanos(25L);
     private static final Set<Material> WATER_MATERIALS = EnumSet.of(
             Material.WATER,
             Material.BUBBLE_COLUMN,
@@ -90,6 +92,7 @@ public final class BoatFlyCheck implements Listener {
     );
     private static final Set<Material> TALL_SUPPORT_MATERIALS = buildTallSupportMaterials();
     private static final Set<Material> CARPET_MATERIALS = buildCarpetMaterials();
+    private static final Object WATERLOGGABLE_INIT_LOCK = new Object();
     private static volatile EnumSet<Material> waterloggableMaterials;
 
     private static Set<Material> buildTallSupportMaterials() {
@@ -127,18 +130,23 @@ public final class BoatFlyCheck implements Listener {
         }
         EnumSet<Material> set = waterloggableMaterials;
         if (set == null) {
-            EnumSet<Material> computed = EnumSet.noneOf(Material.class);
-            for (Material candidate : Material.values()) {
-                if (candidate.isLegacy() || candidate.isAir() || !candidate.isBlock()) continue;
-                try {
-                    if (candidate.createBlockData() instanceof Waterlogged) {
-                        computed.add(candidate);
+            synchronized (WATERLOGGABLE_INIT_LOCK) {
+                set = waterloggableMaterials;
+                if (set == null) {
+                    EnumSet<Material> computed = EnumSet.noneOf(Material.class);
+                    for (Material candidate : Material.values()) {
+                        if (candidate.isLegacy() || candidate.isAir() || !candidate.isBlock()) continue;
+                        try {
+                            if (candidate.createBlockData() instanceof Waterlogged) {
+                                computed.add(candidate);
+                            }
+                        } catch (RuntimeException | LinkageError ignored) {
+                        }
                     }
-                } catch (RuntimeException | LinkageError ignored) {
+                    waterloggableMaterials = computed;
+                    set = computed;
                 }
             }
-            waterloggableMaterials = computed;
-            set = computed;
         }
         return set.contains(material);
     }
@@ -318,6 +326,7 @@ public final class BoatFlyCheck implements Listener {
         Location to = event.getTo();
         Session session = sessions.get(player.getUniqueId());
         if (session != null && session.active) {
+            session.lastVehicleMoveEventNanos = now;
             if (shouldRefreshSnapshotOnEvent(session, to, now)) {
                 updateSnapshot(session);
             }
@@ -331,7 +340,13 @@ public final class BoatFlyCheck implements Listener {
     public void onPlayerMove(PlayerMoveEvent event) {
         if (!event.hasChangedPosition() || !(event.getPlayer().getVehicle() instanceof Boat boat)) return;
         Session session = sessions.get(event.getPlayer().getUniqueId());
-        if (session != null && session.active && shouldRefreshSnapshotOnEvent(session, boat.getLocation(), System.nanoTime())) {
+        if (session == null || !session.active) return;
+        long now = System.nanoTime();
+        long lastVehicleMove = session.lastVehicleMoveEventNanos;
+        if (lastVehicleMove != Long.MIN_VALUE && now - lastVehicleMove < PLAYER_MOVE_DEDUP_NANOS) {
+            return;
+        }
+        if (shouldRefreshSnapshotOnEvent(session, boat.getLocation(), now)) {
             updateSnapshot(session);
         }
     }
@@ -705,8 +720,7 @@ public final class BoatFlyCheck implements Listener {
                 if (!world.isChunkLoaded(blockX >> 4, blockZ >> 4)) continue;
                 for (int blockY = centerY; blockY >= tallMinimumY; blockY--) {
                     known = true;
-                    Block block = world.getBlockAt(blockX, blockY, blockZ);
-                    Material material = block.getType();
+                    Material material = world.getType(blockX, blockY, blockZ);
                     if (blockY < standardMinimumY) {
                         if (isTallBoatSupportMaterial(material)) {
                             solidOrLiquid = true;
@@ -718,13 +732,14 @@ public final class BoatFlyCheck implements Listener {
                     }
                     boolean water = isWaterMaterial(material);
                     boolean solid = isBoatSupportMaterial(material);
-                    boolean liquid = water || block.isLiquid();
+                    boolean liquid = water || material == Material.LAVA;
                     if (material == Material.SLIME_BLOCK) {
                         slimeBounce = true;
                     }
                     if (!water && isPotentiallyWaterlogged(material)
                             && (!waterOrBubble || (!solid && !liquid))) {
-                        boolean waterlogged = block.getBlockData() instanceof Waterlogged data && data.isWaterlogged();
+                        boolean waterlogged = world.getBlockData(blockX, blockY, blockZ) instanceof Waterlogged data
+                                && data.isWaterlogged();
                         water = waterlogged;
                         liquid |= waterlogged;
                     }
@@ -738,14 +753,23 @@ public final class BoatFlyCheck implements Listener {
         }
 
         if (!solidOrLiquid && known) {
-            try {
-                for (Entity nearby : boat.getNearbyEntities(0.95D, 0.85D, 0.95D)) {
-                    if (nearby != boat && (nearby instanceof Boat || nearby.getType() == EntityType.SHULKER)) {
-                        solidOrLiquid = true;
-                        break;
+            long lastScan = session.lastEntitySupportScanNanos;
+            if (lastScan != Long.MIN_VALUE && now - lastScan < ENTITY_SUPPORT_SCAN_NANOS) {
+                solidOrLiquid = session.cachedEntitySupport;
+            } else {
+                boolean entitySupport = false;
+                try {
+                    for (Entity nearby : boat.getNearbyEntities(0.95D, 0.85D, 0.95D)) {
+                        if (nearby != boat && (nearby instanceof Boat || nearby.getType() == EntityType.SHULKER)) {
+                            entitySupport = true;
+                            break;
+                        }
                     }
+                } catch (RuntimeException ignored) {
                 }
-            } catch (RuntimeException ignored) {
+                session.lastEntitySupportScanNanos = now;
+                session.cachedEntitySupport = entitySupport;
+                solidOrLiquid = entitySupport;
             }
         }
 
@@ -789,6 +813,8 @@ public final class BoatFlyCheck implements Listener {
     private void retire(Session session) {
         session.active = false;
         session.inBoat = false;
+        session.lastEntitySupportScanNanos = Long.MIN_VALUE;
+        session.cachedEntitySupport = false;
         nettyBridge.unregisterBoatFly(session.id, session);
         session.graceState.set(NlacUtils.GraceState.NONE);
         session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
@@ -799,6 +825,8 @@ public final class BoatFlyCheck implements Listener {
         if (sessions.remove(playerId, session)) {
             session.active = false;
             session.inBoat = false;
+            session.lastEntitySupportScanNanos = Long.MIN_VALUE;
+            session.cachedEntitySupport = false;
             session.graceState.set(NlacUtils.GraceState.NONE);
             session.snapshot = Snapshot.inactive(System.nanoTime(), Long.MIN_VALUE);
             resetMovementState(session);
@@ -1168,7 +1196,7 @@ public final class BoatFlyCheck implements Listener {
                 .replace("{type}", check)
                 .replace("{vl}", Integer.toString(violationLevel)))
                 .replaceText(builder -> builder.matchLiteral("{player}").replacement(Component.text(session.name)));
-        NlacNettyBridge.dispatchAlert(scheduler, logger, message, "BoatFly", session.name);
+        nettyBridge.dispatchAlert(scheduler, logger, message, "BoatFly", session.name);
     }
 
     private void kick(Session session, String check, int violationLevel) {
@@ -1338,6 +1366,9 @@ public final class BoatFlyCheck implements Listener {
         private volatile boolean inBoat;
         private volatile boolean lastKickCancelled;
         private volatile Snapshot snapshot;
+        private volatile long lastVehicleMoveEventNanos = Long.MIN_VALUE;
+        private long lastEntitySupportScanNanos = Long.MIN_VALUE;
+        private boolean cachedEntitySupport;
         private UUID envCacheWorld;
         private int envCacheBx0;
         private int envCacheBx1;
@@ -1411,8 +1442,8 @@ public final class BoatFlyCheck implements Listener {
             String root = "anticheat.boat-fly.";
             boolean checkEnabled = pluginEnabled && config.getBoolean(root + "enabled", true);
             boolean kickEnabled = config.getBoolean(root + "kick.enabled", false);
-            int alertViolationLevel = NlacUtils.clampInt(config.getInt(root + "alert-vl", 5), 1, 100);
-            int kickViolationLevel = NlacUtils.clampInt(config.getInt(root + "kick.vl", 10), 2, 100);
+            int alertViolationLevel = clampAlertViolationLevel(config.getInt(root + "alert-vl", 5));
+            int kickViolationLevel = clampKickViolationLevel(config.getInt(root + "kick.vl", 10), alertViolationLevel);
             String alertMessage = config.getString(root + "messages.alert",
                     "&8[&cNLAC&8] &e{player} &7failed BoatFly check &8(&c{type}&8) &7| &eVL: {vl}");
             String kickMessage = config.getString(root + "messages.kick",
@@ -1420,5 +1451,14 @@ public final class BoatFlyCheck implements Listener {
             return new Settings(checkEnabled, kickEnabled, alertViolationLevel, kickViolationLevel,
                     alertMessage, kickMessage);
         }
+    }
+
+    static int clampAlertViolationLevel(int configuredAlertVl) {
+        return NlacUtils.clampInt(configuredAlertVl, 1, 100);
+    }
+
+    static int clampKickViolationLevel(int configuredKickVl, int alertViolationLevel) {
+        int clampedAlert = clampAlertViolationLevel(alertViolationLevel);
+        return NlacUtils.clampInt(configuredKickVl, Math.min(100, clampedAlert + 1), 100);
     }
 }

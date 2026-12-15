@@ -68,6 +68,8 @@ import org.bukkit.event.player.PlayerKickEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.event.vehicle.VehicleDamageEvent;
+import org.bukkit.event.vehicle.VehicleDestroyEvent;
 import org.bukkit.event.vehicle.VehicleEnterEvent;
 import org.bukkit.event.world.ChunkUnloadEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
@@ -81,20 +83,20 @@ import org.bukkit.inventory.meta.BlockDataMeta;
 import org.bukkit.inventory.meta.BlockStateMeta;
 import org.bukkit.inventory.meta.BookMeta;
 import org.bukkit.inventory.meta.BundleMeta;
-import org.bukkit.inventory.meta.CompassMeta;
 import org.bukkit.inventory.meta.CrossbowMeta;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.FireworkEffectMeta;
 import org.bukkit.inventory.meta.FireworkMeta;
 import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.inventory.meta.MapMeta;
 import org.bukkit.inventory.meta.PotionMeta;
-import org.bukkit.inventory.meta.Repairable;
 import org.bukkit.inventory.meta.SkullMeta;
 import org.bukkit.inventory.meta.WritableBookMeta;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -120,6 +122,7 @@ public final class DupeProtectionModule implements Listener {
     private static final long PHYSICAL_INTACT_RECHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(250);
     private static final long ENTITY_LOCK_NANOS = TimeUnit.SECONDS.toNanos(3);
     private static final long ENTITY_MUTATION_WINDOW_NANOS = TimeUnit.MILLISECONDS.toNanos(500);
+    private static final long ENTITY_PORTAL_TELEPORT_RACE_NANOS = TimeUnit.MILLISECONDS.toNanos(150);
     private static final long DISCONNECT_CYCLE_TTL_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final int DISCONNECT_CLEANUP_THRESHOLD = 512;
     private static final long PORTAL_DEDUP_TTL_NANOS = TimeUnit.SECONDS.toNanos(5);
@@ -130,16 +133,18 @@ public final class DupeProtectionModule implements Listener {
     private static final long LOG_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(2);
     private static final long MUTATION_RETENTION_NANOS = TimeUnit.SECONDS.toNanos(10);
     private static final long WARN_RETENTION_NANOS = TimeUnit.SECONDS.toNanos(30);
-    private static final int ITEM_SIZE_CACHE_MAX = 4096;
+    private static final long CHUNK_TRACKER_FOLIA_TTL_NANOS = TimeUnit.MINUTES.toNanos(5);
+    private static final int ITEM_SIZE_CACHE_MAX = 2048;
     private static final int ITEM_SIZE_CACHE_SHARDS = 16;
     private static final int ITEM_SIZE_CACHE_SHARD_MAX = ITEM_SIZE_CACHE_MAX / ITEM_SIZE_CACHE_SHARDS;
+    private static final int ITEM_SIZE_CACHE_SHARD_BYTES_MAX = 128 * 1024;
+    private static final int ITEM_SIZE_MAX_ENTRY_BYTES = 32_768;
     private static final int CHUNK_BYTES_CACHE_MAX = 2048;
     private static final long CHUNK_SEED_BUDGET_NANOS = 1_500_000L;
     private static final int DEFAULT_CHUNK_SEED_MAX_CONTAINERS = 64;
-    private static final int MAX_CACHED_ITEM_BYTES_MULTIPLIER = 2;
     private static final int MAX_CACHED_ITEM_DEPTH = 2;
     private static final long SUSPICIOUS_SNBT_FLOOR_BYTES = 2048L;
-    private static final int OVERSIZED_BYTES = Integer.MAX_VALUE / 4;
+    private static final int OVERSIZED_ITEM_BYTES = 16 * 1024 * 1024;
     private static final long NESTED_ITEM_OVERHEAD_BYTES = 64L;
     private static final double MAX_ENTITY_INTERACT_DISTANCE_SQ = 64.0D;
     private static final int MAX_ITEM_META_DEPTH = 4;
@@ -159,6 +164,8 @@ public final class DupeProtectionModule implements Listener {
     );
     private static final EnumSet<Material> LIQUID_BUCKET_MATERIALS = buildLiquidBucketMaterials();
     private static final EnumSet<EntityType> CHESTED_RAFT_TYPES = buildChestedRaftTypes();
+    private static final MethodHandle OWNED_BY_REGION_WORLD_CHUNK = findOwnedByRegionWorldChunk();
+    private static final MethodHandle OWNED_BY_REGION_BLOCK = findOwnedByRegionBlock();
 
     private final NoLag plugin;
 
@@ -187,8 +194,10 @@ public final class DupeProtectionModule implements Listener {
 
     private final AtomicLong clickDeltaEpoch = new AtomicLong();
     private final ThreadLocal<ClickDeltaSlot> threadLocalClickDelta = ThreadLocal.withInitial(ClickDeltaSlot::new);
+    private final ThreadLocal<DragDeltaSlot> threadLocalDragDelta = ThreadLocal.withInitial(DragDeltaSlot::new);
     private final AtomicBoolean chunkSeedTruncationWarned = new AtomicBoolean();
     private final AtomicBoolean inventoryCloseFallbackWarned = new AtomicBoolean();
+    private final AtomicBoolean mountProtectionFoliaWarned = new AtomicBoolean();
 
     private final Map<UUID, Long> lastPlayerWarnNanos = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastAdminNotifyNanos = new ConcurrentHashMap<>();
@@ -243,7 +252,7 @@ public final class DupeProtectionModule implements Listener {
         boolean folia = isFolia();
         this.mountProtectionSuppressedOnFolia = configuredMountProtection && folia;
         this.protectMountInventoryDupe = configuredMountProtection && !folia;
-        if (mountProtectionSuppressedOnFolia) {
+        if (mountProtectionSuppressedOnFolia && mountProtectionFoliaWarned.compareAndSet(false, true)) {
             plugin.getLogger().severe("[DupeProtection] Mount-inventory protection is DISABLED on Folia: "
                     + "chested horse/minecart inventory dupe vectors stay unprotected on this server. "
                     + "The synchronous inventory events cannot safely inspect an entity owned by another region.");
@@ -295,6 +304,7 @@ public final class DupeProtectionModule implements Listener {
         enabled = false;
         clearState();
         threadLocalClickDelta.remove();
+        threadLocalDragDelta.remove();
     }
 
     private boolean isFolia() {
@@ -331,38 +341,32 @@ public final class DupeProtectionModule implements Listener {
         long now = System.nanoTime();
         int removed = 0;
 
-        removed += removeExpiredLongMap(lockedContainersUntilNanos, now);
-        removed += removeOlderThanLongMap(lastContainerMutationNanos, now, MUTATION_RETENTION_NANOS);
-        removed += removeOlderThanLongMap(lastPhysicalVerifyNanos, now, MUTATION_RETENTION_NANOS);
-        removed += removeExpiredLongMap(deadOrRemovedEntities, now);
-        removed += removeOlderThanLongMap(lastEntityMutationNanos, now, MUTATION_RETENTION_NANOS);
-        removed += removeExpiredLongMap(neutralizedPortalEntities, now);
-        removed += removeExpiredLongMap(disconnectingPlayersUntilNanos, now);
-        removed += removeOlderThanLongMap(recentTripwireDropNanos, now, TRIPWIRE_DROP_COOLDOWN_NANOS * 4L);
-        removed += removeOlderThanLongMap(lastPlayerWarnNanos, now, WARN_RETENTION_NANOS);
-        removed += removeOlderThanLongMap(lastAdminNotifyNanos, now, WARN_RETENTION_NANOS);
+        removed += pruneLongMap(lockedContainersUntilNanos, now, -1L);
+        removed += pruneLongMap(lastContainerMutationNanos, now, MUTATION_RETENTION_NANOS);
+        removed += pruneLongMap(lastPhysicalVerifyNanos, now, MUTATION_RETENTION_NANOS);
+        removed += pruneLongMap(deadOrRemovedEntities, now, -1L);
+        removed += pruneLongMap(lastEntityMutationNanos, now, MUTATION_RETENTION_NANOS);
+        removed += pruneLongMap(neutralizedPortalEntities, now, -1L);
+        removed += pruneLongMap(disconnectingPlayersUntilNanos, now, -1L);
+        removed += pruneLongMap(recentTripwireDropNanos, now, TRIPWIRE_DROP_COOLDOWN_NANOS * 4L);
+        removed += pruneLongMap(lastPlayerWarnNanos, now, WARN_RETENTION_NANOS);
+        removed += pruneLongMap(lastAdminNotifyNanos, now, WARN_RETENTION_NANOS);
 
         for (ItemSizeShard shard : itemSizeShards) {
             synchronized (shard) {
-                Iterator<Map.Entry<MetaCacheKey, CachedItemSize>> it = shard.entries.entrySet().iterator();
-                while (it.hasNext()) {
-                    CachedItemSize val = it.next().getValue();
-                    if (val == null || isDeadlineExpired(val.expiresAtNanos(), now)) {
-                        it.remove();
-                        removed++;
-                    }
-                }
+                removed += shard.pruneExpired(now);
             }
         }
 
+        boolean folia = isFolia();
         for (Map.Entry<ChunkCoord, ChunkDataTracker> entry : chunkDataEstimates.entrySet()) {
-            if (!isChunkStillLoaded(entry.getKey())
+            if (!shouldRetainChunkTracker(entry.getKey(), entry.getValue(), now, folia)
                     && chunkDataEstimates.remove(entry.getKey(), entry.getValue())) {
                 removed++;
             }
         }
 
-        boolean deepCheck = !isFolia() && Bukkit.isPrimaryThread();
+        boolean deepCheck = !folia && Bukkit.isPrimaryThread();
         removed += trimStaleContainerViewers(deepCheck);
         removed += trimStaleEntityViewers(deepCheck);
 
@@ -423,13 +427,16 @@ public final class DupeProtectionModule implements Listener {
         return holder instanceof Entity entity && entity.getUniqueId().equals(entityId);
     }
 
-    private static boolean isChunkStillLoaded(ChunkCoord coord) {
+    private static boolean shouldRetainChunkTracker(ChunkCoord coord, ChunkDataTracker tracker, long now, boolean folia) {
         World world = Bukkit.getWorld(coord.worldId());
         if (world == null) return false;
+        if (folia && !isOwnedByCurrentRegion(world, coord.x(), coord.z())) {
+            return (now - tracker.updatedAtNanos) < CHUNK_TRACKER_FOLIA_TTL_NANOS;
+        }
         try {
             return world.isChunkLoaded(coord.x(), coord.z());
         } catch (RuntimeException ex) {
-            return false;
+            return folia && (now - tracker.updatedAtNanos) < CHUNK_TRACKER_FOLIA_TTL_NANOS;
         }
     }
 
@@ -437,26 +444,14 @@ public final class DupeProtectionModule implements Listener {
         return (untilNanos - nowNanos) > 0L;
     }
 
-    private static boolean isDeadlineExpired(long untilNanos, long nowNanos) {
-        return (untilNanos - nowNanos) <= 0L;
-    }
-
-    private static <K> int removeExpiredLongMap(Map<K, Long> map, long now) {
+    private static <K> int pruneLongMap(Map<K, Long> map, long referenceNanos, long maxAgeNanos) {
         int removed = 0;
         for (Map.Entry<K, Long> entry : map.entrySet()) {
-            Long until = entry.getValue();
-            if ((until == null || isDeadlineExpired(until, now)) && map.remove(entry.getKey(), until)) {
-                removed++;
-            }
-        }
-        return removed;
-    }
-
-    private static <K> int removeOlderThanLongMap(Map<K, Long> map, long now, long maxAgeNanos) {
-        int removed = 0;
-        for (Map.Entry<K, Long> entry : map.entrySet()) {
-            Long ts = entry.getValue();
-            if ((ts == null || (now - ts) >= maxAgeNanos) && map.remove(entry.getKey(), ts)) {
+            Long stamp = entry.getValue();
+            boolean expired = stamp == null || (maxAgeNanos < 0L
+                    ? !isBeforeDeadline(stamp, referenceNanos)
+                    : (referenceNanos - stamp) >= maxAgeNanos);
+            if (expired && map.remove(entry.getKey(), stamp)) {
                 removed++;
             }
         }
@@ -567,7 +562,7 @@ public final class DupeProtectionModule implements Listener {
         long now = System.nanoTime();
         if (protectDeathDisconnectDupe) {
             if (disconnectingPlayersUntilNanos.size() >= DISCONNECT_CLEANUP_THRESHOLD) {
-                removeExpiredLongMap(disconnectingPlayersUntilNanos, now);
+                pruneLongMap(disconnectingPlayersUntilNanos, now, -1L);
             }
             disconnectingPlayersUntilNanos.put(uuid, now + DISCONNECT_CYCLE_TTL_NANOS);
         }
@@ -626,14 +621,8 @@ public final class DupeProtectionModule implements Listener {
 
     private boolean isPlayerActionBlocked(Player player) {
         UUID uuid = player.getUniqueId();
-        if (!player.isOnline() || player.isDead() || deadPlayers.contains(uuid)) {
+        if (!player.isOnline() || player.isDead() || deadPlayers.contains(uuid) || player.getHealth() <= 0.0D) {
             return true;
-        }
-        try {
-            if (player.getHealth() <= 0.0D) {
-                return true;
-            }
-        } catch (RuntimeException ignored) {
         }
         Long until = disconnectingPlayersUntilNanos.get(uuid);
         if (until != null) {
@@ -820,6 +809,7 @@ public final class DupeProtectionModule implements Listener {
             int cursorBytes = estimateItemDataBytes(event.getOldCursor(), 0);
             if (cursorBytes > maxItemDataBytes) {
                 event.setCancelled(true);
+                threadLocalDragDelta.get().clearIfMatches(event);
                 recordBlock(DupeCategory.CHUNK_OVERLOAD, player,
                         "Blocked dragging oversized item in inventory",
                         "&cThis item exceeds safe chunk data size limits.");
@@ -828,6 +818,7 @@ public final class DupeProtectionModule implements Listener {
             if (isContainerTopInventory(topInventory, holder) && dragTargetsTop(event, topInventory.getSize())
                     && wouldDragOverflowContainerOrChunk(event, topInventory, holder, cursorBytes)) {
                 event.setCancelled(true);
+                threadLocalDragDelta.get().clearIfMatches(event);
                 recordBlock(DupeCategory.CHUNK_OVERLOAD, player,
                         "Blocked dragging oversized item into container/chunk",
                         "&cThis item exceeds safe chunk data size limits.");
@@ -837,11 +828,17 @@ public final class DupeProtectionModule implements Listener {
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onInventoryDragMonitor(InventoryDragEvent event) {
-        if (!enabled || !(event.getWhoClicked() instanceof Player)) return;
+        if (!enabled || !(event.getWhoClicked() instanceof Player)) {
+            threadLocalDragDelta.get().clearIfMatches(event);
+            return;
+        }
 
         Inventory topInventory = event.getView().getTopInventory();
         InventoryHolder holder = holderOf(topInventory);
-        if (holder == null || !dragTargetsTop(event, topInventory.getSize())) return;
+        if (holder == null || !dragTargetsTop(event, topInventory.getSize())) {
+            threadLocalDragDelta.get().clearIfMatches(event);
+            return;
+        }
 
         if (protectPistonContainerDupe) {
             touchContainers(holder);
@@ -849,6 +846,8 @@ public final class DupeProtectionModule implements Listener {
 
         if (protectChunkOverloadDupe && isContainerTopInventory(topInventory, holder)) {
             commitDragDelta(event, topInventory, holder);
+        } else {
+            threadLocalDragDelta.get().clearIfMatches(event);
         }
     }
 
@@ -909,10 +908,21 @@ public final class DupeProtectionModule implements Listener {
                 }
             }
 
-            if (!protectPistonContainerDupe) return;
+            if (!protectPistonContainerDupe) {
+                if (protectChunkOverloadDupe && extending) {
+                    Set<Block> brokenShulkers = collectPistonBrokenShulkers(pistonBlock, moveDirection, headFacing, movedBlocks);
+                    if (brokenShulkers != null) {
+                        for (Block shulker : brokenShulkers) {
+                            removeContainerFromChunkEstimate(shulker);
+                        }
+                    }
+                }
+                return;
+            }
 
             long lockUntil = System.nanoTime() + CONTAINER_LOCK_NANOS;
             boolean shouldCancel = false;
+            Set<Block> brokenShulkers = null;
 
             if (extending) {
                 BlockFace effectiveHeadFacing = headFacing != null ? headFacing : moveDirection;
@@ -925,10 +935,14 @@ public final class DupeProtectionModule implements Listener {
                     boolean hadViewers = closeContainerViewers(headCoord);
                     if (hadViewers || !isShulkerBox(headType)) {
                         shouldCancel = true;
+                    } else if (protectChunkOverloadDupe) {
+                        brokenShulkers = new HashSet<>();
+                        brokenShulkers.add(headTarget);
                     }
-                }
-                if (lockAndCheckAdjacentContainerViewers(headTarget, lockUntil)) {
-                    shouldCancel = true;
+                    if (isDoubleChestCandidate(headType)
+                            && lockAndCheckHorizontalChestViewers(headTarget, lockUntil)) {
+                        shouldCancel = true;
+                    }
                 }
             }
 
@@ -936,6 +950,12 @@ public final class DupeProtectionModule implements Listener {
                 Block destination = moved.getRelative(moveDirection);
                 Material movedType = typeOf(moved);
                 Material destinationType = typeOf(destination);
+                if (extending && protectChunkOverloadDupe && isShulkerBox(movedType)) {
+                    if (brokenShulkers == null) {
+                        brokenShulkers = new HashSet<>();
+                    }
+                    brokenShulkers.add(moved);
+                }
                 if (isContainerMaterial(movedType) || isContainerMaterial(destinationType)) {
                     BlockCoord srcCoord = BlockCoord.of(moved);
                     BlockCoord dstCoord = BlockCoord.of(destination);
@@ -945,14 +965,18 @@ public final class DupeProtectionModule implements Listener {
                     lockedContainersUntilNanos.put(dstCoord, lockUntil);
                     lastPhysicalVerifyNanos.remove(dstCoord);
                     if (closeContainerViewers(dstCoord)) shouldCancel = true;
+                    if (isDoubleChestCandidate(movedType)
+                            && lockAndCheckHorizontalChestViewers(moved, lockUntil)) {
+                        shouldCancel = true;
+                    }
+                    if (isDoubleChestCandidate(destinationType)
+                            && lockAndCheckHorizontalChestViewers(destination, lockUntil)) {
+                        shouldCancel = true;
+                    }
                     if (blockContainerPistonMovement
                             && (isImmovableContainer(movedType) || isImmovableContainer(destinationType))) {
                         shouldCancel = true;
                     }
-                }
-                if (lockAndCheckAdjacentContainerViewers(moved, lockUntil)
-                        || lockAndCheckAdjacentContainerViewers(destination, lockUntil)) {
-                    shouldCancel = true;
                 }
             }
 
@@ -961,16 +985,46 @@ public final class DupeProtectionModule implements Listener {
                 recordBlock(DupeCategory.PISTON_CONTAINER, null,
                         "Blocked piston movement affecting active/protected container at " + formatBlock(pistonBlock),
                         null);
+            } else if (protectChunkOverloadDupe && brokenShulkers != null) {
+                for (Block shulker : brokenShulkers) {
+                    removeContainerFromChunkEstimate(shulker);
+                }
             }
         }
     }
 
-    private boolean lockAndCheckAdjacentContainerViewers(Block center, long lockUntil) {
+    private static Set<Block> collectPistonBrokenShulkers(Block pistonBlock,
+                                                            BlockFace moveDirection,
+                                                            BlockFace headFacing,
+                                                            List<Block> movedBlocks) {
+        Set<Block> broken = null;
+        BlockFace effectiveHeadFacing = headFacing != null ? headFacing : moveDirection;
+        Block headTarget = pistonBlock.getRelative(effectiveHeadFacing);
+        if (isShulkerBox(typeOf(headTarget))) {
+            broken = new HashSet<>();
+            broken.add(headTarget);
+        }
+        for (Block moved : movedBlocks) {
+            if (isShulkerBox(typeOf(moved))) {
+                if (broken == null) {
+                    broken = new HashSet<>();
+                }
+                broken.add(moved);
+            }
+        }
+        return broken;
+    }
+
+    private static boolean isDoubleChestCandidate(Material type) {
+        return type == Material.CHEST || type == Material.TRAPPED_CHEST;
+    }
+
+    private boolean lockAndCheckHorizontalChestViewers(Block center, long lockUntil) {
         if (openContainerViewers.isEmpty()) return false;
         boolean foundViewer = false;
-        for (BlockFace face : ALL_FACES) {
+        for (BlockFace face : HORIZONTAL_FACES) {
             Block adj = center.getRelative(face);
-            if (!isContainerMaterial(typeOf(adj))) continue;
+            if (!isDoubleChestCandidate(typeOf(adj))) continue;
             BlockCoord coord = BlockCoord.of(adj);
             if (hasContainerViewers(coord)) {
                 lockedContainersUntilNanos.put(coord, lockUntil);
@@ -1096,8 +1150,8 @@ public final class DupeProtectionModule implements Listener {
         }
     }
 
-    private boolean hasOpenOrRecentlyMutatedInventory(UUID entityId) {
-        return openEntityViewers.containsKey(entityId) || hasRecentEntityMutation(entityId);
+    private boolean hasOpenOrRecentlyMutatedInventory(UUID entityId, long windowNanos) {
+        return openEntityViewers.containsKey(entityId) || hasRecentEntityMutation(entityId, windowNanos);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1138,11 +1192,46 @@ public final class DupeProtectionModule implements Listener {
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onVehicleDamage(VehicleDamageEvent event) {
+        if (!enabled || !protectMountInventoryDupe) return;
+        Entity vehicle = event.getVehicle();
+        if (!isProtectedInventoryEntity(vehicle)) return;
+
+        UUID entityId = vehicle.getUniqueId();
+        boolean hadViewer = openEntityViewers.containsKey(entityId);
+        if (hadViewer || hasRecentEntityMutation(entityId)) {
+            closeViewerForEntity(vehicle);
+            if (hadViewer) {
+                recordMitigation(DupeCategory.MOUNT_INVENTORY, null,
+                        "Closed mount inventory upon vehicle damage (" + vehicle.getType() + ")",
+                        null);
+            }
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onVehicleDestroy(VehicleDestroyEvent event) {
+        if (!enabled || !protectMountInventoryDupe) return;
+        Entity vehicle = event.getVehicle();
+        if (!isProtectedInventoryEntity(vehicle)) return;
+
+        UUID entityId = vehicle.getUniqueId();
+        deadOrRemovedEntities.put(entityId, System.nanoTime() + ENTITY_LOCK_NANOS);
+        if (openEntityViewers.containsKey(entityId)) {
+            closeViewerForEntity(vehicle);
+            recordMitigation(DupeCategory.MOUNT_INVENTORY, null,
+                    "Closed mount inventory on vehicle destroy (" + vehicle.getType() + ")",
+                    null);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onVehicleEnter(VehicleEnterEvent event) {
         if (!enabled || !protectMountInventoryDupe) return;
 
         Entity entered = event.getEntered();
-        if (isProtectedInventoryEntity(entered) && hasOpenOrRecentlyMutatedInventory(entered.getUniqueId())) {
+        if (isProtectedInventoryEntity(entered)
+                && hasOpenOrRecentlyMutatedInventory(entered.getUniqueId(), ENTITY_MUTATION_WINDOW_NANOS)) {
             event.setCancelled(true);
             closeViewerForEntity(entered);
             recordBlock(DupeCategory.MOUNT_INVENTORY, null,
@@ -1173,7 +1262,8 @@ public final class DupeProtectionModule implements Listener {
         Entity rider = event.getEntity();
         Entity mount = event.getMount();
 
-        if (isProtectedInventoryEntity(rider) && hasOpenOrRecentlyMutatedInventory(rider.getUniqueId())) {
+        if (isProtectedInventoryEntity(rider)
+                && hasOpenOrRecentlyMutatedInventory(rider.getUniqueId(), ENTITY_MUTATION_WINDOW_NANOS)) {
             event.setCancelled(true);
             closeViewerForEntity(rider);
             recordBlock(DupeCategory.MOUNT_INVENTORY, null,
@@ -1202,9 +1292,13 @@ public final class DupeProtectionModule implements Listener {
         Entity entity = event.getEntity();
         if (!isProtectedInventoryEntity(entity)) return;
 
-        if (hasOpenOrRecentlyMutatedInventory(entity.getUniqueId())) {
+        UUID entityId = entity.getUniqueId();
+        boolean hasViewer = openEntityViewers.containsKey(entityId);
+        if (hasViewer || hasRecentEntityMutation(entityId, ENTITY_PORTAL_TELEPORT_RACE_NANOS)) {
             event.setCancelled(true);
-            closeViewerForEntity(entity);
+            if (hasViewer) {
+                closeViewerForEntity(entity);
+            }
             recordBlock(DupeCategory.MOUNT_INVENTORY, null,
                     "Blocked mount teleport while inventory open/recently mutated",
                     null);
@@ -1333,13 +1427,18 @@ public final class DupeProtectionModule implements Listener {
             return;
         }
 
-        if (protectMountInventoryDupe && isProtectedInventoryEntity(entity)
-                && hasOpenOrRecentlyMutatedInventory(entity.getUniqueId())) {
-            event.setCancelled(true);
-            closeViewerForEntity(entity);
-            recordBlock(DupeCategory.MOUNT_INVENTORY, null,
-                    "Blocked mount portal transition while inventory open/mutated",
-                    null);
+        if (protectMountInventoryDupe && isProtectedInventoryEntity(entity)) {
+            UUID entityId = entity.getUniqueId();
+            boolean hasViewer = openEntityViewers.containsKey(entityId);
+            if (hasViewer || hasRecentEntityMutation(entityId, ENTITY_PORTAL_TELEPORT_RACE_NANOS)) {
+                event.setCancelled(true);
+                if (hasViewer) {
+                    closeViewerForEntity(entity);
+                }
+                recordBlock(DupeCategory.MOUNT_INVENTORY, null,
+                        "Blocked mount portal transition while inventory open/mutated",
+                        null);
+            }
         }
     }
 
@@ -1354,13 +1453,18 @@ public final class DupeProtectionModule implements Listener {
             return;
         }
 
-        if (protectMountInventoryDupe && isProtectedInventoryEntity(entity)
-                && hasOpenOrRecentlyMutatedInventory(entity.getUniqueId())) {
-            event.setCancelled(true);
-            closeViewerForEntity(entity);
-            recordBlock(DupeCategory.MOUNT_INVENTORY, null,
-                    "Blocked mount entering portal while inventory open/mutated",
-                    null);
+        if (protectMountInventoryDupe && isProtectedInventoryEntity(entity)) {
+            UUID entityId = entity.getUniqueId();
+            boolean hasViewer = openEntityViewers.containsKey(entityId);
+            if (hasViewer) {
+                event.setCancelled(true);
+                closeViewerForEntity(entity);
+                recordBlock(DupeCategory.MOUNT_INVENTORY, null,
+                        "Blocked mount entering portal while inventory open",
+                        null);
+            } else if (hasRecentEntityMutation(entityId, ENTITY_PORTAL_TELEPORT_RACE_NANOS)) {
+                event.setCancelled(true);
+            }
         }
     }
 
@@ -1538,7 +1642,7 @@ public final class DupeProtectionModule implements Listener {
             return tracker;
         }
         World world = Bukkit.getWorld(coord.worldId());
-        if (world == null || !Bukkit.isOwnedByCurrentRegion(world, coord.x(), coord.z())) {
+        if (world == null || !isOwnedByCurrentRegion(world, coord.x(), coord.z())) {
             return tracker;
         }
         try {
@@ -1789,8 +1893,8 @@ public final class DupeProtectionModule implements Listener {
             if (world == null) return false;
             int chunkX = coord.x() >> 4;
             int chunkZ = coord.z() >> 4;
+            if (!isOwnedByCurrentRegion(world, chunkX, chunkZ)) continue;
             if (!world.isChunkLoaded(chunkX, chunkZ)) return false;
-            if (!Bukkit.isOwnedByCurrentRegion(world, chunkX, chunkZ)) continue;
             if (!isContainerMaterial(world.getBlockAt(coord.x(), coord.y(), coord.z()).getType())) {
                 lastPhysicalVerifyNanos.remove(coord);
                 return false;
@@ -1877,8 +1981,12 @@ public final class DupeProtectionModule implements Listener {
     }
 
     private boolean hasRecentEntityMutation(UUID entityId) {
+        return hasRecentEntityMutation(entityId, ENTITY_MUTATION_WINDOW_NANOS);
+    }
+
+    private boolean hasRecentEntityMutation(UUID entityId, long windowNanos) {
         Long ts = lastEntityMutationNanos.get(entityId);
-        return ts != null && (System.nanoTime() - ts) < ENTITY_MUTATION_WINDOW_NANOS;
+        return ts != null && (System.nanoTime() - ts) < windowNanos;
     }
 
     private boolean validateMountViewerSession(Player player, Entity entity) {
@@ -1936,17 +2044,17 @@ public final class DupeProtectionModule implements Listener {
         };
 
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && scheduler.isFolia()) {
-            scheduler.runEntity(player, task);
-            return;
-        }
-        try {
-            Bukkit.getScheduler().runTask(plugin, task);
-        } catch (RuntimeException ex) {
-            if (inventoryCloseFallbackWarned.compareAndSet(false, true)) {
-                plugin.getLogger().warning("[DupeProtection] Could not schedule an inventory close for "
-                        + player.getName() + ": the global scheduler is unavailable.");
+        if (scheduler != null) {
+            SchedulerAdapter.TaskHandle handle = scheduler.isFolia()
+                    ? scheduler.runEntity(player, task)
+                    : scheduler.runGlobal(task);
+            if (handle != null && !handle.isCancelled()) {
+                return;
             }
+        }
+        if (inventoryCloseFallbackWarned.compareAndSet(false, true)) {
+            plugin.getLogger().warning("[DupeProtection] Could not schedule an inventory close for "
+                    + player.getName() + ": the scheduler adapter is unavailable or rejected the task.");
         }
     }
 
@@ -2111,7 +2219,7 @@ public final class DupeProtectionModule implements Listener {
         }
 
         if (clickType == ClickType.SHIFT_LEFT || clickType == ClickType.SHIFT_RIGHT) {
-            if (currentBytes <= 0 || !hasSpaceInPlayerStorage(playerInv, current)) {
+            if (currentBytes <= 0 || !canFitFullStackInPlayerStorage(playerInv, current)) {
                 return 0;
             }
             return -currentBytes;
@@ -2151,16 +2259,32 @@ public final class DupeProtectionModule implements Listener {
         return cursorBytes - currentBytes;
     }
 
-    private static boolean hasSpaceInPlayerStorage(PlayerInventory playerInv, ItemStack incoming) {
-        ItemStack[] contents = playerInv.getStorageContents();
+    private static boolean canFitFullStackInPlayerStorage(PlayerInventory playerInv, ItemStack incoming) {
+        if (playerInv == null) {
+            return false;
+        }
+        return canFitFullStack(playerInv.getStorageContents(), incoming);
+    }
+
+    static boolean canFitFullStack(ItemStack[] contents, ItemStack incoming) {
+        if (contents == null || incoming == null || incoming.getType().isAir()) {
+            return false;
+        }
+        int needed = incoming.getAmount();
+        if (needed <= 0) {
+            return false;
+        }
         int maxStack = Math.max(1, incoming.getMaxStackSize());
         int limit = Math.min(36, contents.length);
+        int freeCapacity = 0;
         for (int i = 0; i < limit; i++) {
             ItemStack existing = contents[i];
             if (existing == null || existing.getType().isAir()) {
-                return true;
+                freeCapacity += maxStack;
+            } else if (existing.getAmount() < maxStack && incoming.isSimilar(existing)) {
+                freeCapacity += maxStack - existing.getAmount();
             }
-            if (existing.getAmount() < maxStack && incoming.isSimilar(existing)) {
+            if (freeCapacity >= needed) {
                 return true;
             }
         }
@@ -2212,7 +2336,7 @@ public final class DupeProtectionModule implements Listener {
             }
             remaining -= take;
         }
-        return (int) -Math.min(OVERSIZED_BYTES, removedBytes);
+        return (int) -Math.min(OVERSIZED_ITEM_BYTES, removedBytes);
     }
 
     private boolean wouldDragOverflowContainerOrChunk(InventoryDragEvent event,
@@ -2222,6 +2346,7 @@ public final class DupeProtectionModule implements Listener {
         int topSize = topInventory.getSize();
         List<ContainerSlice> slices = extractContainerSlices(topInventory, holder);
         DragDelta dragDelta = computeDragSliceDeltas(event, topInventory, slices, cursorBytes);
+        threadLocalDragDelta.get().store(event, clickDeltaEpoch.get(), dragDelta);
 
         if (dragDelta.totalNetDelta() <= 0L) {
             return false;
@@ -2235,7 +2360,9 @@ public final class DupeProtectionModule implements Listener {
             long sliceDelta = entry.getValue();
             if (sliceDelta <= 0L) continue;
             ContainerSlice slice = entry.getKey();
-            long sliceCurrent = sumInventoryBytes(topInventory, slice.startSlot(), slice.endSlotExclusive());
+            long sliceCurrent = slices.size() == 1
+                    ? totalContainerBytes
+                    : sumInventoryBytes(topInventory, slice.startSlot(), slice.endSlotExclusive());
             if (wouldSliceExceedChunkBudget(slice, sliceCurrent + sliceDelta)) {
                 return true;
             }
@@ -2244,19 +2371,31 @@ public final class DupeProtectionModule implements Listener {
     }
 
     private void commitDragDelta(InventoryDragEvent event, Inventory topInventory, InventoryHolder holder) {
-        List<ContainerSlice> slices = extractContainerSlices(topInventory, holder);
-        if (slices.isEmpty()) return;
-
-        int cursorBytes = estimateItemDataBytes(event.getOldCursor(), 0);
-        DragDelta dragDelta = computeDragSliceDeltas(event, topInventory, slices, cursorBytes);
+        DragDelta dragDelta = threadLocalDragDelta.get().consumeIfMatches(event, clickDeltaEpoch.get());
+        if (dragDelta == null) {
+            List<ContainerSlice> slices = extractContainerSlices(topInventory, holder);
+            if (slices.isEmpty()) return;
+            int cursorBytes = estimateItemDataBytes(event.getOldCursor(), 0);
+            dragDelta = computeDragSliceDeltas(event, topInventory, slices, cursorBytes);
+        }
         for (Map.Entry<ContainerSlice, Long> entry : dragDelta.sliceDeltas().entrySet()) {
             ContainerSlice slice = entry.getKey();
             long delta = entry.getValue();
-            if (addContainerBytesIfTracked(slice.chunkCoord(), slice.coord(), delta)) {
+            if (delta == 0L || addContainerBytesIfTracked(slice.chunkCoord(), slice.coord(), delta)) {
                 continue;
             }
-            long sliceCurrent = sumInventoryBytes(topInventory, slice.startSlot(), slice.endSlotExclusive());
-            setContainerBytesInChunk(slice.chunkCoord(), slice.coord(), Math.max(0L, sliceCurrent + delta));
+            ChunkDataTracker existingTracker = chunkDataEstimates.get(slice.chunkCoord());
+            if (delta < 0L && (existingTracker == null || !existingTracker.seedComplete)) {
+                continue;
+            }
+            long sliceCurrent = (existingTracker != null && existingTracker.seedComplete)
+                    ? 0L
+                    : sumInventoryBytes(topInventory, slice.startSlot(), slice.endSlotExclusive());
+            long updatedBytes = Math.max(0L, sliceCurrent + delta);
+            if (updatedBytes == 0L && existingTracker == null) {
+                continue;
+            }
+            setContainerBytesInChunk(slice.chunkCoord(), slice.coord(), updatedBytes);
         }
     }
 
@@ -2345,8 +2484,18 @@ public final class DupeProtectionModule implements Listener {
         if (addContainerBytesIfTracked(targetSlice.chunkCoord(), targetSlice.coord(), netDelta)) {
             return;
         }
-        long sliceCurrent = sumInventoryBytes(container, targetSlice.startSlot(), targetSlice.endSlotExclusive());
-        setContainerBytesInChunk(targetSlice.chunkCoord(), targetSlice.coord(), Math.max(0L, sliceCurrent + netDelta));
+        ChunkDataTracker existingTracker = chunkDataEstimates.get(targetSlice.chunkCoord());
+        if (netDelta < 0 && (existingTracker == null || !existingTracker.seedComplete)) {
+            return;
+        }
+        long sliceCurrent = (existingTracker != null && existingTracker.seedComplete)
+                ? 0L
+                : sumInventoryBytes(container, targetSlice.startSlot(), targetSlice.endSlotExclusive());
+        long updatedBytes = Math.max(0L, sliceCurrent + netDelta);
+        if (updatedBytes == 0L && existingTracker == null) {
+            return;
+        }
+        setContainerBytesInChunk(targetSlice.chunkCoord(), targetSlice.coord(), updatedBytes);
     }
 
     private long sumInventoryBytes(Inventory inventory, int startSlot, int endSlotExclusive) {
@@ -2506,8 +2655,8 @@ public final class DupeProtectionModule implements Listener {
             return total;
         }
         int innerBytes = estimateItemDataBytes(inner, depth + 1);
-        if (innerBytes >= OVERSIZED_BYTES || innerBytes > maxItemDataBytes) {
-            return OVERSIZED_BYTES;
+        if (innerBytes >= OVERSIZED_ITEM_BYTES || innerBytes > maxItemDataBytes) {
+            return OVERSIZED_ITEM_BYTES;
         }
         return total + NESTED_ITEM_OVERHEAD_BYTES + innerBytes;
     }
@@ -2519,7 +2668,7 @@ public final class DupeProtectionModule implements Listener {
                 if (stateMeta.hasBlockState() && stateMeta.getBlockState() instanceof InventoryHolder holder) {
                     for (ItemStack inner : holder.getInventory().getContents()) {
                         total = accumulateNestedItem(total, inner, depth);
-                        if (total >= OVERSIZED_BYTES || total > maxItemDataBytes) {
+                        if (total >= OVERSIZED_ITEM_BYTES || total > maxItemDataBytes) {
                             return total;
                         }
                     }
@@ -2528,25 +2677,19 @@ public final class DupeProtectionModule implements Listener {
             }
         }
         if (meta instanceof BundleMeta bundleMeta) {
-            try {
-                for (ItemStack inner : bundleMeta.getItems()) {
-                    total = accumulateNestedItem(total, inner, depth);
-                    if (total >= OVERSIZED_BYTES || total > maxItemDataBytes) {
-                        return total;
-                    }
+            for (ItemStack inner : bundleMeta.getItems()) {
+                total = accumulateNestedItem(total, inner, depth);
+                if (total >= OVERSIZED_ITEM_BYTES || total > maxItemDataBytes) {
+                    return total;
                 }
-            } catch (RuntimeException ignored) {
             }
         }
         if (meta instanceof CrossbowMeta crossbowMeta) {
-            try {
-                for (ItemStack inner : crossbowMeta.getChargedProjectiles()) {
-                    total = accumulateNestedItem(total, inner, depth);
-                    if (total >= OVERSIZED_BYTES || total > maxItemDataBytes) {
-                        return total;
-                    }
+            for (ItemStack inner : crossbowMeta.getChargedProjectiles()) {
+                total = accumulateNestedItem(total, inner, depth);
+                if (total >= OVERSIZED_ITEM_BYTES || total > maxItemDataBytes) {
+                    return total;
                 }
-            } catch (RuntimeException ignored) {
             }
         }
         return total;
@@ -2554,49 +2697,19 @@ public final class DupeProtectionModule implements Listener {
 
     private int estimateItemDataBytes(ItemStack stack, int depth) {
         if (stack == null || stack.getType().isAir()) return 0;
-        if (depth > MAX_ITEM_META_DEPTH) return OVERSIZED_BYTES;
+        if (depth > MAX_ITEM_META_DEPTH) return OVERSIZED_ITEM_BYTES;
         if (!stack.hasItemMeta()) return 0;
 
         ItemMeta meta = stack.getItemMeta();
         if (meta == null) return 0;
 
         if (meta instanceof WritableBookMeta writableBook && isWritableBookOversized(writableBook)) {
-            return OVERSIZED_BYTES;
-        }
-
-        if (isPlainLowDataMeta(meta)) {
-            try {
-                if (meta.getPersistentDataContainer().isEmpty()) {
-                    return (int) NESTED_ITEM_OVERHEAD_BYTES;
-                }
-            } catch (RuntimeException ignored) {
-            }
+            return OVERSIZED_ITEM_BYTES;
         }
 
         if (isSimpleEnchantMeta(meta)) {
-            long total = NESTED_ITEM_OVERHEAD_BYTES + meta.getEnchants().size() * 24L;
-            return (int) Math.min(OVERSIZED_BYTES, total);
-        }
-
-        long nestedBytes = isContainerItemMeta(meta) ? inspectNestedItems(meta, depth) : 0L;
-        if (nestedBytes >= OVERSIZED_BYTES) {
-            return OVERSIZED_BYTES;
-        }
-
-        if (isContainerItemMeta(meta)) {
-            long total = NESTED_ITEM_OVERHEAD_BYTES + nestedBytes + estimateExtraMetaBytes(meta);
-            return (int) Math.min(OVERSIZED_BYTES, total);
-        }
-
-        long lightweightBytes = estimateFallbackBytes(meta, nestedBytes);
-        if (lightweightBytes >= OVERSIZED_BYTES) {
-            return OVERSIZED_BYTES;
-        }
-
-        long suspiciousThreshold = Math.max(SUSPICIOUS_SNBT_FLOOR_BYTES,
-                Math.max(1L, maxItemDataBytes) / 4L);
-        if (lightweightBytes < suspiciousThreshold) {
-            return (int) lightweightBytes;
+            long enchantBytes = meta.hasEnchants() ? meta.getEnchants().size() * 24L : 0L;
+            return (int) Math.min(OVERSIZED_ITEM_BYTES, NESTED_ITEM_OVERHEAD_BYTES + enchantBytes);
         }
 
         long now = System.nanoTime();
@@ -2607,29 +2720,50 @@ public final class DupeProtectionModule implements Listener {
             if (lookupKey != null) {
                 shard = shardFor(lookupKey);
                 synchronized (shard) {
-                    CachedItemSize cached = shard.entries.get(lookupKey);
-                    if (cached != null) {
-                        if (isBeforeDeadline(cached.expiresAtNanos(), now)) {
-                            return cached.bytes();
-                        }
-                        shard.entries.remove(lookupKey);
+                    Integer cachedBytes = shard.get(lookupKey, now);
+                    if (cachedBytes != null) {
+                        return cachedBytes;
                     }
                 }
             }
         }
 
-        String serializedSnbt = readSerializedMetaString(meta);
-        long bytes = serializedSnbt != null && serializedSnbt.length() > 2
-                ? Math.max(lightweightBytes, utf8ByteLength(serializedSnbt))
-                : lightweightBytes;
-        int result = (int) Math.min(OVERSIZED_BYTES, bytes);
+        boolean containerMeta = isContainerItemMeta(meta);
+        long nestedBytes = containerMeta ? inspectNestedItems(meta, depth) : 0L;
+        if (nestedBytes >= OVERSIZED_ITEM_BYTES) {
+            return OVERSIZED_ITEM_BYTES;
+        }
 
-        int maxCacheBytes = Math.max(8192, maxItemDataBytes * MAX_CACHED_ITEM_BYTES_MULTIPLIER);
-        if (lookupKey != null && shard != null && result <= maxCacheBytes) {
+        int result;
+        if (containerMeta) {
+            long total = NESTED_ITEM_OVERHEAD_BYTES + nestedBytes + estimateExtraMetaBytes(meta);
+            result = (int) Math.min(OVERSIZED_ITEM_BYTES, total);
+        } else {
+            long lightweightBytes = estimateFallbackBytes(meta, nestedBytes);
+            if (lightweightBytes >= OVERSIZED_ITEM_BYTES) {
+                return OVERSIZED_ITEM_BYTES;
+            }
+            long suspiciousThreshold = Math.max(SUSPICIOUS_SNBT_FLOOR_BYTES,
+                    Math.max(1L, maxItemDataBytes) / 4L);
+            if (lightweightBytes < suspiciousThreshold) {
+                result = (int) lightweightBytes;
+            } else {
+                String serializedSnbt = readSerializedMetaString(meta);
+                long bytes = serializedSnbt != null && serializedSnbt.length() > 2
+                        ? Math.max(lightweightBytes, utf8ByteLength(serializedSnbt))
+                        : lightweightBytes;
+                result = (int) Math.min(OVERSIZED_ITEM_BYTES, bytes);
+            }
+        }
+
+        int maxCacheBytes = Math.min(ITEM_SIZE_MAX_ENTRY_BYTES, Math.max(8192, maxItemDataBytes));
+        if (lookupKey != null && shard != null && result <= maxCacheBytes
+                && (containerMeta || result >= 512)) {
             MetaCacheKey storedKey = lookupKey.copyForStorage();
             if (storedKey != null) {
+                int cacheWeight = Math.max(256, Math.min(maxCacheBytes, result));
                 synchronized (shard) {
-                    shard.entries.put(storedKey, new CachedItemSize(result, now + ITEM_SIZE_CACHE_TTL_NANOS));
+                    shard.put(storedKey, result, now + ITEM_SIZE_CACHE_TTL_NANOS, cacheWeight);
                 }
             }
         }
@@ -2642,10 +2776,16 @@ public final class DupeProtectionModule implements Listener {
                 || meta instanceof CrossbowMeta;
     }
 
-    private static boolean isSimpleEnchantMeta(ItemMeta meta) {
+    static boolean isSimpleEnchantMeta(ItemMeta meta) {
         if (meta.hasDisplayName()
                 || meta.hasLore()
+                || meta.hasCustomModelData()
                 || meta.hasAttributeModifiers()
+                || meta instanceof BlockStateMeta
+                || meta instanceof BlockDataMeta
+                || meta instanceof BundleMeta
+                || meta instanceof CrossbowMeta
+                || meta instanceof EnchantmentStorageMeta
                 || meta instanceof BookMeta
                 || meta instanceof WritableBookMeta
                 || meta instanceof FireworkMeta
@@ -2655,11 +2795,8 @@ public final class DupeProtectionModule implements Listener {
                 || meta instanceof PotionMeta) {
             return false;
         }
-        try {
-            return meta.getPersistentDataContainer().isEmpty() && meta.getEnchants().size() <= 16;
-        } catch (RuntimeException ignored) {
-            return false;
-        }
+        PersistentDataContainer pdc = meta.getPersistentDataContainer();
+        return (pdc == null || pdc.isEmpty()) && (!meta.hasEnchants() || meta.getEnchants().size() <= 16);
     }
 
     private long estimateFallbackBytes(ItemMeta meta, long nestedBytes) {
@@ -2673,35 +2810,29 @@ public final class DupeProtectionModule implements Listener {
             try {
                 for (Component page : bookMeta.pages()) {
                     bytes += estimateComponentBytes(page, 16L);
-                    if (bytes >= OVERSIZED_BYTES) {
-                        return OVERSIZED_BYTES;
+                    if (bytes >= OVERSIZED_ITEM_BYTES) {
+                        return OVERSIZED_ITEM_BYTES;
                     }
                 }
             } catch (RuntimeException | LinkageError ignored) {
-                try {
-                    for (String page : bookMeta.getPages()) {
-                        bytes += utf8ByteLength(page);
-                        if (bytes >= OVERSIZED_BYTES) {
-                            return OVERSIZED_BYTES;
-                        }
+                for (String page : bookMeta.getPages()) {
+                    bytes += utf8ByteLength(page);
+                    if (bytes >= OVERSIZED_ITEM_BYTES) {
+                        return OVERSIZED_ITEM_BYTES;
                     }
-                } catch (RuntimeException ignoredFallback) {
                 }
             }
         }
         if (meta instanceof WritableBookMeta writableBook) {
             for (String page : writableBook.getPages()) {
                 bytes += utf8ByteLength(page);
-                if (bytes >= OVERSIZED_BYTES) {
-                    return OVERSIZED_BYTES;
+                if (bytes >= OVERSIZED_ITEM_BYTES) {
+                    return OVERSIZED_ITEM_BYTES;
                 }
             }
         }
         if (meta instanceof FireworkMeta fireworkMeta) {
-            try {
-                bytes += fireworkMeta.getEffectsSize() * NESTED_ITEM_OVERHEAD_BYTES;
-            } catch (RuntimeException ignored) {
-            }
+            bytes += fireworkMeta.getEffectsSize() * NESTED_ITEM_OVERHEAD_BYTES;
         }
         return bytes;
     }
@@ -2720,10 +2851,27 @@ public final class DupeProtectionModule implements Listener {
                 bytes += modifiers.size() * 64L;
             }
         }
-        try {
-            bytes += estimatePdcBytes(meta.getPersistentDataContainer(), 0);
-        } catch (RuntimeException ignored) {
+        if (meta instanceof BannerMeta bannerMeta) {
+            bytes += bannerMeta.numberOfPatterns() * 32L;
         }
+        if (meta instanceof PotionMeta potionMeta) {
+            try {
+                if (potionMeta.hasCustomEffects()) {
+                    bytes += potionMeta.getCustomEffects().size() * 32L;
+                }
+                if (potionMeta.hasBasePotionType()) {
+                    bytes += 16L;
+                }
+            } catch (RuntimeException | LinkageError ignored) {
+            }
+        }
+        if (meta instanceof SkullMeta skullMeta && skullMeta.hasOwner()) {
+            bytes += 256L;
+        }
+        if (meta instanceof FireworkEffectMeta effectMeta && effectMeta.hasEffect()) {
+            bytes += 64L;
+        }
+        bytes += estimatePdcBytes(meta.getPersistentDataContainer(), 0);
         if (meta.hasDisplayName()) {
             bytes += estimateComponentBytes(meta.displayName(), 64L);
         }
@@ -2736,30 +2884,6 @@ public final class DupeProtectionModule implements Listener {
             }
         }
         return bytes;
-    }
-
-    private static boolean isPlainLowDataMeta(ItemMeta meta) {
-        if (meta.hasDisplayName()
-                || meta.hasLore()
-                || meta.hasEnchants()
-                || meta.hasCustomModelData()
-                || meta.hasAttributeModifiers()) {
-            return false;
-        }
-        return !(meta instanceof WritableBookMeta
-                || meta instanceof BlockStateMeta
-                || meta instanceof BlockDataMeta
-                || meta instanceof BundleMeta
-                || meta instanceof CrossbowMeta
-                || meta instanceof FireworkMeta
-                || meta instanceof FireworkEffectMeta
-                || meta instanceof SkullMeta
-                || meta instanceof BannerMeta
-                || meta instanceof PotionMeta
-                || meta instanceof EnchantmentStorageMeta
-                || meta instanceof MapMeta
-                || meta instanceof CompassMeta
-                || meta instanceof Repairable);
     }
 
     private static int utf8ByteLength(CharSequence seq) {
@@ -2801,7 +2925,7 @@ public final class DupeProtectionModule implements Listener {
     private void clearItemSizeCache() {
         for (ItemSizeShard shard : itemSizeShards) {
             synchronized (shard) {
-                shard.entries.clear();
+                shard.clear();
             }
         }
     }
@@ -2856,8 +2980,8 @@ public final class DupeProtectionModule implements Listener {
         int count = Math.min(children.size(), 64);
         for (int i = 0; i < count; i++) {
             bytes += estimateComponentTreeBytes(children.get(i), depth + 1);
-            if (bytes > OVERSIZED_BYTES) {
-                return OVERSIZED_BYTES;
+            if (bytes > OVERSIZED_ITEM_BYTES) {
+                return OVERSIZED_ITEM_BYTES;
             }
         }
         if (children.size() > 64) {
@@ -2922,6 +3046,25 @@ public final class DupeProtectionModule implements Listener {
             String author = bookMeta.getAuthor();
             if (title != null) totalBytes += utf8ByteLength(title);
             if (author != null) totalBytes += utf8ByteLength(author);
+            try {
+                List<Component> componentPages = bookMeta.pages();
+                if (componentPages.size() > maxBookPages) {
+                    return true;
+                }
+                long componentTotal = totalBytes;
+                for (Component page : componentPages) {
+                    long pageBytes = estimateComponentTreeBytes(page, 0);
+                    if (pageBytes > maxBookPageBytes) {
+                        return true;
+                    }
+                    componentTotal += pageBytes;
+                    if (componentTotal > maxBookTotalBytes) {
+                        return true;
+                    }
+                }
+                return false;
+            } catch (RuntimeException | LinkageError ignored) {
+            }
         }
 
         List<String> pages = writableBook.getPages();
@@ -3034,10 +3177,64 @@ public final class DupeProtectionModule implements Listener {
     }
 
     private static Material typeOf(Block block) {
-        if (!Bukkit.isOwnedByCurrentRegion(block)) {
+        if (!isOwnedByCurrentRegion(block)) {
             return Material.AIR;
         }
         return block.getType();
+    }
+
+    static boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ) {
+        if (world == null) {
+            return false;
+        }
+        if (OWNED_BY_REGION_WORLD_CHUNK == null) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+        try {
+            return (boolean) OWNED_BY_REGION_WORLD_CHUNK.invokeExact(world, chunkX, chunkZ);
+        } catch (Error error) {
+            throw error;
+        } catch (Throwable ignored) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+    }
+
+    static boolean isOwnedByCurrentRegion(Block block) {
+        if (block == null) {
+            return false;
+        }
+        if (OWNED_BY_REGION_BLOCK == null) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+        try {
+            return (boolean) OWNED_BY_REGION_BLOCK.invokeExact(block);
+        } catch (Error error) {
+            throw error;
+        } catch (Throwable ignored) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+    }
+
+    private static MethodHandle findOwnedByRegionWorldChunk() {
+        try {
+            return MethodHandles.publicLookup().findStatic(
+                    Bukkit.class,
+                    "isOwnedByCurrentRegion",
+                    MethodType.methodType(boolean.class, World.class, int.class, int.class));
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError ignored) {
+            return null;
+        }
+    }
+
+    private static MethodHandle findOwnedByRegionBlock() {
+        try {
+            return MethodHandles.publicLookup().findStatic(
+                    Bukkit.class,
+                    "isOwnedByCurrentRegion",
+                    MethodType.methodType(boolean.class, Block.class));
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError ignored) {
+            return null;
+        }
     }
 
     private static boolean isContainerMaterial(Material type) {
@@ -3274,14 +3471,36 @@ public final class DupeProtectionModule implements Listener {
             this.epoch = currentEpoch;
             this.delta = delta;
         }
+    }
 
-        void clear() {
-            this.eventRef = null;
-            this.epoch = -1L;
-            this.delta = 0;
-            this.prevEventRef = null;
-            this.prevEpoch = -1L;
-            this.prevDelta = 0;
+    private static final class DragDeltaSlot {
+        private WeakReference<InventoryDragEvent> eventRef;
+        private long epoch = -1L;
+        private DragDelta delta;
+
+        DragDelta consumeIfMatches(InventoryDragEvent event, long currentEpoch) {
+            if (epoch == currentEpoch && eventRef != null && eventRef.get() == event) {
+                DragDelta result = delta;
+                eventRef = null;
+                epoch = -1L;
+                delta = null;
+                return result;
+            }
+            return null;
+        }
+
+        void clearIfMatches(InventoryDragEvent event) {
+            if (eventRef != null && eventRef.get() == event) {
+                eventRef = null;
+                epoch = -1L;
+                delta = null;
+            }
+        }
+
+        void store(InventoryDragEvent event, long currentEpoch, DragDelta delta) {
+            this.eventRef = new WeakReference<>(event);
+            this.epoch = currentEpoch;
+            this.delta = delta;
         }
     }
 
@@ -3322,16 +3541,88 @@ public final class DupeProtectionModule implements Listener {
         }
     }
 
-    private static final class ItemSizeShard {
-        final Map<MetaCacheKey, CachedItemSize> entries = new LinkedHashMap<>(ITEM_SIZE_CACHE_SHARD_MAX + 16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<MetaCacheKey, CachedItemSize> eldest) {
-                return size() > ITEM_SIZE_CACHE_SHARD_MAX;
+    static final class ItemSizeShard {
+        private final int maxEntries;
+        private final int maxBytes;
+        private int totalBytes;
+        private final Map<Object, CachedItemSize> entries;
+
+        ItemSizeShard() {
+            this(ITEM_SIZE_CACHE_SHARD_MAX, ITEM_SIZE_CACHE_SHARD_BYTES_MAX);
+        }
+
+        ItemSizeShard(int maxEntries, int maxBytes) {
+            this.maxEntries = Math.max(1, maxEntries);
+            this.maxBytes = Math.max(1024, maxBytes);
+            this.entries = new LinkedHashMap<>(this.maxEntries + 16, 0.75f, true);
+        }
+
+        Integer get(Object key, long now) {
+            CachedItemSize cached = entries.get(key);
+            if (cached == null) {
+                return null;
             }
-        };
+            if (isBeforeDeadline(cached.expiresAtNanos(), now)) {
+                return cached.bytes();
+            }
+            entries.remove(key);
+            totalBytes = Math.max(0, totalBytes - cached.weightBytes());
+            return null;
+        }
+
+        void put(Object key, int bytes, long expiresAtNanos, int weightBytes) {
+            int boundedWeight = Math.max(1, weightBytes);
+            CachedItemSize previous = entries.put(key, new CachedItemSize(bytes, expiresAtNanos, boundedWeight));
+            if (previous != null) {
+                totalBytes = Math.max(0, totalBytes - previous.weightBytes());
+            }
+            totalBytes += boundedWeight;
+            evictToBudget();
+        }
+
+        int pruneExpired(long now) {
+            int removed = 0;
+            Iterator<Map.Entry<Object, CachedItemSize>> it = entries.entrySet().iterator();
+            while (it.hasNext()) {
+                CachedItemSize val = it.next().getValue();
+                if (val == null || !isBeforeDeadline(val.expiresAtNanos(), now)) {
+                    if (val != null) {
+                        totalBytes = Math.max(0, totalBytes - val.weightBytes());
+                    }
+                    it.remove();
+                    removed++;
+                }
+            }
+            return removed;
+        }
+
+        void clear() {
+            entries.clear();
+            totalBytes = 0;
+        }
+
+        int size() {
+            return entries.size();
+        }
+
+        int totalBytes() {
+            return totalBytes;
+        }
+
+        private void evictToBudget() {
+            Iterator<Map.Entry<Object, CachedItemSize>> it = entries.entrySet().iterator();
+            while ((entries.size() > maxEntries || totalBytes > maxBytes) && it.hasNext()) {
+                Map.Entry<Object, CachedItemSize> eldest = it.next();
+                CachedItemSize value = eldest.getValue();
+                if (value != null) {
+                    totalBytes = Math.max(0, totalBytes - value.weightBytes());
+                }
+                it.remove();
+            }
+        }
     }
 
-    private record CachedItemSize(int bytes, long expiresAtNanos) {
+    private record CachedItemSize(int bytes, long expiresAtNanos, int weightBytes) {
     }
 
     private static final class ChunkDataTracker {
