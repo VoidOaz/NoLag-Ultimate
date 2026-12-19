@@ -9,28 +9,38 @@ import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
+import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 
 public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
+    private static final long SECOND_NANOS = 1_000_000_000L;
     private static final Paper1218PacketInspector PACKET_INSPECTOR = new Paper1218PacketInspector();
+
+    private enum KickState {
+        IDLE,
+        SCHEDULED,
+        CLOSING
+    }
 
     private final NettyProtectionModule module;
     private final UUID playerUuid;
     private final String playerName;
 
-    private long currentSecond = Long.MIN_VALUE;
+    private long windowStartNanos = Long.MIN_VALUE;
     private int packetCount;
     private int tabCompleteCount;
     private int customPayloadCount;
     private int windowClickCount;
     private boolean extremeExceededThisSecond;
     private volatile boolean installed;
-    private volatile boolean kickScheduled;
+    private final AtomicReference<KickState> kickState = new AtomicReference<>(KickState.IDLE);
+    private volatile ScheduledFuture<?> kickTimeoutFuture;
     private boolean unregistered;
     private int consecutiveFloodSeconds;
     private int lastFloodSecondPackets;
@@ -57,22 +67,22 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        if (msg == null || !module.isEnabled()) {
+        if (msg == null) {
+            return;
+        }
+        if (!module.isEnabled()) {
             super.channelRead(ctx, msg);
             return;
         }
 
-        if (kickScheduled) {
+        if (kickState.get() != KickState.IDLE) {
             module.incrementFloodPacketsBlocked();
             ReferenceCountUtil.release(msg);
             return;
         }
 
         long nowNanos = System.nanoTime();
-        long nowSecond = Math.floorDiv(nowNanos, 1_000_000_000L);
-        if (nowSecond != currentSecond) {
-            rollSecondWindow(nowSecond);
-        }
+        advanceWindowIfDue(nowNanos);
 
         if (packetCount < Integer.MAX_VALUE) packetCount++;
 
@@ -87,15 +97,16 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             consecutiveFloodSeconds = 0;
             lastFloodSecondPackets = 0;
             extremeExceededThisSecond = false;
-            kickScheduled = true;
             module.incrementFloodPacketsBlocked();
-            if (module.isWarningLogDue(nowNanos)) {
-                module.logWarning("Terminating connection of " + playerName + " due to extreme packet flood sustained over "
-                        + sustainedSeconds + " consecutive seconds (" + sustainedPackets
-                        + " packets/s, threshold " + extremeThreshold + ")");
+            if (kickState.compareAndSet(KickState.IDLE, KickState.SCHEDULED)) {
+                if (module.isWarningLogDue(nowNanos)) {
+                    module.logWarning("Terminating connection of " + playerName + " due to extreme packet flood sustained over "
+                            + sustainedSeconds + " consecutive seconds (" + sustainedPackets
+                            + " packets/s, threshold " + extremeThreshold + ")");
+                }
+                kickPlayer(ctx, "Extreme packet flood");
             }
             ReferenceCountUtil.release(msg);
-            kickPlayer(ctx, "Extreme packet flood");
             return;
         }
 
@@ -130,13 +141,14 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
             windowClickCount++;
             if (windowClickCount > module.getMaxWindowClickPerSecond()) {
                 module.incrementFloodPacketsBlocked();
-                if (module.isWarningLogDue(nowNanos)) {
-                    module.logWarning("Inventory window-click flood from " + playerName
-                            + "; closing connection to avoid inventory desync");
+                if (kickState.compareAndSet(KickState.IDLE, KickState.SCHEDULED)) {
+                    if (module.isWarningLogDue(nowNanos)) {
+                        module.logWarning("Inventory window-click flood from " + playerName
+                                + "; closing connection to avoid inventory desync");
+                    }
+                    kickPlayer(ctx, "Inventory packet flood");
                 }
-                kickScheduled = true;
                 ReferenceCountUtil.release(msg);
-                kickPlayer(ctx, "Inventory packet flood");
                 return;
             }
         }
@@ -170,28 +182,46 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
         super.channelRead(ctx, msg);
     }
 
-    void rollSecondWindow(long nowSecond) {
+    private void advanceWindowIfDue(long nowNanos) {
+        if (windowStartNanos == Long.MIN_VALUE) {
+            windowStartNanos = nowNanos;
+            return;
+        }
+        long elapsedNanos = nowNanos - windowStartNanos;
+        if (elapsedNanos < 0L) {
+            flushInspected();
+            consecutiveFloodSeconds = 0;
+            lastFloodSecondPackets = 0;
+            resetWindowCounters();
+            windowStartNanos = nowNanos;
+            return;
+        }
+        if (elapsedNanos >= SECOND_NANOS) {
+            long elapsedSeconds = elapsedNanos / SECOND_NANOS;
+            rollSecondWindow(elapsedSeconds);
+            windowStartNanos = elapsedSeconds == 1L ? windowStartNanos + SECOND_NANOS : nowNanos;
+        }
+    }
+
+    void rollSecondWindow(long elapsedSeconds) {
         if (packetCount > 0) {
             module.addPacketsInspected(packetCount);
         }
-
-        if (currentSecond != Long.MIN_VALUE) {
-            long elapsedSeconds = Math.max(1L, nowSecond - currentSecond);
-            if (elapsedSeconds == 1L && extremeExceededThisSecond) {
-                consecutiveFloodSeconds++;
-                lastFloodSecondPackets = packetCount;
-            } else {
-                int decay = (int) Math.min(consecutiveFloodSeconds, elapsedSeconds);
-                consecutiveFloodSeconds = Math.max(0, consecutiveFloodSeconds - decay);
-                if (consecutiveFloodSeconds == 0) {
-                    lastFloodSecondPackets = 0;
-                }
-            }
+        if (elapsedSeconds == 1L && extremeExceededThisSecond) {
+            consecutiveFloodSeconds++;
+            lastFloodSecondPackets = packetCount;
         } else {
-            consecutiveFloodSeconds = 0;
-            lastFloodSecondPackets = 0;
+            long boundedElapsed = Math.max(1L, elapsedSeconds);
+            int decay = (int) Math.min(consecutiveFloodSeconds, boundedElapsed);
+            consecutiveFloodSeconds = Math.max(0, consecutiveFloodSeconds - decay);
+            if (consecutiveFloodSeconds == 0) {
+                lastFloodSecondPackets = 0;
+            }
         }
-        currentSecond = nowSecond;
+        resetWindowCounters();
+    }
+
+    private void resetWindowCounters() {
         packetCount = 0;
         tabCompleteCount = 0;
         customPayloadCount = 0;
@@ -200,72 +230,102 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     }
 
     private void kickPlayer(ChannelHandlerContext ctx, String reason) {
+        Channel channel = ctx.channel();
         var scheduler = module.getPlugin().isEnabled() ? module.getPlugin().getSchedulerAdapter() : null;
         if (scheduler == null) {
-            ctx.close();
-            kickScheduled = false;
+            forceCloseChannel(channel);
             return;
         }
 
-        Channel channel = ctx.channel();
-        if (channel.isOpen()) {
-            try {
-                channel.eventLoop().schedule(() -> {
-                    if (channel.isOpen() && kickScheduled) {
-                        channel.close();
-                    }
-                }, 2L, TimeUnit.SECONDS);
-            } catch (RejectedExecutionException ignored) {
-            }
-        }
+        scheduleKickTimeout(channel);
 
         var dispatch = scheduler.runGlobal(() -> {
+            if (kickState.get() == KickState.IDLE) {
+                cancelKickTimeout();
+                return;
+            }
             if (!module.getPlugin().isEnabled()) {
-                kickScheduled = false;
-                if (channel.isOpen()) {
-                    channel.close();
-                }
+                forceCloseChannel(channel);
                 return;
             }
             Player player = Bukkit.getPlayer(playerUuid);
             if (player == null || !player.isOnline()) {
-                kickScheduled = false;
-                if (channel.isOpen()) {
-                    channel.close();
-                }
+                forceCloseChannel(channel);
                 return;
             }
             var kickTask = scheduler.runEntity(player, () -> {
-                try {
-                    if (player.isOnline()) {
-                        player.kick(AdventureText.deserialize("&c[NoLag] ").append(Component.text(reason)));
-                    } else if (channel.isOpen()) {
-                        channel.close();
+                if (kickState.get() == KickState.IDLE) {
+                    cancelKickTimeout();
+                    return;
+                }
+                if (player.isOnline()) {
+                    player.kick(AdventureText.deserialize("&c[NoLag] ").append(Component.text(reason)));
+                    if (kickState.compareAndSet(KickState.SCHEDULED, KickState.CLOSING)) {
+                        scheduleKickTimeout(channel);
                     }
-                } finally {
-                    kickScheduled = false;
+                } else {
+                    forceCloseChannel(channel);
                 }
             }, () -> {
-                kickScheduled = false;
-                if (channel.isOpen()) {
-                    channel.close();
+                if (kickState.get() != KickState.IDLE) {
+                    forceCloseChannel(channel);
                 }
             });
             if (kickTask == null || kickTask.isCancelled()) {
-                kickScheduled = false;
-                if (channel.isOpen()) {
-                    channel.close();
-                }
+                forceCloseChannel(channel);
             }
         });
         if (dispatch == null || dispatch.isCancelled()) {
-            kickScheduled = false;
-            ctx.close();
+            forceCloseChannel(channel);
+        }
+    }
+
+    private void scheduleKickTimeout(Channel channel) {
+        if (!channel.isOpen()) {
+            cancelKickTimeout();
+            return;
+        }
+        cancelKickTimeout();
+        try {
+            ScheduledFuture<?> future = channel.eventLoop().schedule(() -> {
+                if (kickState.get() != KickState.IDLE && channel.isOpen()) {
+                    kickState.set(KickState.CLOSING);
+                    channel.close();
+                }
+            }, 2L, TimeUnit.SECONDS);
+            kickTimeoutFuture = future;
+            if (kickState.get() == KickState.IDLE || !channel.isOpen()) {
+                future.cancel(false);
+                if (kickTimeoutFuture == future) {
+                    kickTimeoutFuture = null;
+                }
+            }
+        } catch (RejectedExecutionException ignored) {
+            if (kickState.get() != KickState.IDLE && channel.isOpen()) {
+                channel.close();
+            }
+        }
+    }
+
+    private void cancelKickTimeout() {
+        ScheduledFuture<?> future = kickTimeoutFuture;
+        kickTimeoutFuture = null;
+        if (future != null) {
+            future.cancel(false);
+        }
+    }
+
+    private void forceCloseChannel(Channel channel) {
+        kickState.set(KickState.CLOSING);
+        cancelKickTimeout();
+        if (channel.isOpen()) {
+            channel.close();
         }
     }
 
     void clearKickScheduled() {
-        kickScheduled = false;
+        kickState.set(KickState.IDLE);
+        cancelKickTimeout();
     }
 
     private boolean consumePacketToken(long now) {
@@ -307,7 +367,8 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
 
     private void cleanupRegistration(ChannelHandlerContext ctx) {
         installed = false;
-        kickScheduled = false;
+        kickState.set(KickState.IDLE);
+        cancelKickTimeout();
         flushInspected();
         if (!unregistered) {
             unregistered = true;

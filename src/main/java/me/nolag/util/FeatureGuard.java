@@ -17,10 +17,9 @@ public final class FeatureGuard {
 
     private static final int MAX_BYPASS_CHUNKS = 2_048;
 
-    private volatile ConcurrentHashMap<UUID, Boolean> whitelistCache = new ConcurrentHashMap<>();
+    private volatile WhitelistState whitelistState = new WhitelistState(Set.of(), new ConcurrentHashMap<>());
     private final Object bypassLock = new Object();
     private final LinkedHashMap<ChunkRef, Long> chunkBypasses = new LinkedHashMap<>(128, 0.75f, false);
-    private volatile Set<String> whitelistedWorldNames = Set.of();
     private volatile String bypassPermission;
     private final long bypassGraceNanos;
 
@@ -30,8 +29,9 @@ public final class FeatureGuard {
     }
 
     public synchronized void configure(Collection<String> worldNames, String permission) {
+        Set<String> nextNames;
         if (worldNames == null || worldNames.isEmpty()) {
-            this.whitelistedWorldNames = Set.of();
+            nextNames = Set.of();
         } else {
             Set<String> normalized = new HashSet<>(worldNames.size());
             for (String name : worldNames) {
@@ -39,22 +39,23 @@ public final class FeatureGuard {
                     normalized.add(name.trim().toLowerCase(Locale.ROOT));
                 }
             }
-            this.whitelistedWorldNames = Set.copyOf(normalized);
+            nextNames = Set.copyOf(normalized);
         }
         this.bypassPermission = permission == null ? "" : permission;
-        this.whitelistCache = new ConcurrentHashMap<>();
+        this.whitelistState = new WhitelistState(nextNames, new ConcurrentHashMap<>());
     }
 
     public boolean isWorldWhitelisted(World world) {
         if (world == null) {
             return false;
         }
-        Set<String> allowed = whitelistedWorldNames;
+        WhitelistState state = this.whitelistState;
+        Set<String> allowed = state.names();
         if (allowed.isEmpty()) {
             return false;
         }
         UUID worldId = world.getUID();
-        ConcurrentHashMap<UUID, Boolean> cache = whitelistCache;
+        ConcurrentHashMap<UUID, Boolean> cache = state.cache();
         Boolean cached = cache.get(worldId);
         if (cached != null) {
             return cached;
@@ -147,14 +148,14 @@ public final class FeatureGuard {
                 chunkBypasses.keySet().removeIf(ref -> worldId.equals(ref.worldId()));
             }
         }
-        whitelistCache.remove(worldId);
+        whitelistState.cache().remove(worldId);
     }
 
     public void clear() {
         synchronized (bypassLock) {
             chunkBypasses.clear();
         }
-        whitelistCache.clear();
+        whitelistState.cache().clear();
     }
 
     int trackedBypassCountForTest() {
@@ -164,7 +165,10 @@ public final class FeatureGuard {
     }
 
     boolean isWorldCachedForTest(UUID worldId) {
-        return worldId != null && whitelistCache.containsKey(worldId);
+        return worldId != null && whitelistState.cache().containsKey(worldId);
+    }
+
+    private record WhitelistState(Set<String> names, ConcurrentHashMap<UUID, Boolean> cache) {
     }
 
     private record ChunkRef(UUID worldId, int x, int z) {

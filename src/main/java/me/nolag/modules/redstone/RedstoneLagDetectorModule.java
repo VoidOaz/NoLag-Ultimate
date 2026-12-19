@@ -74,6 +74,9 @@ public final class RedstoneLagDetectorModule implements Listener {
     private static final int RECOVERY_RING_CAPACITY = 512;
     private static final int MAX_RECOVERY_RING_CAPACITY = MAX_ACTIVE_FREEZES_PER_WORLD * 4;
     private static final int RECOVERY_BATCH_PER_WORLD = 128;
+    private static final long RECOVERY_TIME_BUDGET_NANOS = 2_000_000L;
+    private static final int SHUTDOWN_RECOVERY_MAX_BLOCKS = 256;
+    private static final long SHUTDOWN_RECOVERY_BUDGET_NANOS = 5_000_000L;
     private static final int MIN_PRUNE_BUDGET = 768;
     private static final int MAX_FROZEN_EVICTION_SKIP = 16;
     private static final int MAX_INEFFECTIVE_STRIKES = 3;
@@ -113,6 +116,7 @@ public final class RedstoneLagDetectorModule implements Listener {
 
     private final AtomicBoolean shutdown = new AtomicBoolean(false);
     private volatile SchedulerAdapter.TaskHandle maintenanceTask;
+    private volatile SchedulerAdapter.TaskHandle recoveryDrainTask;
 
     private final AtomicLong lastErrorLogNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong lastSuppressionLogNanos = new AtomicLong(Long.MIN_VALUE);
@@ -143,7 +147,7 @@ public final class RedstoneLagDetectorModule implements Listener {
         DetectorConfig baseConfig = config == null ? DetectorConfig.defaults() : config;
         FileConfiguration fileConfig = owner.getConfig();
         if (fileConfig != null) {
-            this.settings = loadThresholdsFromConfig(fileConfig, baseConfig);
+            this.settings = buildSettings(baseConfig);
             this.enabled = configAllowsDetection(fileConfig);
         } else {
             this.settings = buildSettings(baseConfig);
@@ -256,24 +260,6 @@ public final class RedstoneLagDetectorModule implements Listener {
                 tpsGate,
                 maxFreezeNanos
         );
-    }
-
-    private static DetectorSettings loadThresholdsFromConfig(FileConfiguration cfg, DetectorConfig base) {
-        DetectorConfig fallback = base == null ? DetectorConfig.defaults() : base;
-        if (cfg == null) {
-            return buildSettings(fallback);
-        }
-        return buildSettings(new DetectorConfig(
-                cfg.getInt(CONFIG_ROOT + "chunk-warn-score", fallback.chunkWarnScore()),
-                cfg.getInt(CONFIG_ROOT + "chunk-block-score", fallback.chunkBlockScore()),
-                cfg.getLong(CONFIG_ROOT + "chunk-half-life-ms", fallback.halfLifeMillis()),
-                cfg.getLong(CONFIG_ROOT + "clock-window-ms", fallback.windowMillis()),
-                cfg.getInt(CONFIG_ROOT + "clock-trigger-count", fallback.triggerCount()),
-                cfg.getLong(CONFIG_ROOT + "freeze-ms", fallback.freezeMillis()),
-                cfg.getInt(CONFIG_ROOT + "min-events", fallback.minEvents()),
-                cfg.getInt(CONFIG_ROOT + "area-hot-blocks", fallback.areaHotBlocks()),
-                cfg.getDouble(CONFIG_ROOT + "tps-gate", fallback.tpsGate()),
-                cfg.getLong(CONFIG_ROOT + "max-freeze-ms", fallback.maxFreezeMillis())));
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -968,7 +954,13 @@ public final class RedstoneLagDetectorModule implements Listener {
             }
         }
 
-        recoverAllTrackedWorldsSync();
+        cancelRecoveryDrainTask();
+
+        int remaining = recoverAllTrackedWorldsBounded(SHUTDOWN_RECOVERY_MAX_BLOCKS, SHUTDOWN_RECOVERY_BUDGET_NANOS);
+        if (remaining > 0) {
+            owner.getLogger().warning("[NoLag][Redstone] Shutdown recovery budget reached with "
+                    + remaining + " frozen block(s) deferred.");
+        }
         worlds.clear();
         exemptWorlds.clear();
         exemptWorldNames.clear();
@@ -1354,57 +1346,176 @@ public final class RedstoneLagDetectorModule implements Listener {
                 entry.getValue() == null || now - entry.getValue() >= PLAYER_NOTIFY_COOLDOWN_NANOS);
     }
 
-    private void recoverAllTrackedWorldsSync() {
+    private int recoverAllTrackedWorldsBounded(int maxTotalBlocks, long budgetNanos) {
         if (Bukkit.getServer() == null) {
-            return;
+            return 0;
         }
+        final long startNanos = System.nanoTime();
+        int remainingBudget = Math.max(0, maxTotalBlocks);
+        int deferredTotal = 0;
         for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
             WorldState state = entry.getValue();
-            int totalQueued;
             synchronized (state) {
                 state.collectAllActiveFreezes();
-                totalQueued = state.recoveryQueue.size();
             }
-            flushRecoveryForWorld(entry.getKey(), state, Math.max(RECOVERY_RING_CAPACITY, totalQueued));
+            long elapsed = System.nanoTime() - startNanos;
+            if (remainingBudget <= 0 || elapsed >= budgetNanos) {
+                deferredTotal += state.recoveryQueue.size();
+                continue;
+            }
+            long remainingTime = budgetNanos - elapsed;
+            int processed = flushRecoveryForWorld(entry.getKey(), state, remainingBudget, remainingTime);
+            remainingBudget = Math.max(0, remainingBudget - processed);
+            deferredTotal += state.recoveryQueue.size();
+        }
+        return deferredTotal;
+    }
+
+    private void scheduleBoundedRecoveryDrain() {
+        boolean hasPending = false;
+        for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
+            WorldState state = entry.getValue();
+            synchronized (state) {
+                state.collectAllActiveFreezes();
+                state.blocks.clear();
+                state.chunks.clear();
+                if (state.recoveryQueue.size() > 0) {
+                    hasPending = true;
+                } else {
+                    worlds.remove(entry.getKey(), state);
+                }
+            }
+        }
+        if (!hasPending || Bukkit.getServer() == null) {
+            cancelRecoveryDrainTask();
+            return;
+        }
+        if (recoveryDrainTask != null && !recoveryDrainTask.isCancelled()) {
+            return;
+        }
+        if (schedulerAdapter != null) {
+            SchedulerAdapter.TaskHandle handle = schedulerAdapter.runGlobalTimer(this::drainRecoverySlice, 1L, 1L);
+            recoveryDrainTask = handle == null || handle.isCancelled() ? null : handle;
+            if (recoveryDrainTask == null) {
+                owner.getLogger().warning("[NoLag][Redstone] Recovery drain task could not be scheduled; "
+                        + "running bounded immediate recovery.");
+                recoverAllTrackedWorldsBounded(SHUTDOWN_RECOVERY_MAX_BLOCKS, SHUTDOWN_RECOVERY_BUDGET_NANOS);
+                worlds.clear();
+            }
+            return;
+        }
+        if (foliaServer || PlatformDetector.isFolia()) {
+            return;
+        }
+        try {
+            recoveryDrainTask = new BukkitTaskHandleAdapter(
+                    Bukkit.getScheduler().runTaskTimer(owner, this::drainRecoverySlice, 1L, 1L));
+        } catch (RuntimeException failure) {
+            recoveryDrainTask = null;
+            recoverAllTrackedWorldsBounded(SHUTDOWN_RECOVERY_MAX_BLOCKS, SHUTDOWN_RECOVERY_BUDGET_NANOS);
+            worlds.clear();
         }
     }
 
-    private void flushRecoveryForWorld(UUID worldId, WorldState state, int maxBlocks) {
-        if (state == null || state.recoveryQueue.size() == 0 || Bukkit.getServer() == null) {
+    private void drainRecoverySlice() {
+        if (shutdown.get()) {
+            cancelRecoveryDrainTask();
             return;
+        }
+        final long startNanos = System.nanoTime();
+        boolean anyPending = false;
+        for (Map.Entry<UUID, WorldState> entry : worlds.entrySet()) {
+            UUID worldId = entry.getKey();
+            WorldState state = entry.getValue();
+            long elapsed = System.nanoTime() - startNanos;
+            if (elapsed < RECOVERY_TIME_BUDGET_NANOS) {
+                flushRecoveryForWorld(worldId, state, RECOVERY_BATCH_PER_WORLD,
+                        RECOVERY_TIME_BUDGET_NANOS - elapsed);
+            }
+            synchronized (state) {
+                if (state.isEmpty()) {
+                    worlds.remove(worldId, state);
+                } else if (state.recoveryQueue.size() > 0) {
+                    anyPending = true;
+                }
+            }
+        }
+        if (!anyPending) {
+            cancelRecoveryDrainTask();
+        }
+    }
+
+    private void cancelRecoveryDrainTask() {
+        final SchedulerAdapter.TaskHandle task = recoveryDrainTask;
+        recoveryDrainTask = null;
+        if (task != null && !task.isCancelled()) {
+            try {
+                task.cancel();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private int flushRecoveryForWorld(UUID worldId, WorldState state, int maxBlocks) {
+        return flushRecoveryForWorld(worldId, state, maxBlocks, RECOVERY_TIME_BUDGET_NANOS);
+    }
+
+    private int flushRecoveryForWorld(UUID worldId, WorldState state, int maxBlocks, long budgetNanos) {
+        if (state == null || state.recoveryQueue.size() == 0 || maxBlocks <= 0 || Bukkit.getServer() == null) {
+            return 0;
         }
         World world = Bukkit.getWorld(worldId);
         if (world == null) {
             state.recoveryQueue.clear();
-            return;
+            return 0;
         }
         long[] batch = state.recoveryQueue.drain(maxBlocks);
         if (batch.length == 0) {
-            return;
+            return 0;
         }
         final int minY = world.getMinHeight();
         final int maxY = world.getMaxHeight();
         if (Bukkit.isPrimaryThread()) {
-            for (long packed : batch) {
-                int y = RedstoneBlockKey.blockY(packed);
-                if (y < minY || y >= maxY) {
-                    continue;
-                }
-                triggerBlockPhysics(world, RedstoneBlockKey.blockX(packed), y, RedstoneBlockKey.blockZ(packed));
-            }
-            return;
+            return processRecoveryBatch(world, state, batch, minY, maxY, maxBlocks, budgetNanos);
         }
         if (schedulerAdapter != null && !foliaServer) {
-            schedulerAdapter.runGlobal(() -> {
-                for (long packed : batch) {
-                    int y = RedstoneBlockKey.blockY(packed);
-                    if (y < minY || y >= maxY) {
-                        continue;
-                    }
-                    triggerBlockPhysics(world, RedstoneBlockKey.blockX(packed), y, RedstoneBlockKey.blockZ(packed));
-                }
-            });
+            schedulerAdapter.runGlobal(() ->
+                    processRecoveryBatch(world, state, batch, minY, maxY, maxBlocks, budgetNanos));
+        } else {
+            requeueRecoveryBatch(state, batch, 0);
         }
+        return batch.length;
+    }
+
+    private int processRecoveryBatch(World world, WorldState state, long[] batch,
+                                     int minY, int maxY, int maxBlocks, long budgetNanos) {
+        final long startNanos = System.nanoTime();
+        int processed = 0;
+        for (int i = 0; i < batch.length; i++) {
+            if (i > 0 && !shouldContinueRecoverySlice(processed, maxBlocks,
+                    System.nanoTime() - startNanos, budgetNanos)) {
+                requeueRecoveryBatch(state, batch, i);
+                break;
+            }
+            long packed = batch[i];
+            int y = RedstoneBlockKey.blockY(packed);
+            if (y < minY || y >= maxY) {
+                continue;
+            }
+            triggerBlockPhysics(world, RedstoneBlockKey.blockX(packed), y, RedstoneBlockKey.blockZ(packed));
+            processed++;
+        }
+        return processed;
+    }
+
+    private static void requeueRecoveryBatch(WorldState state, long[] batch, int startIndex) {
+        for (int i = startIndex; i < batch.length; i++) {
+            state.recoveryQueue.add(batch[i]);
+        }
+    }
+
+    static boolean shouldContinueRecoverySlice(int processed, int maxBlocks, long elapsedNanos, long budgetNanos) {
+        return processed < maxBlocks && elapsedNanos < budgetNanos;
     }
 
     private void triggerBlockPhysics(World world, int x, int y, int z) {
@@ -1414,7 +1525,7 @@ public final class RedstoneLagDetectorModule implements Listener {
         try {
             Block block = world.getBlockAt(x, y, z);
             if (block.getType() != Material.AIR) {
-                block.getState().update(false, true);
+                block.getState().update(true, true);
                 recoveredBlocks.increment();
             }
         } catch (RuntimeException ignored) {
@@ -1460,7 +1571,7 @@ public final class RedstoneLagDetectorModule implements Listener {
         }
         if (owner.getConfig() != null) {
             final int previousCapacity = this.settings.blockWindowCapacity;
-            this.settings = loadThresholdsFromConfig(owner.getConfig(), DetectorConfig.defaults());
+            this.settings = buildSettings(DetectorConfig.defaults());
             final int nextCapacity = this.settings.blockWindowCapacity;
             if (previousCapacity != nextCapacity) {
                 final long now = System.nanoTime();
@@ -1483,13 +1594,13 @@ public final class RedstoneLagDetectorModule implements Listener {
                 owner.getLogger().info("[NoLag][Redstone] Detection is off; set "
                         + CONFIG_ROOT + "enabled to true to enable it.");
             }
-            recoverAllTrackedWorldsSync();
-            worlds.clear();
+            scheduleBoundedRecoveryDrain();
             if (maintenanceTask != null) {
                 maintenanceTask.cancel();
                 maintenanceTask = null;
             }
         } else {
+            cancelRecoveryDrainTask();
             final long now = System.nanoTime();
             for (WorldState state : worlds.values()) {
                 synchronized (state) {
@@ -1513,14 +1624,14 @@ public final class RedstoneLagDetectorModule implements Listener {
         final boolean configAllowed = owner.getConfig() == null || configAllowsDetection(owner.getConfig());
         this.enabled = enabled && !this.foliaServer && configAllowed;
         if (this.enabled && (maintenanceTask == null || maintenanceTask.isCancelled())) {
+            cancelRecoveryDrainTask();
             startMaintenanceTask();
         } else if (!this.enabled) {
             if (maintenanceTask != null) {
                 maintenanceTask.cancel();
                 maintenanceTask = null;
             }
-            recoverAllTrackedWorldsSync();
-            worlds.clear();
+            scheduleBoundedRecoveryDrain();
         }
     }
 

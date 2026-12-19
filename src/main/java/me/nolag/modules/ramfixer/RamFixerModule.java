@@ -62,6 +62,8 @@ public final class RamFixerModule implements Listener {
 
     private static final int CHUNK_CHECKS_PER_TICK_SLICE = 24;
     private static final int CHUNK_SCAN_PER_TICK_SLICE = 128;
+    private static final int PAPER_PREPARE_CHUNKS_PER_SLICE = 256;
+    private static final long PAPER_PREPARE_BUDGET_NANOS = 1_000_000L;
     private static final long SWEEP_WATCHDOG_TICKS = 30L * 20L;
     private static final long CRITICAL_CACHE_INTERVAL_NANOS = 5_000_000_000L;
     private static final AtomicLong NEXT_SWEEP_ID = new AtomicLong();
@@ -69,17 +71,24 @@ public final class RamFixerModule implements Listener {
     private final NoLag plugin;
     private final SchedulerAdapter scheduler;
     private final Object scanCursorLock = new Object();
+    private final Object seedTaskLock = new Object();
 
     private final Map<ChunkKey, TrackedChunk> trackedChunks = new ConcurrentHashMap<>();
     private final Map<ChunkKey, Long> idleObservedAtNanos = new ConcurrentHashMap<>();
     private final Map<UUID, SpawnChunk> worldSpawnChunks = new ConcurrentHashMap<>();
     private final Deque<ChunkKey> paperSweepQueue = new ConcurrentLinkedDeque<>();
     private final Deque<ChunkKey> pendingSeedChunks = new ConcurrentLinkedDeque<>();
+    private final Set<ChunkKey> queuedSeedKeys = ConcurrentHashMap.newKeySet();
     private final Map<ChunkKey, PendingUnload> pendingUnloadSweeps = new ConcurrentHashMap<>();
     private final List<GcListenerRegistration> gcListeners = new CopyOnWriteArrayList<>();
 
     private Iterator<TrackedChunk> chunkScanCursor = Collections.emptyIterator();
     private long activeFoliaCursorSweepId = -1L;
+    private List<World> paperPrepareWorlds = Collections.emptyList();
+    private int paperPrepareWorldIndex;
+    private Chunk[] paperPrepareChunks;
+    private int paperPrepareChunkIndex;
+    private boolean paperPrepareActive;
 
     private final AtomicBoolean sweepRunning = new AtomicBoolean();
     private final AtomicLong totalCacheEntriesRemoved = new AtomicLong();
@@ -143,32 +152,18 @@ public final class RamFixerModule implements Listener {
         enabled = config.getBoolean("features.ram-fixer.enabled", true);
         debugMode = config.getBoolean("settings.debug", false);
 
-        long intervalSeconds = clampLong(
-                config.getLong("features.ram-fixer.monitor-interval-seconds", 10L), 5L, 120L);
-        monitorIntervalTicks = intervalSeconds * 20L;
-        cacheCleanupIntervalNanos = clampLong(
-                config.getLong("features.ram-fixer.cache-cleanup-interval-seconds", 30L), 10L, 600L)
-                * 1_000_000_000L;
+        monitorIntervalTicks = 10L * 20L;
+        cacheCleanupIntervalNanos = 30L * 1_000_000_000L;
 
-        mediumThresholdPercent = clampDouble(
-                config.getDouble("features.ram-fixer.medium-threshold-percent", 70.0D), 40.0D, 90.0D);
-        highThresholdPercent = Math.max(mediumThresholdPercent + 1.0D,
-                clampDouble(config.getDouble("features.ram-fixer.high-threshold-percent", 82.0D), 50.0D, 96.0D));
-        criticalThresholdPercent = Math.max(highThresholdPercent + 1.0D,
-                clampDouble(config.getDouble("features.ram-fixer.critical-threshold-percent", 90.0D), 60.0D, 99.0D));
+        mediumThresholdPercent = 70.0D;
+        highThresholdPercent = 82.0D;
+        criticalThresholdPercent = 90.0D;
 
-        chunkCleanupCooldownNanos = clampLong(
-                config.getLong("features.ram-fixer.auto-sweep-cooldown-seconds", 120L), 30L, 3_600L)
-                * 1_000_000_000L;
-        minChunkIdleNanos = clampLong(
-                config.getLong("features.ram-fixer.minimum-chunk-idle-seconds", 180L), 30L, 7_200L)
-                * 1_000_000_000L;
-        maxChunkChecksPerSweep = (int) clampLong(
-                config.getLong("features.ram-fixer.max-chunk-checks-per-sweep", 256L), 16L, 2_048L);
-        maxTrackedChunks = (int) clampLong(
-                config.getLong("features.ram-fixer.max-tracked-chunks", 20_000L), 1_024L, 100_000L);
-        spawnProtectionRadiusChunks = (int) clampLong(
-                config.getLong("features.ram-fixer.protect-spawn-radius-chunks", 8L), 0L, 64L);
+        chunkCleanupCooldownNanos = 120L * 1_000_000_000L;
+        minChunkIdleNanos = 180L * 1_000_000_000L;
+        maxChunkChecksPerSweep = 256;
+        maxTrackedChunks = 20_000;
+        spawnProtectionRadiusChunks = 8;
     }
 
     public synchronized void start() {
@@ -347,7 +342,9 @@ public final class RamFixerModule implements Listener {
         sweepRunning.set(false);
         pendingUnloadSweeps.clear();
         paperSweepQueue.clear();
+        resetPaperPrepareState();
         pendingSeedChunks.clear();
+        queuedSeedKeys.clear();
         trackedChunks.clear();
         idleObservedAtNanos.clear();
         worldSpawnChunks.clear();
@@ -363,10 +360,12 @@ public final class RamFixerModule implements Listener {
         if (task != null && !task.isCancelled()) {
             task.cancel();
         }
-        TaskHandle seed = seedTask;
-        seedTask = null;
-        if (seed != null && !seed.isCancelled()) {
-            seed.cancel();
+        synchronized (seedTaskLock) {
+            TaskHandle seed = seedTask;
+            seedTask = null;
+            if (seed != null && !seed.isCancelled()) {
+                seed.cancel();
+            }
         }
     }
 
@@ -382,71 +381,130 @@ public final class RamFixerModule implements Listener {
     }
 
     private void startIncrementalSeed() {
-        if (scheduler == null) {
+        if (scheduler == null || shutdown || !enabled) {
             return;
         }
         pendingSeedChunks.clear();
-        Set<ChunkKey> queued = new HashSet<>();
+        queuedSeedKeys.clear();
         for (World world : Bukkit.getWorlds()) {
-            if (queued.size() >= maxTrackedChunks) {
+            if (queuedSeedKeys.size() >= maxTrackedChunks) {
                 break;
             }
-            enqueueWorldSeedCoords(world, queued);
+            enqueueWorldSeedCoords(world);
         }
-        if (pendingSeedChunks.isEmpty()) {
-            return;
-        }
-        seedTask = scheduler.runGlobalTimer(this::stepIncrementalSeed, 1L, 1L);
-        if (seedTask == null || seedTask.isCancelled()) {
-            seedTask = null;
-            pendingSeedChunks.clear();
+        ensureSeedTaskRunning();
+        if (shouldReadWorldPlayersDuringGlobalSeed(isFolia())) {
+            for (World world : Bukkit.getWorlds()) {
+                if (queuedSeedKeys.size() >= maxTrackedChunks) {
+                    break;
+                }
+                int viewRadius = clampSeedViewRadius(world.getViewDistance());
+                for (Player player : world.getPlayers()) {
+                    Location loc = player.getLocation();
+                    enqueuePlayerRadiusSeedChunks(world.getUID(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4,
+                            viewRadius);
+                }
+            }
+            ensureSeedTaskRunning();
+        } else {
+            schedulePlayerChunkSeeding();
         }
     }
 
-    private void enqueueWorldSeedCoords(World world, Set<ChunkKey> seen) {
+    private void schedulePlayerChunkSeeding() {
+        if (scheduler == null || shutdown || !enabled) {
+            return;
+        }
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (queuedSeedKeys.size() >= maxTrackedChunks) {
+                break;
+            }
+            scheduler.runEntity(player, () -> seedChunksAroundPlayer(player));
+        }
+    }
+
+    private void seedChunksAroundPlayer(Player player) {
+        if (shutdown || !enabled || player == null || !player.isValid()) {
+            return;
+        }
+        Location loc = player.getLocation();
+        World world = loc.getWorld();
+        if (world == null) {
+            return;
+        }
+        int viewRadius = clampSeedViewRadius(world.getViewDistance());
+        enqueuePlayerRadiusSeedChunks(world.getUID(), loc.getBlockX() >> 4, loc.getBlockZ() >> 4, viewRadius);
+        ensureSeedTaskRunning();
+    }
+
+    private void enqueuePlayerRadiusSeedChunks(UUID worldId, int pcx, int pcz, int viewRadius) {
+        for (int dx = -viewRadius; dx <= viewRadius; dx++) {
+            for (int dz = -viewRadius; dz <= viewRadius; dz++) {
+                if (queuedSeedKeys.size() >= maxTrackedChunks) {
+                    return;
+                }
+                enqueueSeedChunk(new ChunkKey(worldId, pcx + dx, pcz + dz));
+            }
+        }
+    }
+
+    private void enqueueWorldSeedCoords(World world) {
         UUID worldId = world.getUID();
         SpawnChunk spawn = worldSpawnChunks.get(worldId);
         int spawnRadius = Math.max(4, Math.min(16, spawnProtectionRadiusChunks + 2));
         if (spawn != null) {
             for (int dx = -spawnRadius; dx <= spawnRadius; dx++) {
                 for (int dz = -spawnRadius; dz <= spawnRadius; dz++) {
-                    if (seen.size() >= maxTrackedChunks) {
+                    if (queuedSeedKeys.size() >= maxTrackedChunks) {
                         return;
                     }
-                    ChunkKey key = new ChunkKey(worldId, spawn.x + dx, spawn.z + dz);
-                    if (seen.add(key)) {
-                        pendingSeedChunks.addLast(key);
-                    }
-                }
-            }
-        }
-        int viewRadius = Math.max(2, Math.min(16, world.getViewDistance()));
-        for (Player player : world.getPlayers()) {
-            Location loc = player.getLocation();
-            int pcx = loc.getBlockX() >> 4;
-            int pcz = loc.getBlockZ() >> 4;
-            for (int dx = -viewRadius; dx <= viewRadius; dx++) {
-                for (int dz = -viewRadius; dz <= viewRadius; dz++) {
-                    if (seen.size() >= maxTrackedChunks) {
-                        return;
-                    }
-                    ChunkKey key = new ChunkKey(worldId, pcx + dx, pcz + dz);
-                    if (seen.add(key)) {
-                        pendingSeedChunks.addLast(key);
-                    }
+                    enqueueSeedChunk(new ChunkKey(worldId, spawn.x + dx, spawn.z + dz));
                 }
             }
         }
     }
 
+    private void enqueueSeedChunk(ChunkKey key) {
+        if (queuedSeedKeys.size() < maxTrackedChunks && queuedSeedKeys.add(key)) {
+            pendingSeedChunks.addLast(key);
+        }
+    }
+
+    private void ensureSeedTaskRunning() {
+        if (scheduler == null || shutdown || !enabled || pendingSeedChunks.isEmpty()
+                || trackedChunks.size() >= maxTrackedChunks) {
+            return;
+        }
+        synchronized (seedTaskLock) {
+            if (shutdown || !enabled || pendingSeedChunks.isEmpty()
+                    || trackedChunks.size() >= maxTrackedChunks) {
+                return;
+            }
+            if (seedTask != null && !seedTask.isCancelled()) {
+                return;
+            }
+            TaskHandle handle = scheduler.runGlobalTimer(this::stepIncrementalSeed, 1L, 1L);
+            if (handle == null || handle.isCancelled()) {
+                seedTask = null;
+                pendingSeedChunks.clear();
+                queuedSeedKeys.clear();
+            } else {
+                seedTask = handle;
+            }
+        }
+    }
+
+    static boolean shouldReadWorldPlayersDuringGlobalSeed(boolean folia) {
+        return !folia;
+    }
+
+    static int clampSeedViewRadius(int worldViewDistance) {
+        return Math.max(2, Math.min(16, worldViewDistance));
+    }
+
     private void stepIncrementalSeed() {
         if (shutdown || !enabled || pendingSeedChunks.isEmpty() || trackedChunks.size() >= maxTrackedChunks) {
-            pendingSeedChunks.clear();
-            TaskHandle task = seedTask;
-            seedTask = null;
-            if (task != null && !task.isCancelled()) {
-                task.cancel();
-            }
+            stopIncrementalSeedIfExhausted();
             return;
         }
         int budget = 64;
@@ -472,7 +530,17 @@ public final class RamFixerModule implements Listener {
             }
         }
         if (pendingSeedChunks.isEmpty() || trackedChunks.size() >= maxTrackedChunks) {
+            stopIncrementalSeedIfExhausted();
+        }
+    }
+
+    private void stopIncrementalSeedIfExhausted() {
+        synchronized (seedTaskLock) {
+            if (!shutdown && enabled && !pendingSeedChunks.isEmpty() && trackedChunks.size() < maxTrackedChunks) {
+                return;
+            }
             pendingSeedChunks.clear();
+            queuedSeedKeys.clear();
             TaskHandle task = seedTask;
             seedTask = null;
             if (task != null && !task.isCancelled()) {
@@ -596,6 +664,8 @@ public final class RamFixerModule implements Listener {
         idleObservedAtNanos.keySet().removeIf(key -> key.worldId.equals(worldId));
         pendingUnloadSweeps.keySet().removeIf(key -> key.worldId.equals(worldId));
         paperSweepQueue.removeIf(key -> key.worldId.equals(worldId));
+        pendingSeedChunks.removeIf(key -> key.worldId.equals(worldId));
+        queuedSeedKeys.removeIf(key -> key.worldId.equals(worldId));
         worldSpawnChunks.remove(worldId);
     }
 
@@ -697,7 +767,7 @@ public final class RamFixerModule implements Listener {
             if (sweep.inspectChunks) {
                 totalChunkInspectionPasses.incrementAndGet();
                 if (!isFolia()) {
-                    preparePaperChunkSweepQueue();
+                    beginPaperChunkSweepPreparation();
                 }
                 if (sweep.trimCaches) {
                     scheduleNextChunkSlice(sweep);
@@ -745,23 +815,83 @@ public final class RamFixerModule implements Listener {
         return removed;
     }
 
-    private void preparePaperChunkSweepQueue() {
-        if (!paperSweepQueue.isEmpty()) {
+    private void beginPaperChunkSweepPreparation() {
+        if (!paperSweepQueue.isEmpty() || paperPrepareActive) {
             return;
         }
-        for (World world : Bukkit.getWorlds()) {
-            UUID worldId = world.getUID();
-            for (Chunk chunk : world.getLoadedChunks()) {
-                if (!isBorderOrInaccessible(chunk)) {
-                    idleObservedAtNanos.remove(new ChunkKey(worldId, chunk.getX(), chunk.getZ()));
-                    continue;
-                }
-                if (paperSweepQueue.size() >= maxTrackedChunks) {
+        paperPrepareWorlds = new ArrayList<>(Bukkit.getWorlds());
+        paperPrepareWorldIndex = 0;
+        paperPrepareChunks = null;
+        paperPrepareChunkIndex = 0;
+        paperPrepareActive = !paperPrepareWorlds.isEmpty();
+    }
+
+    private void populatePaperChunkSweepSlice() {
+        if (!paperPrepareActive) {
+            return;
+        }
+        final long startNanos = System.nanoTime();
+        int processed = 0;
+        while (paperPrepareActive && paperSweepQueue.size() < maxTrackedChunks) {
+            if (processed > 0 && shouldYieldPrepareSlice(
+                    processed, PAPER_PREPARE_CHUNKS_PER_SLICE,
+                    System.nanoTime() - startNanos, PAPER_PREPARE_BUDGET_NANOS)) {
+                return;
+            }
+            if (paperPrepareChunks == null || paperPrepareChunkIndex >= paperPrepareChunks.length) {
+                paperPrepareChunks = null;
+                paperPrepareChunkIndex = 0;
+                if (paperPrepareWorldIndex >= paperPrepareWorlds.size()) {
+                    resetPaperPrepareState();
                     return;
                 }
-                paperSweepQueue.addLast(new ChunkKey(worldId, chunk.getX(), chunk.getZ()));
+                World world = paperPrepareWorlds.get(paperPrepareWorldIndex++);
+                if (world == null || Bukkit.getWorld(world.getUID()) != world) {
+                    continue;
+                }
+                paperPrepareChunks = world.getLoadedChunks();
+                if (paperPrepareChunks.length == 0) {
+                    paperPrepareChunks = null;
+                    continue;
+                }
             }
+            World activeWorld = paperPrepareWorldIndex > 0
+                    ? paperPrepareWorlds.get(paperPrepareWorldIndex - 1)
+                    : null;
+            if (activeWorld == null || Bukkit.getWorld(activeWorld.getUID()) != activeWorld) {
+                paperPrepareChunks = null;
+                paperPrepareChunkIndex = 0;
+                continue;
+            }
+            Chunk chunk = paperPrepareChunks[paperPrepareChunkIndex];
+            paperPrepareChunks[paperPrepareChunkIndex] = null;
+            paperPrepareChunkIndex++;
+            processed++;
+            if (chunk == null) {
+                continue;
+            }
+            UUID worldId = activeWorld.getUID();
+            if (!isBorderOrInaccessible(chunk)) {
+                idleObservedAtNanos.remove(new ChunkKey(worldId, chunk.getX(), chunk.getZ()));
+                continue;
+            }
+            paperSweepQueue.addLast(new ChunkKey(worldId, chunk.getX(), chunk.getZ()));
         }
+        if (paperSweepQueue.size() >= maxTrackedChunks || paperPrepareWorldIndex >= paperPrepareWorlds.size()) {
+            resetPaperPrepareState();
+        }
+    }
+
+    private void resetPaperPrepareState() {
+        paperPrepareWorlds = Collections.emptyList();
+        paperPrepareWorldIndex = 0;
+        paperPrepareChunks = null;
+        paperPrepareChunkIndex = 0;
+        paperPrepareActive = false;
+    }
+
+    static boolean shouldYieldPrepareSlice(int processed, int maxPerSlice, long elapsedNanos, long budgetNanos) {
+        return processed >= maxPerSlice || elapsedNanos >= budgetNanos;
     }
 
     private void scheduleNextChunkSlice(Sweep sweep) {
@@ -868,7 +998,10 @@ public final class RamFixerModule implements Listener {
     }
 
     private void runPaperChunkSlice(Sweep sweep) {
-        if (paperSweepQueue.isEmpty()) {
+        if (paperPrepareActive) {
+            populatePaperChunkSweepSlice();
+        }
+        if (paperSweepQueue.isEmpty() && !paperPrepareActive) {
             sweep.dispatchComplete.set(true);
             maybeScheduleFinish(sweep);
             return;
@@ -890,7 +1023,7 @@ public final class RamFixerModule implements Listener {
             inspectPaperChunkCandidate(sweep, key, now);
         }
 
-        if (!paperSweepQueue.isEmpty() && sweep.totalDispatched.get() < maxChecks) {
+        if ((!paperSweepQueue.isEmpty() || paperPrepareActive) && sweep.totalDispatched.get() < maxChecks) {
             scheduleNextChunkSlice(sweep);
             return;
         }
@@ -1288,15 +1421,6 @@ public final class RamFixerModule implements Listener {
 
     public MemorySnapshot getLastSnapshot() {
         return lastSnapshot;
-    }
-
-    private static long clampLong(long value, long min, long max) {
-        return Math.max(min, Math.min(max, value));
-    }
-
-    private static double clampDouble(double value, double min, double max) {
-        if (!Double.isFinite(value)) return min;
-        return Math.max(min, Math.min(max, value));
     }
 
     public enum PressureTier {

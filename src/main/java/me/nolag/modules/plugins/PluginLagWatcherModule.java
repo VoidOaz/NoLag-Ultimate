@@ -120,29 +120,16 @@ public final class PluginLagWatcherModule {
                 && !PlatformDetector.isFolia(plugin.getSchedulerAdapter());
         notifyOps = cfg.getBoolean("features.plugin-lag-watcher.notify-ops", true);
         notifyConsole = cfg.getBoolean("features.plugin-lag-watcher.notify-console", true);
-        requireTimings = cfg.getBoolean("features.plugin-lag-watcher.require-timings", false);
-        double configuredThreshold = cfg.getDouble("features.plugin-lag-watcher.mspt-alert-threshold", 8.0);
-        msptAlertThreshold = Double.isFinite(configuredThreshold)
-                ? Math.max(2.0, Math.min(100.0, configuredThreshold)) : 8.0;
-        long cooldownSeconds = Math.max(10L, Math.min(86_400L,
-                cfg.getLong("features.plugin-lag-watcher.alert-cooldown-seconds", 60L)));
-        alertCooldownNanos = cooldownSeconds * 1_000_000_000L;
-        samplingIntervalTicks = Math.max(MIN_SAMPLING_INTERVAL_TICKS, Math.min(MAX_SAMPLING_INTERVAL_TICKS,
-                cfg.getInt("features.plugin-lag-watcher.sampling-interval-ticks", 60)));
-        String configuredCommand = cfg.getString("features.plugin-lag-watcher.inspect-command", "/nolag plugins");
-        inspectCommand = (configuredCommand == null || configuredCommand.isBlank())
-                ? "/nolag plugins" : configuredCommand.trim();
+        requireTimings = false;
+        msptAlertThreshold = 8.0D;
+        alertCooldownNanos = 60L * 1_000_000_000L;
+        samplingIntervalTicks = 60;
+        inspectCommand = "/nolag plugins";
 
-        long leakWindowSeconds = Math.max(30L, Math.min(1_800L,
-                cfg.getLong("features.plugin-lag-watcher.listener-leak.window-seconds", DEFAULT_LEAK_WINDOW_SECONDS)));
-        listenerLeakWindowNanos = leakWindowSeconds * 1_000_000_000L;
-        listenerLeakMinGrowth = Math.max(5, Math.min(500,
-                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-growth", DEFAULT_LEAK_MIN_GROWTH)));
-        listenerLeakMinCount = Math.max(10, Math.min(2_000,
-                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-count", DEFAULT_LEAK_MIN_COUNT)));
-        listenerLeakMinIncreasingSamples = Math.max(2, Math.min(30,
-                cfg.getInt("features.plugin-lag-watcher.listener-leak.min-increasing-samples",
-                        DEFAULT_LEAK_MIN_INCREASING_SAMPLES)));
+        listenerLeakWindowNanos = DEFAULT_LEAK_WINDOW_SECONDS * 1_000_000_000L;
+        listenerLeakMinGrowth = DEFAULT_LEAK_MIN_GROWTH;
+        listenerLeakMinCount = DEFAULT_LEAK_MIN_COUNT;
+        listenerLeakMinIncreasingSamples = DEFAULT_LEAK_MIN_INCREASING_SAMPLES;
     }
 
     public synchronized void start() {
@@ -153,9 +140,9 @@ public final class PluginLagWatcherModule {
             return;
         }
         sparkAvailable = detectSpark();
-        Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
+        PluginSnapshot[] plugins = capturePluginSnapshots();
         long nowNanos = System.nanoTime();
-        RegisteredListener[][] snapshot = captureListenerSnapshot(nowNanos);
+        ListenerTimingSample[] snapshot = captureListenerSnapshot(nowNanos);
         boolean stayActive;
         synchronized (inspectionLock) {
             stayActive = inspectListenerSnapshot(plugins, snapshot, nowNanos);
@@ -279,8 +266,8 @@ public final class PluginLagWatcherModule {
             int currentTick = readCurrentTick();
             double currentTps = tpsMonitor.getTPS();
             double currentMspt = resolveServerMspt(tpsMonitor.getMSPT());
-            Plugin[] plugins = Bukkit.getPluginManager().getPlugins();
-            RegisteredListener[][] snapshot = shouldCollectListenerSnapshot(nowNanos)
+            PluginSnapshot[] plugins = capturePluginSnapshots();
+            ListenerTimingSample[] snapshot = shouldCollectListenerSnapshot(nowNanos)
                     ? captureListenerSnapshot(nowNanos)
                     : null;
 
@@ -323,7 +310,7 @@ public final class PluginLagWatcherModule {
         }
     }
 
-    private void runAsyncAnalysis(SamplingAttempt attempt, Plugin[] plugins, RegisteredListener[][] snapshot,
+    private void runAsyncAnalysis(SamplingAttempt attempt, PluginSnapshot[] plugins, ListenerTimingSample[] snapshot,
                                   long nowNanos, int currentTick, double currentTps, double currentMspt) {
         try {
             if (!isEnabled() || activeSamplingAttempt.get() != attempt) {
@@ -370,14 +357,14 @@ public final class PluginLagWatcherModule {
                     int minCount = listenerLeakMinCount;
                     int minIncreasing = listenerLeakMinIncreasingSamples;
 
-                    for (Plugin other : plugins) {
+                    for (PluginSnapshot other : plugins) {
                         if (!isEnabled()) {
                             return;
                         }
-                        if (other == null || other == plugin || !other.isEnabled()) {
+                        if (other == null || other.plugin() == plugin || !other.enabled()) {
                             continue;
                         }
-                        PluginMetrics metrics = metricsMap.get(other.getName());
+                        PluginMetrics metrics = metricsMap.get(other.name());
                         if (metrics == null) {
                             continue;
                         }
@@ -475,31 +462,72 @@ public final class PluginLagWatcherModule {
         return fresh;
     }
 
-    private RegisteredListener[][] captureListenerSnapshot(long nowNanos) {
+    private PluginSnapshot[] capturePluginSnapshots() {
+        Plugin[] rawPlugins = Bukkit.getPluginManager().getPlugins();
+        List<PluginSnapshot> snapshots = new ArrayList<>(rawPlugins.length);
+        for (Plugin candidate : rawPlugins) {
+            if (candidate == null || candidate == plugin) {
+                continue;
+            }
+            snapshots.add(new PluginSnapshot(
+                    candidate, candidate.getName(), safeVersion(candidate), candidate.isEnabled()));
+        }
+        return snapshots.toArray(new PluginSnapshot[0]);
+    }
+
+    private ListenerTimingSample[] captureListenerSnapshot(long nowNanos) {
         List<HandlerList> handlerLists = handlerLists(nowNanos);
         if (handlerLists.isEmpty()) {
-            return new RegisteredListener[0][];
+            return new ListenerTimingSample[0];
         }
-        RegisteredListener[][] snapshot = new RegisteredListener[handlerLists.size()][];
-        for (int h = 0; h < handlerLists.size(); h++) {
-            HandlerList handlerList = handlerLists.get(h);
+        List<ListenerTimingSample> samples = new ArrayList<>(128);
+        for (HandlerList handlerList : handlerLists) {
             if (handlerList == null) {
                 continue;
             }
+            RegisteredListener[] registered;
             try {
-                RegisteredListener[] registered = handlerList.getRegisteredListeners();
-                if (registered != null && registered.length > 0) {
-                    snapshot[h] = registered;
-                }
+                registered = handlerList.getRegisteredListeners();
             } catch (RuntimeException | LinkageError exception) {
                 warnOnce("handler-list-read",
                         "[PluginLagWatcher] Failed to read a HandlerList; skipping broken list.", exception);
+                continue;
+            }
+            if (registered == null || registered.length == 0) {
+                continue;
+            }
+            for (RegisteredListener listener : registered) {
+                if (listener == null) {
+                    continue;
+                }
+                Plugin owner = listener.getPlugin();
+                if (owner == null || owner == plugin || !owner.isEnabled()) {
+                    continue;
+                }
+                String ownerName = owner.getName();
+                boolean timed = listener instanceof TimedRegisteredListener;
+                long totalTimeNanos = 0L;
+                boolean readFailed = false;
+                if (timed) {
+                    TimedRegisteredListener timedListener = (TimedRegisteredListener) listener;
+                    try {
+                        totalTimeNanos = timedListener.getTotalTime();
+                    } catch (RuntimeException | LinkageError exception) {
+                        readFailed = true;
+                        warnOnce("timed-listener-read",
+                                "[PluginLagWatcher] Failed to read TimedRegisteredListener total time.", exception);
+                        warnOnce("timed-listener-read-owner-" + ownerName,
+                                "[PluginLagWatcher] Timing data is unreadable for plugin '" + ownerName + "'.", null);
+                    }
+                }
+                samples.add(new ListenerTimingSample(
+                        listener, owner, ownerName, timed, totalTimeNanos, readFailed));
             }
         }
-        return snapshot;
+        return samples.toArray(new ListenerTimingSample[0]);
     }
 
-    private boolean inspectListenerSnapshot(Plugin[] plugins, RegisteredListener[][] snapshot, long nowNanos) {
+    private boolean inspectListenerSnapshot(PluginSnapshot[] plugins, ListenerTimingSample[] snapshot, long nowNanos) {
         lastListenerInventoryNanos = nowNanos;
         long generation = ++timedSweepGeneration;
         for (ListenerCounter counter : listenerCountScratch.values()) {
@@ -510,35 +538,32 @@ public final class PluginLagWatcherModule {
         int totalListeners = 0;
         int timedListeners = 0;
         boolean stayActive = true;
+        Set<Plugin> enabledPlugins = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (PluginSnapshot candidate : plugins) {
+            if (candidate != null && candidate.plugin() != plugin && candidate.enabled()) {
+                enabledPlugins.add(candidate.plugin());
+            }
+        }
 
         try {
             if (snapshot != null) {
-                for (RegisteredListener[] registered : snapshot) {
-                    if (registered == null || registered.length == 0) {
+                for (ListenerTimingSample sample : snapshot) {
+                    if (sample == null || sample.owner() == null || sample.owner() == plugin) {
                         continue;
                     }
-                    for (RegisteredListener listener : registered) {
-                        if (listener == null) {
-                            continue;
-                        }
-                        Plugin owner = listener.getPlugin();
-                        if (owner == null || owner == plugin || !owner.isEnabled()) {
-                            continue;
-                        }
-                        totalListeners++;
-                        ListenerCounter counter = listenerCountScratch.get(owner);
-                        if (counter == null) {
-                            counter = new ListenerCounter();
-                            listenerCountScratch.put(owner, counter);
-                        }
-                        counter.value++;
-                        if (listener instanceof TimedRegisteredListener timedListener) {
-                            timedListeners++;
-                            long delta = timedDelta(listener, timedListener, owner, generation);
-                            if (delta > 0L) {
-                                PluginMetrics ownerMetrics = ensureMetrics(owner);
-                                ownerMetrics.recordTimedListenerNanos(delta);
-                            }
+                    totalListeners++;
+                    ListenerCounter counter = listenerCountScratch.get(sample.owner());
+                    if (counter == null) {
+                        counter = new ListenerCounter();
+                        listenerCountScratch.put(sample.owner(), counter);
+                    }
+                    counter.value++;
+                    if (sample.timed()) {
+                        timedListeners++;
+                        long delta = timedDelta(sample, generation);
+                        if (delta > 0L) {
+                            PluginMetrics ownerMetrics = ensureMetrics(sample.owner(), sample.ownerName());
+                            ownerMetrics.recordTimedListenerNanos(delta);
                         }
                     }
                 }
@@ -553,14 +578,14 @@ public final class PluginLagWatcherModule {
         } finally {
             if (completePass) {
                 presentPluginNameScratch.clear();
-                for (Plugin candidate : plugins) {
-                    if (candidate == null || candidate == plugin) {
+                for (PluginSnapshot candidate : plugins) {
+                    if (candidate == null || candidate.plugin() == plugin) {
                         continue;
                     }
-                    presentPluginNameScratch.add(candidate.getName());
-                    PluginMetrics metrics = ensureMetrics(candidate);
-                    if (candidate.isEnabled()) {
-                        ListenerCounter counter = listenerCountScratch.get(candidate);
+                    presentPluginNameScratch.add(candidate.name());
+                    PluginMetrics metrics = ensureMetrics(candidate.plugin(), candidate.name());
+                    if (candidate.enabled()) {
+                        ListenerCounter counter = listenerCountScratch.get(candidate.plugin());
                         metrics.updateListenerCount(counter == null ? 0 : counter.value);
                     } else {
                         metrics.resetForDisabled();
@@ -568,20 +593,24 @@ public final class PluginLagWatcherModule {
                 }
                 metricsMap.keySet().removeIf(name -> !presentPluginNameScratch.contains(name));
                 lastAlertTimestamps.keySet().removeIf(key -> !presentPluginNameScratch.contains(key.pluginName()));
-                listenerCountScratch.keySet().removeIf(owner -> owner == null || !owner.isEnabled());
+                listenerCountScratch.keySet().removeIf(owner -> owner == null || !enabledPlugins.contains(owner));
                 stayActive = updateTimingsAvailability(totalListeners, timedListeners);
             } else {
-                lastTimedListenerNanos.keySet().removeIf(listener -> {
-                    Plugin owner = listener.getPlugin();
-                    return owner == null || !owner.isEnabled();
-                });
+                Set<RegisteredListener> seenListeners = Collections.newSetFromMap(new IdentityHashMap<>());
+                if (snapshot != null) {
+                    for (ListenerTimingSample sample : snapshot) {
+                        if (sample != null && enabledPlugins.contains(sample.owner())) {
+                            seenListeners.add(sample.listener());
+                        }
+                    }
+                }
+                lastTimedListenerNanos.keySet().removeIf(listener -> !seenListeners.contains(listener));
             }
         }
         return stayActive;
     }
 
-    private PluginMetrics ensureMetrics(Plugin owner) {
-        String name = owner.getName();
+    private PluginMetrics ensureMetrics(Plugin owner, String name) {
         PluginMetrics metrics = metricsMap.get(name);
         if (metrics == null || metrics.plugin != owner) {
             metrics = new PluginMetrics(owner);
@@ -590,34 +619,41 @@ public final class PluginLagWatcherModule {
         return metrics;
     }
 
-    private long timedDelta(RegisteredListener listener, TimedRegisteredListener timedListener,
-                            Plugin owner, long generation) {
-        long currentNanos;
-        try {
-            currentNanos = timedListener.getTotalTime();
-        } catch (RuntimeException | LinkageError exception) {
-            warnOnce("timed-listener-read",
-                    "[PluginLagWatcher] Failed to read TimedRegisteredListener total time.", exception);
-            warnOnce("timed-listener-read-owner-" + owner.getName(),
-                    "[PluginLagWatcher] Timing data is unreadable for plugin '" + owner.getName() + "'.", null);
+    private long timedDelta(ListenerTimingSample sample, long generation) {
+        if (sample.readFailed()) {
             return 0L;
         }
+        long currentNanos = sample.totalTimeNanos();
         if (currentNanos < 0L) {
             warnOnce("timed-listener-negative",
                     "[PluginLagWatcher] TimedRegisteredListener returned negative timing value; ignoring negative sample.", null);
             return 0L;
         }
-        TimedEntry entry = lastTimedListenerNanos.get(listener);
+        TimedEntry entry = lastTimedListenerNanos.get(sample.listener());
         if (entry == null) {
             entry = new TimedEntry(currentNanos, generation);
-            lastTimedListenerNanos.put(listener, entry);
+            lastTimedListenerNanos.put(sample.listener(), entry);
             return 0L;
         }
         long previousNanos = entry.lastNanos;
         entry.lastNanos = currentNanos;
         entry.lastSeenGeneration = generation;
+        return computeTimedDelta(previousNanos, currentNanos);
+    }
+
+    static long computeTimedDelta(long previousNanos, long currentNanos) {
+        if (currentNanos < 0L) {
+            return 0L;
+        }
         long delta = currentNanos >= previousNanos ? currentNanos - previousNanos : currentNanos;
         return delta > 0L ? delta : 0L;
+    }
+
+    record PluginSnapshot(Plugin plugin, String name, String version, boolean enabled) {
+    }
+
+    record ListenerTimingSample(RegisteredListener listener, Plugin owner, String ownerName,
+                                boolean timed, long totalTimeNanos, boolean readFailed) {
     }
 
     private boolean updateTimingsAvailability(int totalListeners, int timedListeners) {
@@ -661,18 +697,18 @@ public final class PluginLagWatcherModule {
         }
     }
 
-    private List<PendingAlert> appendAlertIfAllowed(List<PendingAlert> list, Plugin targetPlugin, String alertType,
-                                                    double msptImpact, double serverTps, double serverMspt,
-                                                    String reason, long nowNanos) {
+    private List<PendingAlert> appendAlertIfAllowed(List<PendingAlert> list, PluginSnapshot targetPlugin,
+                                                    String alertType, double msptImpact, double serverTps,
+                                                    double serverMspt, String reason, long nowNanos) {
         if ((!notifyConsole && !notifyOps)
                 || (list != null && list.size() >= MAX_ALERTS_PER_CYCLE)) {
             return list;
         }
-        String name = targetPlugin.getName();
+        String name = targetPlugin.name();
         if (!shouldAllowAlert(lastAlertTimestamps, name, alertType, nowNanos, alertCooldownNanos)) {
             return list;
         }
-        String version = safeVersion(targetPlugin);
+        String version = targetPlugin.version();
         String consoleMessage = notifyConsole
                 ? String.format(
                         Locale.ROOT,

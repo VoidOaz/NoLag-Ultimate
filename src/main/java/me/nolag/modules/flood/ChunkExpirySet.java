@@ -249,6 +249,10 @@ final class ChunkExpirySet {
             long baseFirstSeen = resolveFirstSeen(keys[slot], nowNanos);
             long cappedUntil = Math.min(untilNanos, baseFirstSeen + maxLifetimeNanos);
             if (cappedUntil - nowNanos <= 0L) {
+                baseFirstSeen = nowNanos;
+                cappedUntil = Math.min(untilNanos, nowNanos + maxLifetimeNanos);
+            }
+            if (cappedUntil - nowNanos <= 0L) {
                 removeAt(slot);
                 return;
             }
@@ -270,6 +274,10 @@ final class ChunkExpirySet {
         boolean wasExpired = !wasEmpty && (expiresAt[slot] - nowNanos <= 0L);
         long baseFirstSeen = resolveFirstSeen(chunkKey, nowNanos);
         long cappedUntil = Math.min(untilNanos, baseFirstSeen + maxLifetimeNanos);
+        if (cappedUntil - nowNanos <= 0L) {
+            baseFirstSeen = nowNanos;
+            cappedUntil = Math.min(untilNanos, nowNanos + maxLifetimeNanos);
+        }
         if (cappedUntil - nowNanos <= 0L) {
             if (!wasEmpty && wasExpired) {
                 removeAt(slot);

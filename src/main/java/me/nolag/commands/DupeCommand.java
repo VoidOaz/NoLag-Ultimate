@@ -65,11 +65,16 @@ public final class DupeCommand implements SubCommand {
             ctx.prefixed("&cUnknown dupe subcommand. Use: &f" + usage(ctx.label()));
             return;
         }
+        boolean folia = plugin.getSchedulerAdapter() != null && plugin.getSchedulerAdapter().isFolia();
+        String mountStatus = dupe.isMountInventoryProtectionActive()
+                ? (folia ? "&aEnabled (Region-guarded)" : "&aEnabled")
+                : "&cDisabled";
         Component message = Chat.separator()
                 .append(Component.newline())
                 .append(ctx.message("&6&lDupe Protection Guard"))
                 .append(Component.newline())
-                .append(ctx.message("&7Status: " + (dupe.isEnabled() ? "&aEnabled" : "&cDisabled")))
+                .append(ctx.message("&7Status: " + (dupe.isEnabled() ? "&aEnabled" : "&cDisabled")
+                        + " &8| &7Mount guard: " + mountStatus))
                 .append(Component.newline())
                 .append(ctx.message("&7Total blocked attempts: &e" + dupe.getTotalBlockedAttempts()))
                 .append(Component.newline())

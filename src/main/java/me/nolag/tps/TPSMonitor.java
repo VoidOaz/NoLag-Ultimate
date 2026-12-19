@@ -81,10 +81,7 @@ public final class TPSMonitor {
 
     private void loadConfiguration() {
         var cfg = plugin.getConfig();
-        double rawSpikeThreshold = cfg.getDouble("settings.lag-spike-overrun-ms",
-                cfg.getDouble("settings.lag-spike-threshold-ms", 150.0));
-        this.lagSpikeOverrunMs = Double.isFinite(rawSpikeThreshold) && rawSpikeThreshold > 0.0
-                ? Math.max(50.0, Math.min(60_000.0, rawSpikeThreshold)) : 0.0;
+        this.lagSpikeOverrunMs = 150.0D;
 
         double rawTpsThreshold = cfg.getDouble("settings.tps-threshold", 16.0D);
         this.tpsThreshold = Double.isFinite(rawTpsThreshold)
@@ -243,22 +240,25 @@ public final class TPSMonitor {
             SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
             boolean folia = scheduler != null && scheduler.isFolia();
             for (Player player : onlinePlayers) {
-                if (!player.isOnline() || (!player.isOp() && !player.hasPermission("nolag.admin"))) {
-                    continue;
-                }
                 if (folia) {
                     scheduler.runEntity(player, () -> {
-                        if (player.isOnline() && (player.isOp() || player.hasPermission("nolag.admin"))) {
+                        if (shouldSendLowTpsAlert(player.isOnline(), player.isOp(),
+                                player.hasPermission("nolag.admin"))) {
                             player.sendMessage(message);
                         }
                     });
-                } else {
+                } else if (shouldSendLowTpsAlert(player.isOnline(), player.isOp(),
+                        player.hasPermission("nolag.admin"))) {
                     player.sendMessage(message);
                 }
             }
         } catch (RuntimeException | LinkageError failure) {
             plugin.getLogger().warning("[NoLag] Low TPS warning could not be sent: " + failure);
         }
+    }
+
+    static boolean shouldSendLowTpsAlert(boolean online, boolean op, boolean hasAdminPermission) {
+        return online && (op || hasAdminPermission);
     }
 
     static long computeTickOverrunMillis(double intervalMillis) {

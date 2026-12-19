@@ -3,7 +3,6 @@ package me.nolag.config;
 import me.nolag.platform.SchedulerAdapter;
 import me.nolag.platform.SchedulerAdapter.TaskHandle;
 import org.bukkit.configuration.InvalidConfigurationException;
-import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 
 import java.io.File;
@@ -181,32 +180,6 @@ public final class ConfigIOStore {
         }
     }
 
-    public void backupConfigBeforeMigration(File dataFolder, String migrationTag, Logger logger) {
-        File configFile = new File(dataFolder, "config.yml");
-        if (!configFile.exists()) {
-            return;
-        }
-        File backupFile = new File(dataFolder, "config.yml." + migrationTag + ".bak");
-        if (backupFile.exists()) {
-            return;
-        }
-        synchronized (diskLock) {
-            if (backupFile.exists() || !configFile.exists()) {
-                return;
-            }
-            try {
-                Files.copy(configFile.toPath(), backupFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                if (logger != null) {
-                    logger.info("Backed up existing config.yml to " + backupFile.getName() + " before migrating.");
-                }
-            } catch (IOException exception) {
-                if (logger != null) {
-                    logger.warning("Could not back up config.yml before migration: " + exception.getMessage());
-                }
-            }
-        }
-    }
-
     public static String readStringWithCharsetFallback(Path path, Logger logger) throws IOException {
         byte[] bytes = Files.readAllBytes(path);
         try {
@@ -226,25 +199,6 @@ public final class ConfigIOStore {
                     .decode(ByteBuffer.wrap(bytes))
                     .toString();
         }
-    }
-
-    public static YamlConfiguration cloneWithDefaults(FileConfiguration source) {
-        YamlConfiguration copy = new YamlConfiguration();
-        if (source != null) {
-            try {
-                copy.loadFromString(source.saveToString());
-            } catch (InvalidConfigurationException ignored) {
-                for (String path : source.getKeys(true)) {
-                    if (!source.isConfigurationSection(path)) {
-                        copy.set(path, source.get(path));
-                    }
-                }
-            }
-            if (source.getDefaults() != null) {
-                copy.setDefaults(source.getDefaults());
-            }
-        }
-        return copy;
     }
 
     public static void writeConfigAtomically(Path target, String yamlContent) throws IOException {
@@ -295,7 +249,7 @@ public final class ConfigIOStore {
     }
 
     private void writeConfigString(File configFile, String yamlContent, long sequence, Logger logger) {
-        if (sequence < latestWrittenSaveSequence.get()) {
+        if (sequence <= latestWrittenSaveSequence.get()) {
             return;
         }
         Path target = configFile.toPath();
@@ -310,7 +264,7 @@ public final class ConfigIOStore {
             }
             Files.writeString(temporary, yamlContent, StandardCharsets.UTF_8);
             synchronized (diskLock) {
-                if (sequence < latestWrittenSaveSequence.get()) {
+                if (sequence <= latestWrittenSaveSequence.get()) {
                     return;
                 }
                 try {

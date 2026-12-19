@@ -4,7 +4,6 @@ import me.nolag.commands.Chat;
 import me.nolag.commands.NoLagCommand;
 import me.nolag.commands.WorldStatsCache;
 import me.nolag.config.ConfigIOStore;
-import me.nolag.config.ConfigMigrationService;
 import me.nolag.gui.DashboardGUI;
 import me.nolag.modules.anticheat.AntiCheatModule;
 import me.nolag.modules.antidupe.DupeProtectionModule;
@@ -186,28 +185,11 @@ public final class NoLag extends JavaPlugin {
 
         saveDefaultConfig();
         reloadConfigInternal();
-        boolean migratedInitial = false;
-        if (lastConfigLoadHealthy) {
-            synchronized (configMemoryLock) {
-                FileConfiguration current = getConfig();
-                YamlConfiguration workingCopy = ConfigIOStore.cloneWithDefaults(current);
-                migratedInitial = runConfigMigrations(workingCopy);
-                if (migratedInitial) {
-                    this.activeConfig = workingCopy;
-                }
-            }
-            if (migratedInitial) {
-                saveConfig();
-            }
-        } else {
-            getLogger().warning("Skipping config migrations and saving on startup because config.yml could not be parsed cleanly.");
+        if (!lastConfigLoadHealthy) {
+            getLogger().warning("Skipping config refresh on startup because config.yml could not be parsed cleanly.");
         }
         refreshMessageSettings();
-        final int cooldownCacheSize;
-        synchronized (configMemoryLock) {
-            cooldownCacheSize = getConfig().getInt("settings.command-cooldown-cache-size", 512);
-        }
-        me.nolag.commands.CommandCooldowns.configure(cooldownCacheSize);
+        me.nolag.commands.CommandCooldowns.configure(512);
 
         this.tpsMonitor = initModuleSafely("TPSMonitor", () -> {
             TPSMonitor monitor = new TPSMonitor(this);
@@ -438,15 +420,6 @@ public final class NoLag extends JavaPlugin {
         }
     }
 
-    private boolean runConfigMigrations(FileConfiguration config) {
-        return ConfigMigrationService.runAll(config, getLogger(),
-                tag -> configStore.backupConfigBeforeMigration(getDataFolder(), tag, getLogger()));
-    }
-
-    static boolean migrateAntiCheatSettings(FileConfiguration config) {
-        return ConfigMigrationService.migrateAntiCheatSettings(config);
-    }
-
     @Override
     public void onDisable() {
         boolean wasStarted = this.startupCompleted;
@@ -567,13 +540,7 @@ public final class NoLag extends JavaPlugin {
 
     @Override
     public void saveConfig() {
-        final String yamlContent;
-        final long sequence;
-        synchronized (configMemoryLock) {
-            yamlContent = getConfig().saveToString();
-            sequence = configStore.nextSaveSequence();
-        }
-        configStore.saveSync(new File(getDataFolder(), "config.yml"), yamlContent, sequence, getLogger());
+        saveConfigAsync();
     }
 
     @Override
@@ -707,28 +674,13 @@ public final class NoLag extends JavaPlugin {
                     try {
                         synchronized (reloadApplyMonitor) {
                             if (isEnabled() && !shuttingDown && acquired.equals(reloadLock.get())) {
-                                String migratedYaml = null;
-                                long migratedSeq = 0L;
                                 synchronized (configMemoryLock) {
                                     if (defaultConfig != null) {
                                         parsedConfig.setDefaults(defaultConfig);
                                     }
-                                    if (runConfigMigrations(parsedConfig)) {
-                                        migratedYaml = parsedConfig.saveToString();
-                                        migratedSeq = configStore.nextSaveSequence();
-                                    }
                                     this.activeConfig = parsedConfig;
                                     this.lastConfigLoadHealthy = true;
                                     refreshMessageSettingsUnsafe(parsedConfig);
-                                }
-                                if (migratedYaml != null) {
-                                    configStore.dispatchWrite(
-                                            configFile,
-                                            migratedYaml,
-                                            migratedSeq,
-                                            schedulerAdapter,
-                                            !shuttingDown && isEnabled(),
-                                            getLogger());
                                 }
                                 applyReloadedModules();
                                 succeeded = true;
@@ -846,28 +798,13 @@ public final class NoLag extends JavaPlugin {
                     return;
                 }
                 YamlConfiguration defaultConfig = configStore.loadEmbeddedDefaults(() -> getResource("config.yml"), getLogger());
-                String migratedYaml = null;
-                long migratedSeq = 0L;
                 synchronized (configMemoryLock) {
                     if (defaultConfig != null) {
                         parsedConfig.setDefaults(defaultConfig);
                     }
-                    if (runConfigMigrations(parsedConfig)) {
-                        migratedYaml = parsedConfig.saveToString();
-                        migratedSeq = configStore.nextSaveSequence();
-                    }
                     this.activeConfig = parsedConfig;
                     this.lastConfigLoadHealthy = true;
                     refreshMessageSettingsUnsafe(parsedConfig);
-                }
-                if (migratedYaml != null) {
-                    configStore.dispatchWrite(
-                            configFile,
-                            migratedYaml,
-                            migratedSeq,
-                            schedulerAdapter,
-                            !shuttingDown && isEnabled(),
-                            getLogger());
                 }
                 applyReloadedModules();
             }
@@ -889,11 +826,7 @@ public final class NoLag extends JavaPlugin {
         refreshMessageSettings();
         ModuleStatusRegistry.invalidateCache();
         syncMetricsWithConfig();
-        final int cooldownCacheSize;
-        synchronized (configMemoryLock) {
-            cooldownCacheSize = getConfig().getInt("settings.command-cooldown-cache-size", 512);
-        }
-        me.nolag.commands.CommandCooldowns.configure(cooldownCacheSize);
+        me.nolag.commands.CommandCooldowns.configure(512);
         if (tpsMonitor != null) {
             reloadModuleSafely("TPSMonitor", tpsMonitor::reload);
         }
@@ -1054,13 +987,13 @@ public final class NoLag extends JavaPlugin {
         if (physicsModule != null) {
             steps.add(new TrimStep("PhysicsOptimization", physicsModule::trimCaches));
         }
-        if (armorStandModule != null) {
-            steps.add(new TrimStep("ArmorStand", armorStandModule::trimCaches));
-        }
-        if (chunkModule != null) {
-            steps.add(new TrimStep("ChunkOptimization", chunkModule::trimCaches));
-        }
         if (schedulerAdapter == null || !schedulerAdapter.isFolia()) {
+            if (armorStandModule != null) {
+                steps.add(new TrimStep("ArmorStand", armorStandModule::trimCaches));
+            }
+            if (chunkModule != null) {
+                steps.add(new TrimStep("ChunkOptimization", chunkModule::trimCaches));
+            }
             if (fluidFloodModule != null) {
                 steps.add(new TrimStep("FluidFloodProtection", fluidFloodModule::trimCaches));
             }

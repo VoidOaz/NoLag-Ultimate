@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Predicate;
@@ -53,6 +54,9 @@ public final class EntityCullingModule implements Listener {
     private static final long MAX_GLOBAL_TICK_NANOS = 2_000_000L;
     private static final long TOGGLE_COOLDOWN_NANOS = 750_000_000L;
     private static final long TOGGLE_PRUNE_INTERVAL_NANOS = 5_000_000_000L;
+    static final int MAX_RESTORE_FAILURES = 5;
+    static final long RESTORE_RETRY_BASE_NANOS = TOGGLE_COOLDOWN_NANOS;
+    static final long RESTORE_RETRY_MAX_BACKOFF_NANOS = 12_000_000_000L;
     private static final int FAILURE_IMMEDIATE_LOGS = 3;
     private static final long FAILURE_LOG_COOLDOWN_NANOS = 30_000_000_000L;
     private static final long CAP_WARNING_COOLDOWN_NANOS = 60_000_000_000L;
@@ -67,6 +71,7 @@ public final class EntityCullingModule implements Listener {
     private final Map<UUID, Set<UUID>> playersByHiddenEntity = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, Long>> pendingShowOnReload = new ConcurrentHashMap<>();
     private final Map<UUID, Map<UUID, Long>> toggleTimestampsByPlayer = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<UUID, RestoreFailureState>> restoreFailuresByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, PlayerScanCursor> inspectionCursors = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> restoreOffsets = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> tickExclusionCache = new HashMap<>();
@@ -86,6 +91,7 @@ public final class EntityCullingModule implements Listener {
     private final LongAdder showFailures = new LongAdder();
     private final LongAdder hideFailures = new LongAdder();
     private final LongAdder hiddenCapHits = new LongAdder();
+    private final AtomicBoolean foliaWarningLogged = new AtomicBoolean(false);
     private final AtomicLong lastFailureLogNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong lastCapWarningNanos = new AtomicLong(Long.MIN_VALUE);
     private volatile long lastTogglePrune;
@@ -117,13 +123,18 @@ public final class EntityCullingModule implements Listener {
         maxDistance = finiteClamp(config.getDouble("features.entity-culling.max-distance", 48.0),
                 48.0, 8.0, 128.0);
         maxDistanceSquared = maxDistance * maxDistance;
-        safetyDistance = finiteClamp(config.getDouble("features.entity-culling.safety-distance", 8.0),
-                8.0, 2.0, maxDistance);
+        safetyDistance = Math.min(8.0D, maxDistance);
         safetyDistanceSquared = safetyDistance * safetyDistance;
-        fovDotThreshold = finiteClamp(config.getDouble("features.entity-culling.fov-dot-threshold", 0.15),
-                0.15, -1.0, 1.0);
-        tickInterval = Math.max(2, Math.min(100,
-                config.getInt("features.entity-culling.tick-interval", 5)));
+        fovDotThreshold = 0.15D;
+        tickInterval = 5;
+        warnIfSuppressedOnFolia();
+    }
+
+    private void warnIfSuppressedOnFolia() {
+        if (enabled && folia && foliaWarningLogged.compareAndSet(false, true)) {
+            plugin.getLogger().warning("[EntityCulling] features.entity-culling.enabled is true, "
+                    + "but Entity Culling is disabled on Folia because cross-chunk entity scanning is not region-safe.");
+        }
     }
 
     public synchronized void startTask() {
@@ -133,6 +144,7 @@ public final class EntityCullingModule implements Listener {
         }
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
         if (!enabled || folia || scheduler == null) {
+            warnIfSuppressedOnFolia();
             restoreAndClearSafely();
             return;
         }
@@ -169,6 +181,7 @@ public final class EntityCullingModule implements Listener {
             }
             playersByHiddenEntity.clear();
             toggleTimestampsByPlayer.clear();
+            restoreFailuresByPlayer.clear();
             inspectionCursors.clear();
             restoreOffsets.clear();
             tickChunkCache.clear();
@@ -202,6 +215,7 @@ public final class EntityCullingModule implements Listener {
         inspectionCursors.clear();
         restoreOffsets.clear();
         toggleTimestampsByPlayer.clear();
+        restoreFailuresByPlayer.clear();
         tickChunkCache.clear();
         tickExclusionCache.clear();
         tickPlayersBuffer.clear();
@@ -475,6 +489,7 @@ public final class EntityCullingModule implements Listener {
                     removeReverseWatcher(entityId, playerId);
                     markPendingShowOnReload(entityId, playerId);
                     clearToggleTimestamp(playerId, entityId);
+                    clearRestoreFailure(playerId, entityId);
                 }
                 continue;
             }
@@ -562,6 +577,44 @@ public final class EntityCullingModule implements Listener {
                 || nowNanos - lastTransitionNanos >= cooldownNanos;
     }
 
+    static long computeRestoreBackoffNanos(int consecutiveFailures, long baseNanos, long maxBackoffNanos) {
+        if (consecutiveFailures <= 0) {
+            return 0L;
+        }
+        int shift = Math.min(10, consecutiveFailures - 1);
+        long shifted = baseNanos > (Long.MAX_VALUE >> shift)
+                ? maxBackoffNanos
+                : (baseNanos << shift);
+        return Math.min(maxBackoffNanos, Math.max(baseNanos, shifted));
+    }
+
+    static boolean isRestoreRetryReady(long nextRetryNanos, long nowNanos) {
+        return nextRetryNanos == Long.MIN_VALUE
+                || (nowNanos - nextRetryNanos) >= 0L;
+    }
+
+    static RestoreAttemptDecision evaluateRestoreFailure(int previousFailures,
+                                                       long nowNanos,
+                                                       int maxFailures,
+                                                       long baseNanos,
+                                                       long maxBackoffNanos) {
+        int nextCount = Math.max(1, previousFailures + 1);
+        if (nextCount >= maxFailures) {
+            return new RestoreAttemptDecision(true, null);
+        }
+        long backoffNanos = computeRestoreBackoffNanos(nextCount, baseNanos, maxBackoffNanos);
+        return new RestoreAttemptDecision(false, new RestoreFailureState(nextCount, nowNanos + backoffNanos));
+    }
+
+    private boolean isRestoreRetryReadyFor(UUID playerId, UUID entityId, long now) {
+        Map<UUID, RestoreFailureState> perPlayer = restoreFailuresByPlayer.get(playerId);
+        if (perPlayer == null) {
+            return true;
+        }
+        RestoreFailureState state = perPlayer.get(entityId);
+        return state == null || isRestoreRetryReady(state.nextRetryNanos(), now);
+    }
+
     private boolean isToggleCooldownElapsed(UUID playerId, UUID entityId, long now) {
         Map<UUID, Long> perPlayer = toggleTimestampsByPlayer.get(playerId);
         if (perPlayer == null) {
@@ -582,19 +635,34 @@ public final class EntityCullingModule implements Listener {
         }
         lastTogglePrune = now;
         prunePendingShowOnReload(now);
-        if (toggleTimestampsByPlayer.isEmpty()) {
-            return;
+        if (!toggleTimestampsByPlayer.isEmpty()) {
+            long staleCutoff = TOGGLE_COOLDOWN_NANOS * 2L;
+            toggleTimestampsByPlayer.entrySet().removeIf(entry -> {
+                entry.getValue().entrySet().removeIf(ts -> now >= ts.getValue()
+                        && now - ts.getValue() > staleCutoff);
+                return entry.getValue().isEmpty();
+            });
         }
-        long staleCutoff = TOGGLE_COOLDOWN_NANOS * 2L;
-        toggleTimestampsByPlayer.entrySet().removeIf(entry -> {
-            entry.getValue().entrySet().removeIf(ts -> now >= ts.getValue()
-                    && now - ts.getValue() > staleCutoff);
-            return entry.getValue().isEmpty();
-        });
+        if (!restoreFailuresByPlayer.isEmpty()) {
+            long failureStaleCutoff = RESTORE_RETRY_MAX_BACKOFF_NANOS * 2L;
+            restoreFailuresByPlayer.entrySet().removeIf(entry -> {
+                entry.getValue().entrySet().removeIf(st -> st.getValue() == null
+                        || (now >= st.getValue().nextRetryNanos()
+                        && now - st.getValue().nextRetryNanos() > failureStaleCutoff));
+                return entry.getValue().isEmpty();
+            });
+        }
     }
 
     private void clearToggleTimestamp(UUID playerId, UUID entityId) {
         toggleTimestampsByPlayer.computeIfPresent(playerId, (ignored, map) -> {
+            map.remove(entityId);
+            return map.isEmpty() ? null : map;
+        });
+    }
+
+    private void clearRestoreFailure(UUID playerId, UUID entityId) {
+        restoreFailuresByPlayer.computeIfPresent(playerId, (ignored, map) -> {
             map.remove(entityId);
             return map.isEmpty() ? null : map;
         });
@@ -652,6 +720,7 @@ public final class EntityCullingModule implements Listener {
             return;
         }
         clearPendingShowOnReload(entityId, playerId);
+        clearRestoreFailure(playerId, entityId);
         playersByHiddenEntity.computeIfAbsent(entityId, ignored -> ConcurrentHashMap.newKeySet()).add(playerId);
         try {
             player.hideEntity(plugin, entity);
@@ -667,21 +736,50 @@ public final class EntityCullingModule implements Listener {
     }
 
     private boolean restoreForPlayer(Player player, Entity entity, UUID entityId, Set<UUID> hidden, long now) {
+        return restoreForPlayer(player, entity, entityId, hidden, now, true);
+    }
+
+    private boolean restoreForPlayer(Player player,
+                                     Entity entity,
+                                     UUID entityId,
+                                     Set<UUID> hidden,
+                                     long now,
+                                     boolean respectBackoff) {
         UUID playerId = player.getUniqueId();
-        clearPendingShowOnReload(entityId, playerId);
         if (!hidden.contains(entityId)) {
+            clearPendingShowOnReload(entityId, playerId);
+            clearRestoreFailure(playerId, entityId);
             return false;
         }
+        if (respectBackoff && !isRestoreRetryReadyFor(playerId, entityId, now)) {
+            return false;
+        }
+        clearPendingShowOnReload(entityId, playerId);
         try {
             player.showEntity(plugin, entity);
         } catch (RuntimeException | LinkageError failure) {
-            recordToggleTimestamp(playerId, entityId, now);
             showFailures.increment();
             noteFailure("show", entityId, failure, showFailures.sum());
+            Map<UUID, RestoreFailureState> perPlayer = restoreFailuresByPlayer.computeIfAbsent(
+                    playerId, ignored -> new ConcurrentHashMap<>());
+            RestoreFailureState prevState = perPlayer.get(entityId);
+            int prevCount = prevState != null ? prevState.consecutiveFailures() : 0;
+            RestoreAttemptDecision decision = evaluateRestoreFailure(
+                    prevCount, now, MAX_RESTORE_FAILURES,
+                    RESTORE_RETRY_BASE_NANOS, RESTORE_RETRY_MAX_BACKOFF_NANOS);
+            if (!respectBackoff || decision.dropTracking()) {
+                hidden.remove(entityId);
+                removeReverseWatcher(entityId, playerId);
+                clearRestoreFailure(playerId, entityId);
+            } else {
+                perPlayer.put(entityId, decision.nextState());
+            }
+            recordToggleTimestamp(playerId, entityId, now);
             return false;
         }
         boolean removed = hidden.remove(entityId);
         removeReverseWatcher(entityId, playerId);
+        clearRestoreFailure(playerId, entityId);
         recordToggleTimestamp(playerId, entityId, now);
         return removed;
     }
@@ -714,16 +812,17 @@ public final class EntityCullingModule implements Listener {
     }
 
     private void restoreForPlayer(Player player) {
-        restoreForPlayer(player, player.getWorld());
+        restoreForPlayer(player, player.getWorld(), true);
     }
 
-    private void restoreForPlayer(Player player, World world) {
+    private void restoreForPlayer(Player player, World world, boolean respectBackoff) {
         UUID playerId = player.getUniqueId();
         Set<UUID> hidden = hiddenEntitiesByPlayer.get(playerId);
         inspectionCursors.remove(playerId);
         restoreOffsets.remove(playerId);
         if (hidden == null) {
             toggleTimestampsByPlayer.remove(playerId);
+            restoreFailuresByPlayer.remove(playerId);
             return;
         }
         long now = System.nanoTime();
@@ -737,10 +836,11 @@ public final class EntityCullingModule implements Listener {
                     removeReverseWatcher(entityId, playerId);
                     markPendingShowOnReload(entityId, playerId);
                     clearToggleTimestamp(playerId, entityId);
+                    clearRestoreFailure(playerId, entityId);
                 }
                 continue;
             }
-            restoreForPlayer(player, entity, entityId, hidden, now);
+            restoreForPlayer(player, entity, entityId, hidden, now, respectBackoff);
         }
         removeEmptyPlayerState(playerId, hidden);
     }
@@ -749,7 +849,7 @@ public final class EntityCullingModule implements Listener {
         for (UUID playerId : Set.copyOf(hiddenEntitiesByPlayer.keySet())) {
             Player player = Bukkit.getPlayer(playerId);
             if (player != null && player.isOnline()) {
-                restoreForPlayer(player);
+                restoreForPlayer(player, player.getWorld(), false);
             } else {
                 clearPlayerHiddenState(playerId);
                 inspectionCursors.remove(playerId);
@@ -758,6 +858,7 @@ public final class EntityCullingModule implements Listener {
         }
         playersByHiddenEntity.clear();
         toggleTimestampsByPlayer.clear();
+        restoreFailuresByPlayer.clear();
     }
 
     private void removeReverseWatcher(UUID entityId, UUID playerId) {
@@ -815,6 +916,7 @@ public final class EntityCullingModule implements Listener {
 
     private void clearPlayerHiddenState(UUID playerId) {
         toggleTimestampsByPlayer.remove(playerId);
+        restoreFailuresByPlayer.remove(playerId);
         clearPlayerPendingShow(playerId);
         Set<UUID> removed = hiddenEntitiesByPlayer.remove(playerId);
         if (removed != null) {
@@ -848,8 +950,9 @@ public final class EntityCullingModule implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onPlayerChangedWorld(PlayerChangedWorldEvent event) {
         Player player = event.getPlayer();
-        restoreForPlayer(player, event.getFrom());
+        restoreForPlayer(player, event.getFrom(), false);
         toggleTimestampsByPlayer.remove(player.getUniqueId());
+        restoreFailuresByPlayer.remove(player.getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -990,6 +1093,7 @@ public final class EntityCullingModule implements Listener {
         }
         for (UUID playerId : watchers) {
             clearToggleTimestamp(playerId, entityId);
+            clearRestoreFailure(playerId, entityId);
             Set<UUID> hidden = hiddenEntitiesByPlayer.get(playerId);
             if (hidden == null || !hidden.remove(entityId)) {
                 continue;
@@ -1014,7 +1118,8 @@ public final class EntityCullingModule implements Listener {
         }
         int before = hiddenEntitiesByPlayer.size() + playersByHiddenEntity.size()
                 + pendingShowOnReload.size() + inspectionCursors.size()
-                + toggleTimestampsByPlayer.size() + restoreOffsets.size();
+                + toggleTimestampsByPlayer.size() + restoreFailuresByPlayer.size()
+                + restoreOffsets.size();
         if (!enabled) {
             restoreAllEntities();
         }
@@ -1044,11 +1149,22 @@ public final class EntityCullingModule implements Listener {
                     now >= ts.getValue() && now - ts.getValue() > staleCutoffNanos);
             return entry.getValue().isEmpty();
         });
+        long failureStaleCutoff = RESTORE_RETRY_MAX_BACKOFF_NANOS * 2L;
+        restoreFailuresByPlayer.entrySet().removeIf(entry -> {
+            if (Bukkit.getPlayer(entry.getKey()) == null) {
+                return true;
+            }
+            entry.getValue().entrySet().removeIf(st -> st.getValue() == null
+                    || (now >= st.getValue().nextRetryNanos()
+                    && now - st.getValue().nextRetryNanos() > failureStaleCutoff));
+            return entry.getValue().isEmpty();
+        });
         inspectionCursors.keySet().removeIf(playerId -> Bukkit.getPlayer(playerId) == null);
         restoreOffsets.keySet().removeIf(playerId -> Bukkit.getPlayer(playerId) == null);
         int after = hiddenEntitiesByPlayer.size() + playersByHiddenEntity.size()
                 + pendingShowOnReload.size() + inspectionCursors.size()
-                + toggleTimestampsByPlayer.size() + restoreOffsets.size();
+                + toggleTimestampsByPlayer.size() + restoreFailuresByPlayer.size()
+                + restoreOffsets.size();
         return Math.max(0, before - after);
     }
 
@@ -1079,5 +1195,11 @@ public final class EntityCullingModule implements Listener {
         private int chunkIndex;
         private int entityIndex;
         private UUID lastEntityId;
+    }
+
+    record RestoreFailureState(int consecutiveFailures, long nextRetryNanos) {
+    }
+
+    record RestoreAttemptDecision(boolean dropTracking, RestoreFailureState nextState) {
     }
 }

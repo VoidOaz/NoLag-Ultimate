@@ -123,8 +123,7 @@ public final class MobStackerModule implements Listener {
         minMobsToStack = clampInt(config.getInt("features.mob-stacker.min-mobs-to-stack", 8), 2, maxStackSize);
         radius = clampDouble(config.getDouble("features.mob-stacker.radius", 5.0D), 5.0D, 1.0D, 32.0D);
         checkIntervalMinutes = clampInt(config.getInt("features.mob-stacker.check-interval", 3), 1, 60);
-        double budgetMs = clampDouble(config.getDouble("features.mob-stacker.slice-budget-ms", 1.0D), 1.0D, 0.25D, 4.0D);
-        sliceBudgetNanos = Math.max(250_000L, Math.round(budgetMs * 1_000_000.0D));
+        sliceBudgetNanos = 1_000_000L;
     }
 
     public synchronized void startTask() {
@@ -474,7 +473,8 @@ public final class MobStackerModule implements Listener {
     public void onPlayerInteractEntity(PlayerInteractEntityEvent event) {
         if (!enabled || !(event.getRightClicked() instanceof LivingEntity entity)
                 || entity instanceof Player || entity instanceof ArmorStand
-                || entity instanceof Boss || entity instanceof NPC) {
+                || entity instanceof Boss || entity instanceof NPC
+                || isExcludedComplexMobType(entity.getType())) {
             return;
         }
         Player player = event.getPlayer();
@@ -496,31 +496,25 @@ public final class MobStackerModule implements Listener {
         }
 
         int stackAmount = getStackAmount(entity);
-        PersistentDataContainer pdc = entity.getPersistentDataContainer();
-        if (stackAmount <= 1 && Objects.equals(entity.customName(), tagName)) {
-            if (!pdc.has(stackExemptKey, PersistentDataType.BYTE)) {
-                applyStackExemptAndName(entity, tagName);
-            }
+        if (stackAmount <= 1) {
             return;
         }
 
+        PersistentDataContainer pdc = entity.getPersistentDataContainer();
         event.setCancelled(true);
 
-        if (stackAmount > 1) {
-            int remaining = MobStackAmount.normalize(stackAmount - 1);
-            Location loc = entity.getLocation();
-            String originalName = pdc.get(originalNameKey, PersistentDataType.STRING);
-            boolean originalVisible = pdc.getOrDefault(originalNameVisibleKey, PersistentDataType.BYTE, (byte) 0) == 1;
-            MobSnapshot splitSnapshot = createSnapshot(entity, originalName, originalVisible);
-            applyStackExemptAndName(entity, tagName);
-            entity.setRemoveWhenFarAway(false);
-            consumeNameTag(player, hand, used);
-            spawnSplitReplacement(entity, loc, remaining, splitSnapshot);
-        } else {
-            applyStackExemptAndName(entity, tagName);
-            entity.setRemoveWhenFarAway(false);
-            consumeNameTag(player, hand, used);
+        int remaining = MobStackAmount.normalize(stackAmount - 1);
+        Location loc = entity.getLocation();
+        String originalName = pdc.get(originalNameKey, PersistentDataType.STRING);
+        boolean originalVisible = pdc.getOrDefault(originalNameVisibleKey, PersistentDataType.BYTE, (byte) 0) == 1;
+        MobSnapshot splitSnapshot = createSnapshot(entity, originalName, originalVisible);
+        if (!shouldApplyNametagSplitChanges(
+                spawnSplitReplacement(entity, loc, remaining, splitSnapshot, false))) {
+            return;
         }
+        applyStackExemptAndName(entity, tagName);
+        entity.setRemoveWhenFarAway(false);
+        consumeNameTag(player, hand, used);
     }
 
     private static void consumeNameTag(Player player, EquipmentSlot hand, ItemStack used) {
@@ -559,23 +553,56 @@ public final class MobStackerModule implements Listener {
         pdc.remove(stackAmountKey);
         MobSnapshot snapshot = createSnapshot(dead, originalName, originalVisible);
         Location spawnLoc = dead.getLocation();
-        spawnSplitReplacement(dead, spawnLoc, remaining, snapshot);
+        spawnSplitReplacement(dead, spawnLoc, remaining, snapshot, true);
     }
 
-    private void spawnSplitReplacement(LivingEntity source, Location loc, int remaining, MobSnapshot snapshot) {
+    private boolean spawnSplitReplacement(LivingEntity source, Location loc, int remaining,
+                                          MobSnapshot snapshot, boolean compensateOnFailure) {
         if (loc.getWorld() == null || remaining < 1) {
-            return;
+            return false;
         }
         World world = loc.getWorld();
         EntityType type = source.getType();
         Class<? extends Entity> entityClass = type.getEntityClass();
         if (entityClass == null) {
-            return;
+            plugin.getLogger().warning("[MobStacker] Cannot spawn split replacement for " + type
+                    + " (remaining=" + remaining + "): entity class is unavailable.");
+            if (compensateOnFailure) {
+                compensateFailedSplit(source, loc, remaining, snapshot);
+            }
+            return false;
         }
-        Entity spawned = world.spawn(loc, entityClass, CreatureSpawnEvent.SpawnReason.CUSTOM, created -> { });
+        Entity spawned;
+        try {
+            spawned = world.spawn(loc, entityClass, CreatureSpawnEvent.SpawnReason.CUSTOM, created -> { });
+        } catch (RuntimeException ex) {
+            plugin.getLogger().warning("[MobStacker] Split spawn threw for " + type
+                    + " (remaining=" + remaining + ") at " + formatLocation(loc) + ": " + ex.getMessage());
+            if (compensateOnFailure) {
+                compensateFailedSplit(source, loc, remaining, snapshot);
+            }
+            return false;
+        }
+        if (spawned == null || !spawned.isValid() || spawned.isDead()) {
+            plugin.getLogger().warning("[MobStacker] Split spawn failed for " + type
+                    + " (remaining=" + remaining + ") at " + formatLocation(loc) + ".");
+            if (spawned != null) {
+                spawned.remove();
+            }
+            if (compensateOnFailure) {
+                compensateFailedSplit(source, loc, remaining, snapshot);
+            }
+            return false;
+        }
         if (!(spawned instanceof LivingEntity replacement)) {
+            plugin.getLogger().warning("[MobStacker] Split spawn returned non-living entity "
+                    + spawned.getType() + " for " + type + " (remaining=" + remaining + ") at "
+                    + formatLocation(loc) + ".");
             spawned.remove();
-            return;
+            if (compensateOnFailure) {
+                compensateFailedSplit(source, loc, remaining, snapshot);
+            }
+            return false;
         }
 
         if (!replacement.getPassengers().isEmpty()) {
@@ -597,6 +624,57 @@ public final class MobStackerModule implements Listener {
         } else {
             clearStackMetadata(replacement);
         }
+        return true;
+    }
+
+    private void compensateFailedSplit(LivingEntity source, Location loc, int remaining, MobSnapshot snapshot) {
+        World world = loc.getWorld();
+        if (world == null || remaining < 1) {
+            return;
+        }
+        int unplaced = remaining;
+        double searchRadius = Math.max(4.0D, radius);
+        for (Entity nearby : world.getNearbyEntities(loc, searchRadius, searchRadius, searchRadius)) {
+            if (!(nearby instanceof LivingEntity candidate) || candidate.equals(source)) {
+                continue;
+            }
+            if (!isStackCandidate(candidate) || !canStackTogether(source, snapshot.originalName, candidate)) {
+                continue;
+            }
+            int currentAmount = getStackAmount(candidate);
+            int transfer = computeCompensationTransfer(unplaced, currentAmount, maxStackSize);
+            if (transfer <= 0) {
+                continue;
+            }
+            captureOriginalNameIfAbsent(candidate);
+            applyStackMetadata(candidate, currentAmount + transfer);
+            unplaced -= transfer;
+            if (unplaced <= 0) {
+                return;
+            }
+        }
+        if (unplaced > 0) {
+            plugin.getLogger().warning("[MobStacker] Could not preserve " + unplaced + " remaining "
+                    + source.getType() + " stack member(s) after split spawn failed at " + formatLocation(loc) + ".");
+        }
+    }
+
+    static int computeCompensationTransfer(int remaining, int currentTargetAmount, int maxStackSize) {
+        if (remaining <= 0 || maxStackSize <= currentTargetAmount) {
+            return 0;
+        }
+        return Math.min(remaining, maxStackSize - currentTargetAmount);
+    }
+
+    static boolean shouldApplyNametagSplitChanges(boolean replacementSpawned) {
+        return replacementSpawned;
+    }
+
+    private static String formatLocation(Location loc) {
+        if (loc == null || loc.getWorld() == null) {
+            return "unknown";
+        }
+        return loc.getWorld().getName() + "(" + loc.getBlockX() + "," + loc.getBlockY() + "," + loc.getBlockZ() + ")";
     }
 
     private void applyStackExemptAndName(LivingEntity entity, Component customName) {

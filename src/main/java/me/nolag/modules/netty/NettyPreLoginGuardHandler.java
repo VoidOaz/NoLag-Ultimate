@@ -35,7 +35,10 @@ final class NettyPreLoginGuardHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        if (msg == null || !module.isEnabled() || !module.isEarlyStageProtectionEnabled()) {
+        if (msg == null) {
+            return;
+        }
+        if (!module.isEnabled() || !module.isEarlyStageProtectionEnabled()) {
             ctx.fireChannelRead(msg);
             return;
         }

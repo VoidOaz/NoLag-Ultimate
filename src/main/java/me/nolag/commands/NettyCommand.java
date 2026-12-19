@@ -106,13 +106,13 @@ public final class NettyCommand implements SubCommand {
     private void executeNettyAction(CommandContext ctx, Runnable action, Component successMessage) {
         try {
             action.run();
-            ctx.send(successMessage);
+            ctx.sendSafe(successMessage);
         } catch (RuntimeException | LinkageError exception) {
             plugin.getLogger().log(Level.WARNING, "Netty command action failed", exception);
             String reason = exception.getMessage() == null || exception.getMessage().isBlank()
                     ? exception.getClass().getSimpleName()
                     : exception.getMessage();
-            ctx.prefixed("&cNetty action failed: " + reason);
+            ctx.sendSafe(ctx.prefixedMessage("&cNetty action failed: ").append(Component.text(reason)));
         }
     }
 

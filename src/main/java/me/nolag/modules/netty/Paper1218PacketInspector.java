@@ -33,6 +33,7 @@ final class Paper1218PacketInspector {
     private static final MethodHandles.Lookup PRIVATE_CALLER_LOOKUP = MethodHandles.lookup();
     private static final Object[] EMPTY_ARGS = new Object[0];
     private static final Set<Class<?>> LOGGED_UNSUPPORTED_MOVEMENT_CLASSES = ConcurrentHashMap.newKeySet();
+    private static final ThreadLocal<InspectionBudget> INSPECTION_BUDGET = ThreadLocal.withInitial(InspectionBudget::new);
     private static final MethodType OBJECT_TO_DOUBLE = MethodType.methodType(double.class, Object.class);
     private static final MethodType OBJECT_TO_FLOAT = MethodType.methodType(float.class, Object.class);
     private static final MethodType OBJECT_TO_BOOLEAN = MethodType.methodType(boolean.class, Object.class);
@@ -142,20 +143,23 @@ final class Paper1218PacketInspector {
             if (!movement) return MovementAccessors.NOT_MOVEMENT;
             try {
                 MethodHandle yaw = numericGetter(type, base, float.class,
-                        new String[]{"getYRot", "yRot", "getYaw"}, new String[]{"yRot", "d", "yaw"});
+                        new String[]{"getYRot", "yRot", "getYaw"}, new String[]{"yRot", "yaw"});
                 MethodHandle pitch = numericGetter(type, base, float.class,
-                        new String[]{"getXRot", "xRot", "getPitch"}, new String[]{"xRot", "e", "pitch"});
+                        new String[]{"getXRot", "xRot", "getPitch"}, new String[]{"xRot", "pitch"});
                 MethodHandle x = numericGetter(type, base, double.class,
-                        new String[]{"getX", "x"}, new String[]{"x", "a"});
+                        new String[]{"getX", "x"}, new String[]{"x"});
                 MethodHandle y = numericGetter(type, base, double.class,
-                        new String[]{"getY", "y"}, new String[]{"y", "b"});
+                        new String[]{"getY", "y"}, new String[]{"y"});
                 MethodHandle z = numericGetter(type, base, double.class,
-                        new String[]{"getZ", "z"}, new String[]{"z", "c"});
+                        new String[]{"getZ", "z"}, new String[]{"z"});
                 if (x != null && y != null && z != null) {
                     MethodHandle hasPosition = vehicle ? null : booleanGetter(base,
-                            new String[]{"hasPosition", "hasPos"}, new String[]{"hasPos", "g"});
+                            new String[]{"hasPosition", "hasPos"}, new String[]{"hasPos"});
                     MethodHandle hasRotation = vehicle ? null : booleanGetter(base,
-                            new String[]{"hasRotation", "hasLook"}, new String[]{"hasRot", "h"});
+                            new String[]{"hasRotation", "hasLook"}, new String[]{"hasRot"});
+                    if (!vehicle && (hasPosition == null || hasRotation == null)) {
+                        return MovementAccessors.UNSUPPORTED;
+                    }
                     return new MovementAccessors(true, vehicle, hasPosition, hasRotation,
                             x, y, z, null, null, null, null, yaw, pitch);
                 }
@@ -166,11 +170,11 @@ final class Paper1218PacketInspector {
                                 .asType(MethodType.methodType(Object.class, Object.class));
                         Class<?> vecType = positionMethod.getReturnType();
                         MethodHandle vx = numericGetter(vecType, vecType, double.class,
-                                new String[]{"x", "getX"}, new String[]{"x", "c", "a"});
+                                new String[]{"x", "getX"}, new String[]{"x"});
                         MethodHandle vy = numericGetter(vecType, vecType, double.class,
-                                new String[]{"y", "getY"}, new String[]{"y", "d", "b"});
+                                new String[]{"y", "getY"}, new String[]{"y"});
                         MethodHandle vz = numericGetter(vecType, vecType, double.class,
-                                new String[]{"z", "getZ"}, new String[]{"z", "e", "c"});
+                                new String[]{"z", "getZ"}, new String[]{"z"});
                         if (vx != null && vy != null && vz != null) {
                             return new MovementAccessors(true, true, null, null,
                                     null, null, null, positionHandle, vx, vy, vz, yaw, pitch);
@@ -204,31 +208,59 @@ final class Paper1218PacketInspector {
             return false;
         }
         InspectionBudget budget = null;
-        for (MethodHandle getter : profile.crashCheckGetters()) {
-            try {
-                Object value = unwrapOptional(getter.invokeExact(packet));
-                if (value == null) {
-                    continue;
+        try {
+            for (MethodHandle getter : profile.crashCheckGetters()) {
+                try {
+                    Object value = unwrapOptional(getter.invokeExact(packet));
+                    if (value == null) {
+                        continue;
+                    }
+                    if (isOversizedPrimitiveOrBuffer(value, maxByteArrayLength)) {
+                        return true;
+                    }
+                    if (isSmallEmptyContainerOrSimpleValue(value)) {
+                        continue;
+                    }
+                    if (!needsContainerOrNestedInspection(value)) {
+                        continue;
+                    }
+                    if (budget == null) {
+                        budget = INSPECTION_BUDGET.get();
+                        budget.reset();
+                        budget.visit(packet);
+                    }
+                    if (inspectValue(value, 0, budget, maxByteArrayLength)) {
+                        return true;
+                    }
+                    if (budget.exhausted()) {
+                        return false;
+                    }
+                } catch (Throwable throwable) {
+                    if (throwable instanceof Error error) throw error;
                 }
-                if (isOversizedPrimitiveOrBuffer(value, maxByteArrayLength)) {
-                    return true;
-                }
-                if (!needsContainerOrNestedInspection(value)) {
-                    continue;
-                }
-                if (budget == null) {
-                    budget = new InspectionBudget();
-                    budget.visit(packet);
-                }
-                if (inspectValue(value, 0, budget, maxByteArrayLength)) {
-                    return true;
-                }
-                if (budget.exhausted()) {
-                    return false;
-                }
-            } catch (Throwable throwable) {
-                if (throwable instanceof Error error) throw error;
             }
+            return false;
+        } finally {
+            if (budget != null) {
+                budget.reset();
+            }
+        }
+    }
+
+    private static boolean isSmallEmptyContainerOrSimpleValue(Object value) {
+        if (value instanceof CharSequence || value instanceof byte[] || value instanceof int[]
+                || value instanceof long[] || value instanceof ByteBuf
+                || value instanceof Number || value instanceof Boolean || value instanceof Character) {
+            return true;
+        }
+        if (value instanceof Object[] array) {
+            return array.length == 0;
+        }
+        if (value instanceof Collection<?> collection) {
+            return collection.isEmpty();
+        }
+        if (value instanceof Map<?, ?> map) {
+            return map.isEmpty();
         }
         return false;
     }
@@ -460,6 +492,7 @@ final class Paper1218PacketInspector {
                     || name.contains("UseItem")
                     || name.contains("BlockPlace")
                     || name.contains("Interact")
+                    || name.contains("Attack")
                     || name.contains("UseEntity")
                     || name.contains("PickItem")
                     || name.contains("ResourcePack")
@@ -569,6 +602,14 @@ final class Paper1218PacketInspector {
 
         boolean exhausted() {
             return visitedCount >= MAX_INSPECTED_NODES;
+        }
+
+        void reset() {
+            visitedCount = 0;
+            firstVisited = null;
+            if (seen != null) {
+                seen.clear();
+            }
         }
     }
 
@@ -846,7 +887,8 @@ final class Paper1218PacketInspector {
         private boolean supported() {
             boolean direct = x != null && y != null && z != null;
             boolean vector = position != null && vectorX != null && vectorY != null && vectorZ != null;
-            return (direct || vector) && yaw != null && pitch != null;
+            boolean flags = vehicle || (hasPosition != null && hasRotation != null);
+            return flags && (direct || vector) && yaw != null && pitch != null;
         }
     }
 }

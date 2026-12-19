@@ -11,14 +11,16 @@ import java.util.concurrent.TimeUnit;
 public final class CommandCooldowns {
 
     private static final int DEFAULT_MAX_ENTRIES = 512;
-    private static final long MAX_RETENTION_NANOS = TimeUnit.MINUTES.toNanos(10L);
     private static final int PRUNE_INTERVAL = 64;
 
     private static final Object LOCK = new Object();
-    private static final LinkedHashMap<String, Long> COOLDOWNS = new LinkedHashMap<>(256, 0.75f, false);
+    private static final LinkedHashMap<String, CooldownEntry> COOLDOWNS = new LinkedHashMap<>(256, 0.75f, false);
 
     private static volatile int maxEntries = DEFAULT_MAX_ENTRIES;
     private static int writeCount;
+
+    private record CooldownEntry(long createdAtNanos, long expiresAtNanos) {
+    }
 
     private CommandCooldowns() {
     }
@@ -51,14 +53,14 @@ public final class CommandCooldowns {
         }
         long cooldownNanos = TimeUnit.MILLISECONDS.toNanos(cooldownMillis);
         synchronized (LOCK) {
-            Long existing = COOLDOWNS.get(id);
-            if (existing != null && nowNanos - existing < cooldownNanos) {
+            CooldownEntry existing = COOLDOWNS.get(id);
+            if (existing != null && nowNanos - existing.createdAtNanos() < cooldownNanos) {
                 return false;
             }
             if (existing != null) {
                 COOLDOWNS.remove(id);
             }
-            COOLDOWNS.put(id, nowNanos);
+            COOLDOWNS.put(id, new CooldownEntry(nowNanos, nowNanos + cooldownNanos));
             writeCount++;
             if ((writeCount & (PRUNE_INTERVAL - 1)) == 0) {
                 pruneExpiredLocked(nowNanos);
@@ -93,10 +95,10 @@ public final class CommandCooldowns {
         if (COOLDOWNS.isEmpty()) {
             return;
         }
-        Iterator<Map.Entry<String, Long>> iterator = COOLDOWNS.entrySet().iterator();
+        Iterator<Map.Entry<String, CooldownEntry>> iterator = COOLDOWNS.entrySet().iterator();
         while (iterator.hasNext()) {
-            Map.Entry<String, Long> entry = iterator.next();
-            if (nowNanos - entry.getValue() > MAX_RETENTION_NANOS) {
+            Map.Entry<String, CooldownEntry> entry = iterator.next();
+            if (nowNanos - entry.getValue().expiresAtNanos() >= 0L) {
                 iterator.remove();
             }
         }
@@ -105,7 +107,7 @@ public final class CommandCooldowns {
     private static void evictExcessLocked() {
         int limit = maxEntries;
         while (COOLDOWNS.size() > limit) {
-            Iterator<Map.Entry<String, Long>> iterator = COOLDOWNS.entrySet().iterator();
+            Iterator<Map.Entry<String, CooldownEntry>> iterator = COOLDOWNS.entrySet().iterator();
             if (!iterator.hasNext()) {
                 break;
             }

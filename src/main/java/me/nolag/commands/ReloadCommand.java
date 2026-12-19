@@ -35,7 +35,7 @@ public final class ReloadCommand implements SubCommand {
             String body = reloaded
                     ? messages.reloadSuccess()
                     : "&cConfiguration reload failed or is already in progress. Check server logs.";
-            ctx.sender().sendMessage(Chat.prefixed(messages.prefix(), body));
+            ctx.sendSafe(Chat.prefixed(messages.prefix(), body));
         });
     }
 }

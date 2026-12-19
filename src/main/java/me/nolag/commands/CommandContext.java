@@ -3,7 +3,9 @@ package me.nolag.commands;
 import me.nolag.NoLag;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.Player;
 
 public final class CommandContext {
 
@@ -81,6 +83,43 @@ public final class CommandContext {
         }
     }
 
+    public void sendSafe(Component component) {
+        if (component == null) {
+            return;
+        }
+        var scheduler = plugin != null ? plugin.getSchedulerAdapter() : null;
+        if (sender instanceof Player player) {
+            Runnable deliver = () -> {
+                if (player.isOnline()) {
+                    player.sendMessage(component);
+                }
+            };
+            if (scheduler != null && scheduler.isFolia()) {
+                scheduler.runEntity(player, deliver);
+                return;
+            }
+            if (Bukkit.isPrimaryThread()) {
+                deliver.run();
+            } else if (scheduler != null) {
+                scheduler.runGlobal(deliver);
+            }
+            return;
+        }
+        if (scheduler != null && scheduler.isFolia()) {
+            if (scheduler.isGlobalThread()) {
+                sender.sendMessage(component);
+            } else {
+                scheduler.runGlobal(() -> sender.sendMessage(component));
+            }
+            return;
+        }
+        if (Bukkit.isPrimaryThread()) {
+            sender.sendMessage(component);
+        } else if (scheduler != null) {
+            scheduler.runGlobal(() -> sender.sendMessage(component));
+        }
+    }
+
     public void reply(Component component) {
         send(component);
     }
@@ -91,6 +130,10 @@ public final class CommandContext {
 
     public void prefixed(String text) {
         send(Chat.prefixed(prefixRaw, text));
+    }
+
+    public void prefixedSafe(String text) {
+        sendSafe(Chat.prefixed(prefixRaw, text));
     }
 
     public Component message(String text) {

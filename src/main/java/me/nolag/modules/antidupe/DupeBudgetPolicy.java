@@ -11,12 +11,13 @@ final class DupeBudgetPolicy {
         return maxBytes > 0 && bytes > maxBytes;
     }
 
-    static boolean exceedsByDelta(long establishedBytes, long additionalBytes, int configuredMax) {
-        return exceedsBudget(establishedBytes, additionalBytes, configuredMax);
-    }
-
-    static boolean exceedsTotal(long otherBytes, long updatedTotalBytes, int configuredMax) {
-        return exceedsBudget(otherBytes, updatedTotalBytes, configuredMax);
+    static boolean exceedsChunkBudget(long existingBytes, long incomingOrSliceBytes, int configuredMax) {
+        if (configuredMax <= 0 || incomingOrSliceBytes <= 0L) {
+            return false;
+        }
+        long limit = limitFor(configuredMax);
+        long remaining = limit - Math.max(0L, existingBytes);
+        return incomingOrSliceBytes > remaining;
     }
 
     static boolean containerCapExceeded(int containers, int shulkers, boolean placingShulker,
@@ -28,14 +29,5 @@ final class DupeBudgetPolicy {
     static long limitFor(int configuredMax) {
         long base = Math.max(0L, configuredMax);
         return base + (long) (base * CHUNK_BUDGET_HEADROOM);
-    }
-
-    private static boolean exceedsBudget(long establishedBytes, long incomingBytes, int configuredMax) {
-        if (configuredMax <= 0 || incomingBytes <= 0L) {
-            return false;
-        }
-        long limit = limitFor(configuredMax);
-        long remaining = limit - Math.max(0L, establishedBytes);
-        return incomingBytes > remaining;
     }
 }

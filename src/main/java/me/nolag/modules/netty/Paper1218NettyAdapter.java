@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
@@ -32,6 +34,7 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
     private final NoLag plugin;
     private final Logger logger;
 
+    private final Map<UUID, Channel> channelCache = new ConcurrentHashMap<>();
     private volatile ResolvedBindings bindings;
     private volatile long lastInitializationAttemptNanos = Long.MIN_VALUE;
     private final AtomicBoolean loggedPlayerLookupFailure = new AtomicBoolean();
@@ -56,7 +59,18 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
 
     @Override
     public Channel getPlayerChannel(Player player) {
-        if (player == null || !ensureInitialized()) {
+        if (player == null) {
+            return null;
+        }
+        UUID playerId = player.getUniqueId();
+        Channel cached = channelCache.get(playerId);
+        if (cached != null) {
+            if (cached.isOpen() && cached.isRegistered()) {
+                return cached;
+            }
+            channelCache.remove(playerId, cached);
+        }
+        if (!ensureInitialized()) {
             return null;
         }
         ResolvedBindings current = this.bindings;
@@ -83,7 +97,16 @@ final class Paper1218NettyAdapter implements NettyServerAdapter {
             }
 
             Object channel = current.channelGetter().invokeExact(networkManager);
-            return channel instanceof Channel nettyChannel ? nettyChannel : null;
+            if (!(channel instanceof Channel nettyChannel)) {
+                return null;
+            }
+            if (nettyChannel.isOpen()) {
+                Channel previous = channelCache.put(playerId, nettyChannel);
+                if (previous != nettyChannel) {
+                    nettyChannel.closeFuture().addListener(ignored -> channelCache.remove(playerId, nettyChannel));
+                }
+            }
+            return nettyChannel;
         } catch (Throwable throwable) {
             if (throwable instanceof Error error) {
                 throw error;

@@ -47,7 +47,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
     public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         try {
             CommandContext ctx = CommandContext.create(plugin, sender, label);
-            if (!hasBaseCommandPermission(sender)) {
+            if (!hasCommandAccess(sender)) {
                 ctx.send(ctx.noPermission());
                 return true;
             }
@@ -132,9 +132,23 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
         return sender != null && (sender.hasPermission("nolag.admin") || sender.hasPermission("nolag.use"));
     }
 
+    boolean hasCommandAccess(CommandSender sender) {
+        return hasCommandAccess(sender, registry);
+    }
+
+    static boolean hasCommandAccess(CommandSender sender, SubCommandRegistry registry) {
+        if (sender == null) {
+            return false;
+        }
+        if (hasBaseCommandPermission(sender)) {
+            return true;
+        }
+        return registry != null && !registry.permittedNames(sender).isEmpty();
+    }
+
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
-        if (args.length == 0 || !hasBaseCommandPermission(sender)) {
+        if (args.length == 0 || !hasCommandAccess(sender)) {
             return List.of();
         }
         try {

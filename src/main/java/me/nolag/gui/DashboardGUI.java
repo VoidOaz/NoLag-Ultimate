@@ -87,8 +87,7 @@ public final class DashboardGUI implements Listener {
 
     public DashboardGUI(NoLag plugin) {
         this.plugin = plugin;
-        WorldStatsCache shared = plugin != null ? plugin.getWorldStatsCache() : null;
-        this.worldStatsCache = shared != null ? shared : new WorldStatsCache();
+        this.worldStatsCache = plugin != null ? plugin.getWorldStatsCache() : null;
     }
 
     public void open(Player player) {
@@ -386,7 +385,7 @@ public final class DashboardGUI implements Listener {
         var scheduler = plugin.getSchedulerAdapter();
         boolean folia = scheduler != null && scheduler.isFolia();
         var chunkModule = plugin.getChunkModule();
-        WorldStatsCache.Snapshot worldStats = folia ? null : worldStatsCache.snapshot();
+        WorldStatsCache.Snapshot worldStats = folia || worldStatsCache == null ? null : worldStatsCache.snapshot();
         String entitiesText = worldStats != null && worldStats.sampled()
                 ? Long.toString(worldStats.entities()) : "unavailable";
         String chunksText = worldStats != null && worldStats.sampled()
@@ -623,15 +622,21 @@ public final class DashboardGUI implements Listener {
         if (timestamps == null || playerId == null) {
             return false;
         }
-        boolean[] allowed = new boolean[1];
-        timestamps.compute(playerId, (id, previous) -> {
-            if (previous == null || nowNanos - previous >= cooldownNanos) {
-                allowed[0] = true;
-                return nowNanos;
+        while (true) {
+            Long previous = timestamps.get(playerId);
+            if (previous == null) {
+                if (timestamps.putIfAbsent(playerId, nowNanos) == null) {
+                    return true;
+                }
+                continue;
             }
-            return previous;
-        });
-        return allowed[0];
+            if (nowNanos - previous < cooldownNanos) {
+                return false;
+            }
+            if (timestamps.replace(playerId, previous, nowNanos)) {
+                return true;
+            }
+        }
     }
 
     private void handleReloadClick(Player player, Inventory expectedTopInventory) {

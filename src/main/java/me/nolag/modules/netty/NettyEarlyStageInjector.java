@@ -17,7 +17,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -53,7 +52,7 @@ final class NettyEarlyStageInjector {
         synchronized (lifecycleLock) {
             if (!module.isEnabled()
                     || !(module.isEarlyStageProtectionEnabled() || module.isProtectConcurrentConnectionFlood())) {
-                disable(false);
+                disable();
                 return;
             }
             if (stopped) {
@@ -259,7 +258,15 @@ final class NettyEarlyStageInjector {
                     }
                     child.closeFuture().addListener(ignored -> {
                         children.remove(child);
-                        childGuards.remove(child);
+                        if (child.eventLoop().inEventLoop()) {
+                            childGuards.remove(child);
+                        } else {
+                            try {
+                                child.eventLoop().execute(() -> childGuards.remove(child));
+                            } catch (RejectedExecutionException rejected) {
+                                childGuards.remove(child);
+                            }
+                        }
                     });
                     child.pipeline().addLast(CHILD_INITIALIZER, new ChildGuardInitializer(generation));
                 } catch (RuntimeException exception) {
@@ -351,6 +358,13 @@ final class NettyEarlyStageInjector {
     }
 
     boolean installChildGuard(Channel child, long generation, boolean warnIfUnavailable) {
+        if (!child.eventLoop().inEventLoop()) {
+            try {
+                child.eventLoop().execute(() -> installChildGuard(child, generation, warnIfUnavailable));
+            } catch (RejectedExecutionException ignored) {
+            }
+            return false;
+        }
         ChannelPipeline pipeline = child.pipeline();
         if (stopped || lifecycleGeneration.get() != generation
                 || !module.isEnabled() || !child.isOpen() || !module.isEarlyStageProtectionEnabled()) {
@@ -415,28 +429,42 @@ final class NettyEarlyStageInjector {
     }
 
     void markPlayStage(Channel child) {
-        ChannelHandler guard = childGuards.get(child);
-        if (guard instanceof NettyPreLoginGuardHandler earlyGuard) {
-            earlyGuard.markPlayStage();
-        }
         if (!child.isOpen() || !child.isRegistered()) {
             return;
         }
-        try {
-            ChannelHandler pipelineGuard = child.pipeline().get(NettyPreLoginGuardHandler.handlerName());
-            if (pipelineGuard instanceof NettyPreLoginGuardHandler earlyGuard && earlyGuard != guard) {
+        Runnable task = () -> {
+            ChannelHandler guard = childGuards.get(child);
+            if (guard instanceof NettyPreLoginGuardHandler earlyGuard) {
                 earlyGuard.markPlayStage();
             }
-        } catch (RuntimeException ignored) {
+            if (!child.isOpen() || !child.isRegistered()) {
+                return;
+            }
+            try {
+                ChannelHandler pipelineGuard = child.pipeline().get(NettyPreLoginGuardHandler.handlerName());
+                if (pipelineGuard instanceof NettyPreLoginGuardHandler earlyGuard && earlyGuard != guard) {
+                    earlyGuard.markPlayStage();
+                }
+            } catch (RuntimeException ignored) {
+            }
+        };
+        if (child.eventLoop().inEventLoop()) {
+            task.run();
+        } else {
+            try {
+                child.eventLoop().execute(task);
+            } catch (RejectedExecutionException ignored) {
+            }
         }
     }
 
     void removeChildGuard(Channel child) {
         if (!child.isOpen() || !child.isRegistered()) {
+            childGuards.remove(child);
             return;
         }
-        ChannelHandler expected = childGuards.remove(child);
         Runnable task = () -> {
+            ChannelHandler expected = childGuards.remove(child);
             try {
                 ChannelPipeline pipeline = child.pipeline();
                 String name = NettyPreLoginGuardHandler.handlerName();
@@ -453,19 +481,20 @@ final class NettyEarlyStageInjector {
             try {
                 child.eventLoop().execute(task);
             } catch (RejectedExecutionException ignored) {
+                childGuards.remove(child);
             }
         }
     }
 
     void disable() {
-        disable(false);
+        detachAllAsync();
     }
 
     void shutdown() {
-        disable(true);
+        detachAllAsync();
     }
 
-    private void disable(boolean awaitCompletion) {
+    private void detachAllAsync() {
         long removeUpToGeneration;
         List<Channel> listenerSnapshot;
         List<Channel> childSnapshot;
@@ -478,7 +507,6 @@ final class NettyEarlyStageInjector {
             listeners.clear();
             children.clear();
         }
-        List<Future<?>> pending = awaitCompletion ? new ArrayList<>() : null;
 
         for (Channel listener : listenerSnapshot) {
             if (!listener.isOpen() || !listener.isRegistered()) {
@@ -496,8 +524,6 @@ final class NettyEarlyStageInjector {
             try {
                 if (listener.eventLoop().inEventLoop()) {
                     detachListener.run();
-                } else if (awaitCompletion) {
-                    pending.add(listener.eventLoop().submit(detachListener));
                 } else {
                     listener.eventLoop().execute(detachListener);
                 }
@@ -510,8 +536,8 @@ final class NettyEarlyStageInjector {
                 childGuards.remove(child);
                 continue;
             }
-            ChannelHandler expectedGuard = childGuards.remove(child);
             Runnable detachChild = () -> {
+                ChannelHandler expectedGuard = childGuards.remove(child);
                 try {
                     ChannelPipeline pipeline = child.pipeline();
                     ChannelHandler initializer = pipeline.get(CHILD_INITIALIZER);
@@ -526,32 +552,13 @@ final class NettyEarlyStageInjector {
             try {
                 if (child.eventLoop().inEventLoop()) {
                     detachChild.run();
-                } else if (awaitCompletion) {
-                    pending.add(child.eventLoop().submit(detachChild));
                 } else {
                     child.eventLoop().execute(detachChild);
                 }
             } catch (RejectedExecutionException ignored) {
+                childGuards.remove(child);
             }
         }
-
-        if (pending != null && !pending.isEmpty()) {
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-            for (Future<?> future : pending) {
-                try {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0L) {
-                        break;
-                    }
-                    future.await(remaining, TimeUnit.NANOSECONDS);
-                } catch (InterruptedException exception) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-        }
-
-        childGuards.clear();
     }
 
     static boolean detachStaleChildPreLoginGuard(ChannelPipeline pipeline,

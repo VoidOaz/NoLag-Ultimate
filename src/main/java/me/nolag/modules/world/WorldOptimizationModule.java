@@ -1,5 +1,7 @@
 package me.nolag.modules.world;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
@@ -7,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 import me.nolag.NoLag;
 import me.nolag.platform.PlatformDetector;
@@ -47,9 +50,11 @@ public final class WorldOptimizationModule implements Listener {
     private static final long GUARD_MISMATCH_WARN_INTERVAL_NANOS = 60_000_000_000L;
     private static final long PERIODIC_SAVE_GRACE_COOLDOWN_NANOS = 15_000_000_000L;
 
+    private static final int MAX_PENDING_CONFIRMATIONS_PER_SOURCE = 8;
+
     private final Map<UUID, Long> lastVoidRescueTime = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, OperationTicket> activeOperations = new ConcurrentHashMap<>();
-    private final ConcurrentMap<String, PendingConfirmation> pendingConfirmations = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Deque<PendingConfirmation>> pendingConfirmations = new ConcurrentHashMap<>();
     private final AtomicLong operationSequence = new AtomicLong();
     private final AtomicLong lastGuardTimestampNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong worldInitEvents = new AtomicLong();
@@ -93,7 +98,7 @@ public final class WorldOptimizationModule implements Listener {
         SAVE
     }
 
-    private record PendingConfirmation(OperationType type, String worldName, long expiresAtNanos) { }
+    record PendingConfirmation(OperationType type, String worldName, long expiresAtNanos) { }
 
     private static final class OperationTicket {
         private final long id;
@@ -134,19 +139,11 @@ public final class WorldOptimizationModule implements Listener {
         enabled = config.getBoolean("features.world-optimization.enabled", true);
         multiverseProtectionEnabled = config.getBoolean(
                 "features.world-optimization.multiverse-protection.enabled", true);
-        pauseBackgroundWork = config.getBoolean(
-                "features.world-optimization.pause-background-work", true);
-        suppressTransientTpsActions = config.getBoolean(
-                "features.world-optimization.suppress-transient-tps-actions", true);
-        recoveryGraceNanos = clampLong(
-                config.getLong("features.world-optimization.recovery-grace-seconds", 15L), 5L, 180L)
-                * 1_000_000_000L;
-        operationTimeoutTicks = clampLong(
-                config.getLong("features.world-optimization.operation-timeout-seconds", 15L), 5L, 60L)
-                * 20L;
-        saveGraceNanos = clampLong(
-                config.getLong("features.world-optimization.save-grace-milliseconds", 750L), 100L, 10_000L)
-                * 1_000_000L;
+        pauseBackgroundWork = true;
+        suppressTransientTpsActions = true;
+        recoveryGraceNanos = 15L * 1_000_000_000L;
+        operationTimeoutTicks = 15L * 20L;
+        saveGraceNanos = 750L * 1_000_000L;
 
         voidTeleportEnabled = config.getBoolean("features.void-teleport", true);
         String prefix = config.getString("messages.prefix", "&8[&6NoLag&8] &r");
@@ -193,9 +190,14 @@ public final class WorldOptimizationModule implements Listener {
             }
         }
         for (var entry : pendingConfirmations.entrySet()) {
-            if (now >= entry.getValue().expiresAtNanos()
-                    && pendingConfirmations.remove(entry.getKey(), entry.getValue())) {
-                removed++;
+            Deque<PendingConfirmation> queue = entry.getValue();
+            synchronized (queue) {
+                int before = queue.size();
+                queue.removeIf(pending -> now >= pending.expiresAtNanos());
+                removed += Math.max(0, before - queue.size());
+                if (queue.isEmpty()) {
+                    pendingConfirmations.remove(entry.getKey(), queue);
+                }
             }
         }
         return removed;
@@ -365,8 +367,8 @@ public final class WorldOptimizationModule implements Listener {
         long now = System.nanoTime();
         String sourceKey = getSourceKey(sender);
         if (parsed.confirmation()) {
-            PendingConfirmation pending = pendingConfirmations.remove(sourceKey);
-            if (pending == null || pending.expiresAtNanos() - now < 0L) {
+            PendingConfirmation pending = pollValidConfirmation(sourceKey, now);
+            if (pending == null) {
                 return;
             }
             multiverseCommandsObserved.incrementAndGet();
@@ -382,14 +384,58 @@ public final class WorldOptimizationModule implements Listener {
 
         multiverseCommandsObserved.incrementAndGet();
         if (parsed.type() == OperationType.DELETE) {
-            long expiresAt = System.nanoTime() + CONFIRMATION_TTL_NANOS;
-            pendingConfirmations.put(sourceKey,
-                    new PendingConfirmation(parsed.type(), parsed.worldName(), expiresAt));
+            long expiresAt = now + CONFIRMATION_TTL_NANOS;
+            enqueuePendingConfirmation(sourceKey,
+                    new PendingConfirmation(parsed.type(), parsed.worldName(), expiresAt), now);
             return;
         }
 
-        pendingConfirmations.remove(sourceKey);
         beginOperation(parsed.type(), parsed.worldName(), sourceKey, "Multiverse-Core command", true);
+    }
+
+    private void enqueuePendingConfirmation(String sourceKey, PendingConfirmation confirmation, long now) {
+        Deque<PendingConfirmation> queue = pendingConfirmations.computeIfAbsent(sourceKey, ignored -> new ArrayDeque<>());
+        synchronized (queue) {
+            enqueuePendingConfirmationLocked(queue, confirmation, now, MAX_PENDING_CONFIRMATIONS_PER_SOURCE);
+        }
+    }
+
+    static void enqueuePendingConfirmationLocked(Deque<PendingConfirmation> queue,
+                                                 PendingConfirmation confirmation,
+                                                 long now,
+                                                 int maxPerSource) {
+        queue.removeIf(pending -> now >= pending.expiresAtNanos());
+        while (queue.size() >= Math.max(1, maxPerSource)) {
+            queue.pollFirst();
+        }
+        queue.addLast(confirmation);
+    }
+
+    private PendingConfirmation pollValidConfirmation(String sourceKey, long now) {
+        Deque<PendingConfirmation> queue = pendingConfirmations.get(sourceKey);
+        if (queue == null) {
+            return null;
+        }
+        PendingConfirmation matched;
+        boolean empty;
+        synchronized (queue) {
+            matched = pollValidConfirmationLocked(queue, now);
+            empty = queue.isEmpty();
+        }
+        if (empty) {
+            pendingConfirmations.remove(sourceKey, queue);
+        }
+        return matched;
+    }
+
+    static PendingConfirmation pollValidConfirmationLocked(Deque<PendingConfirmation> queue, long now) {
+        PendingConfirmation next;
+        while ((next = queue.pollFirst()) != null) {
+            if (now < next.expiresAtNanos()) {
+                return next;
+            }
+        }
+        return null;
     }
 
     static ParsedCommand parseMultiverseCommand(String commandLine) {
@@ -761,17 +807,19 @@ public final class WorldOptimizationModule implements Listener {
     }
 
     private void removeMatchingPendingConfirmation(OperationTicket ticket) {
-        pendingConfirmations.forEach((key, pending) -> {
-            if (key.equals(ticket.sourceKey)
-                    && pending.type() == ticket.type
-                    && matchesWorldName(ticket.worldName, pending.worldName())) {
-                pendingConfirmations.remove(key, pending);
-            }
-        });
-    }
-
-    private static long clampLong(long value, long min, long max) {
-        return Math.max(min, Math.min(max, value));
+        Deque<PendingConfirmation> queue = pendingConfirmations.get(ticket.sourceKey);
+        if (queue == null) {
+            return;
+        }
+        boolean empty;
+        synchronized (queue) {
+            queue.removeIf(pending -> pending.type() == ticket.type
+                    && matchesWorldName(ticket.worldName, pending.worldName()));
+            empty = queue.isEmpty();
+        }
+        if (empty) {
+            pendingConfirmations.remove(ticket.sourceKey, queue);
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -839,66 +887,235 @@ public final class WorldOptimizationModule implements Listener {
                 return;
             }
 
-            Location destination = resolveSafeRescueLocation(player, sourceWorld);
-
-            player.setFallDistance(0.0F);
-            player.setVelocity(new Vector(0.0, 0.0, 0.0));
-            player.teleportAsync(destination).whenComplete((success, throwable) -> {
-                if (throwable != null || !Boolean.TRUE.equals(success)) {
-                    lastVoidRescueTime.remove(playerId, now);
-                    return;
-                }
-                scheduler.runEntity(player, () -> {
-                    if (!enabled || !voidTeleportEnabled || !player.isOnline() || player.isDead()) {
-                        lastVoidRescueTime.remove(playerId, now);
-                        return;
-                    }
-                    player.setFallDistance(0.0F);
-                    player.setVelocity(new Vector(0.0, 0.0, 0.0));
-                    player.sendMessage(AdventureText.prefixed(messagePrefix, "&aYou have been safely rescued from the void!"));
-                }, () -> lastVoidRescueTime.remove(playerId, now));
-            });
+            resolveAndTeleportSafeRescue(scheduler, player, playerId, sourceWorld, now);
         }, () -> lastVoidRescueTime.remove(playerId, now));
         if (handle == null || handle.isCancelled()) {
             lastVoidRescueTime.remove(playerId, now);
         }
     }
 
-    private Location resolveSafeRescueLocation(Player player, World sourceWorld) {
-        Location safeRespawn = sanitizeRescueCandidate(player.getRespawnLocation());
-        if (safeRespawn != null) {
-            return safeRespawn;
+    private void resolveAndTeleportSafeRescue(SchedulerAdapter scheduler,
+                                              Player player,
+                                              UUID playerId,
+                                              World sourceWorld,
+                                              long rescueTimestamp) {
+        Location respawnCandidate = player.getRespawnLocation();
+        Location spawnCandidate = sourceWorld.getSpawnLocation();
+
+        if (isValidCandidateCoords(respawnCandidate)) {
+            if (isCandidateLocallyVerifiable(respawnCandidate, folia)) {
+                Location safeRespawn = sanitizeRescueCandidate(respawnCandidate);
+                if (safeRespawn != null) {
+                    performPlayerVoidTeleport(scheduler, player, playerId, rescueTimestamp, safeRespawn);
+                    return;
+                }
+            } else {
+                resolveCandidateInTargetRegionAsync(scheduler, respawnCandidate, false, safeRespawn -> {
+                    if (safeRespawn != null) {
+                        dispatchPlayerVoidTeleport(scheduler, player, playerId, sourceWorld, rescueTimestamp, safeRespawn);
+                    } else {
+                        resolveSpawnAndTeleportAsync(scheduler, player, playerId, sourceWorld, spawnCandidate, rescueTimestamp);
+                    }
+                });
+                return;
+            }
         }
-        Location spawn = sourceWorld.getSpawnLocation();
-        Location safeSpawn = sanitizeRescueCandidate(spawn);
-        if (safeSpawn != null) {
-            return safeSpawn;
+
+        resolveSpawnAndTeleportAsync(scheduler, player, playerId, sourceWorld, spawnCandidate, rescueTimestamp);
+    }
+
+    private void resolveSpawnAndTeleportAsync(SchedulerAdapter scheduler,
+                                              Player player,
+                                              UUID playerId,
+                                              World sourceWorld,
+                                              Location spawnCandidate,
+                                              long rescueTimestamp) {
+        if (isValidCandidateCoords(spawnCandidate) && isCandidateLocallyVerifiable(spawnCandidate, folia)) {
+            Location safeSpawn = findBestLocalSpawnLocation(spawnCandidate);
+            Location destination = safeSpawn != null ? safeSpawn : clampSpawnFallback(spawnCandidate, sourceWorld);
+            if (destination == null) {
+                lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                return;
+            }
+            dispatchPlayerVoidTeleport(scheduler, player, playerId, sourceWorld, rescueTimestamp, destination);
+            return;
         }
-        Location fallback = spawn.clone();
-        double minSafeY = sourceWorld.getMinHeight() + 1.0;
+
+        resolveCandidateInTargetRegionAsync(scheduler, spawnCandidate, true, safeSpawn -> {
+            Location destination = safeSpawn != null ? safeSpawn : clampSpawnFallback(spawnCandidate, sourceWorld);
+            if (destination == null) {
+                lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                return;
+            }
+            dispatchPlayerVoidTeleport(scheduler, player, playerId, sourceWorld, rescueTimestamp, destination);
+        });
+    }
+
+    private void resolveCandidateInTargetRegionAsync(SchedulerAdapter scheduler,
+                                                      Location candidate,
+                                                      boolean allowSurfaceFallback,
+                                                      Consumer<Location> callback) {
+        if (!isValidCandidateCoords(candidate)) {
+            callback.accept(null);
+            return;
+        }
+        if (isCandidateLocallyVerifiable(candidate, folia)) {
+            Location resolved = allowSurfaceFallback
+                    ? findBestLocalSpawnLocation(candidate)
+                    : sanitizeRescueCandidate(candidate);
+            callback.accept(resolved);
+            return;
+        }
+        World candidateWorld = candidate.getWorld();
+        int chunkX = candidate.getBlockX() >> 4;
+        int chunkZ = candidate.getBlockZ() >> 4;
+        Location regionLoc = candidate.clone();
+        try {
+            candidateWorld.getChunkAtAsync(chunkX, chunkZ, false).whenComplete((chunk, error) -> {
+                if (error != null || chunk == null || !enabled || !voidTeleportEnabled) {
+                    callback.accept(null);
+                    return;
+                }
+                TaskHandle regionHandle = scheduler.runRegion(regionLoc, () -> {
+                    if (!enabled || !voidTeleportEnabled || !candidateWorld.isChunkLoaded(chunkX, chunkZ)) {
+                        callback.accept(null);
+                        return;
+                    }
+                    Location verified = allowSurfaceFallback
+                            ? findBestLocalSpawnLocation(regionLoc)
+                            : sanitizeRescueCandidate(regionLoc);
+                    callback.accept(verified);
+                });
+                if (regionHandle == null || regionHandle.isCancelled()) {
+                    callback.accept(null);
+                }
+            });
+        } catch (RuntimeException | LinkageError ex) {
+            callback.accept(null);
+        }
+    }
+
+    private void dispatchPlayerVoidTeleport(SchedulerAdapter scheduler,
+                                            Player player,
+                                            UUID playerId,
+                                            World sourceWorld,
+                                            long rescueTimestamp,
+                                            Location destination) {
+        if (destination == null) {
+            lastVoidRescueTime.remove(playerId, rescueTimestamp);
+            return;
+        }
+        TaskHandle entityHandle = scheduler.runEntity(player, () -> {
+            if (!enabled || !voidTeleportEnabled || !player.isOnline() || !player.isValid() || player.isDead()) {
+                lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                return;
+            }
+            if (player.getWorld() != sourceWorld
+                    || player.getLocation().getY() >= sourceWorld.getMinHeight() - 2.0) {
+                lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                return;
+            }
+            performPlayerVoidTeleport(scheduler, player, playerId, rescueTimestamp, destination);
+        }, () -> lastVoidRescueTime.remove(playerId, rescueTimestamp));
+        if (entityHandle == null || entityHandle.isCancelled()) {
+            lastVoidRescueTime.remove(playerId, rescueTimestamp);
+        }
+    }
+
+    private void performPlayerVoidTeleport(SchedulerAdapter scheduler,
+                                           Player player,
+                                           UUID playerId,
+                                           long rescueTimestamp,
+                                           Location destination) {
+        player.setFallDistance(0.0F);
+        player.setVelocity(new Vector(0.0, 0.0, 0.0));
+        player.teleportAsync(destination).whenComplete((success, throwable) -> {
+            if (throwable != null || !Boolean.TRUE.equals(success)) {
+                lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                return;
+            }
+            scheduler.runEntity(player, () -> {
+                if (!enabled || !voidTeleportEnabled || !player.isOnline() || player.isDead()) {
+                    lastVoidRescueTime.remove(playerId, rescueTimestamp);
+                    return;
+                }
+                player.setFallDistance(0.0F);
+                player.setVelocity(new Vector(0.0, 0.0, 0.0));
+                player.sendMessage(AdventureText.prefixed(messagePrefix, "&aYou have been safely rescued from the void!"));
+            }, () -> lastVoidRescueTime.remove(playerId, rescueTimestamp));
+        });
+    }
+
+    private Location findBestLocalSpawnLocation(Location spawn) {
+        Location direct = sanitizeRescueCandidate(spawn);
+        if (direct != null) {
+            return direct;
+        }
+        if (!isValidCandidateCoords(spawn) || !isCandidateLocallyVerifiable(spawn, folia)) {
+            return null;
+        }
+        World world = spawn.getWorld();
+        int blockX = spawn.getBlockX();
+        int blockZ = spawn.getBlockZ();
+        int maxAllowedY = world.getMaxHeight() - 2;
+        int surfaceY = world.getHighestBlockYAt(blockX, blockZ) + 1;
+        for (int dy = 0; dy <= 2; dy++) {
+            int y = surfaceY + dy;
+            if (y - 1 >= world.getMinHeight() && y < maxAllowedY && isSafeStandColumn(world, blockX, y, blockZ)) {
+                Location adjusted = spawn.clone();
+                adjusted.setY(y);
+                return adjusted;
+            }
+        }
+        return null;
+    }
+
+    private static Location clampSpawnFallback(Location spawn, World sourceWorld) {
+        Location base = spawn != null && spawn.getWorld() != null ? spawn : sourceWorld.getSpawnLocation();
+        if (base == null || base.getWorld() == null) {
+            return null;
+        }
+        Location fallback = base.clone();
+        double minSafeY = fallback.getWorld().getMinHeight() + 1.0;
         if (fallback.getY() < minSafeY) {
             fallback.setY(minSafeY);
         }
         return fallback;
     }
 
-    private Location sanitizeRescueCandidate(Location candidate) {
+    static boolean isValidCandidateCoords(Location candidate) {
         if (candidate == null || candidate.getWorld() == null) {
+            return false;
+        }
+        return Double.isFinite(candidate.getY())
+                && candidate.getY() >= candidate.getWorld().getMinHeight() + 1.0;
+    }
+
+    static boolean canVerifyCandidateSynchronously(boolean isFolia, boolean ownedByRegion, boolean chunkLoaded) {
+        return (!isFolia || ownedByRegion) && chunkLoaded;
+    }
+
+    private static boolean isCandidateLocallyVerifiable(Location candidate, boolean isFolia) {
+        if (candidate == null || candidate.getWorld() == null) {
+            return false;
+        }
+        boolean owned = !isFolia || Bukkit.isOwnedByCurrentRegion(candidate);
+        if (!owned) {
+            return false;
+        }
+        int blockX = candidate.getBlockX();
+        int blockZ = candidate.getBlockZ();
+        return candidate.getWorld().isChunkLoaded(blockX >> 4, blockZ >> 4);
+    }
+
+    Location sanitizeRescueCandidate(Location candidate) {
+        if (!isValidCandidateCoords(candidate) || !isCandidateLocallyVerifiable(candidate, folia)) {
             return null;
         }
         World world = candidate.getWorld();
-        if (candidate.getY() < world.getMinHeight() + 1.0) {
-            return null;
-        }
-        if (folia && !Bukkit.isOwnedByCurrentRegion(candidate)) {
-            return candidate.clone();
-        }
         int blockX = candidate.getBlockX();
         int blockY = candidate.getBlockY();
         int blockZ = candidate.getBlockZ();
-        if (!world.isChunkLoaded(blockX >> 4, blockZ >> 4)) {
-            return candidate.clone();
-        }
         int maxAllowedY = world.getMaxHeight() - 2;
         for (int dy = 0; dy <= 3; dy++) {
             int y = blockY + dy;
@@ -918,11 +1135,18 @@ public final class WorldOptimizationModule implements Listener {
         Block floor = world.getBlockAt(x, feetY - 1, z);
         Block feet = world.getBlockAt(x, feetY, z);
         Block head = world.getBlockAt(x, feetY + 1, z);
-        if (!floor.getType().isSolid() || isHazardousBlock(floor.getType())) {
+        return isSafeStandMaterials(floor.getType(), feet.getType(), head.getType());
+    }
+
+    static boolean isSafeStandMaterials(Material floor, Material feet, Material head) {
+        if (floor == null || feet == null || head == null) {
             return false;
         }
-        return !feet.getType().isSolid() && !isHazardousBlock(feet.getType())
-                && !head.getType().isSolid() && !isHazardousBlock(head.getType());
+        if (!floor.isSolid() || isHazardousBlock(floor)) {
+            return false;
+        }
+        return !feet.isSolid() && !isHazardousBlock(feet)
+                && !head.isSolid() && !isHazardousBlock(head);
     }
 
     private static boolean isHazardousBlock(Material material) {

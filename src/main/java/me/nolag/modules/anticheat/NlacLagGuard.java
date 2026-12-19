@@ -10,6 +10,7 @@ public final class NlacLagGuard {
 
     private static final double BASELINE_WEIGHT = 0.10D;
     private static final int WARMUP_SAMPLES = 3;
+    private static final int STALL_CONFIRM_SAMPLES = 3;
     private static final double SANE_MAX_MSPT = 1_000_000.0D;
 
     private final AtomicLong unstableUntilNanos = new AtomicLong(Long.MIN_VALUE);
@@ -26,6 +27,7 @@ public final class NlacLagGuard {
     private double msptWarmupSum;
     private int tpsWarmupCount;
     private int msptWarmupCount;
+    private int consecutiveStallSamples;
     private long episodeStartNanos = Long.MIN_VALUE;
 
     public synchronized void reload(boolean pluginEnabled, FileConfiguration config) {
@@ -39,14 +41,15 @@ public final class NlacLagGuard {
             return;
         }
         String root = "anticheat.stability.";
+        Config defaults = Config.defaults();
         this.config = new Config(
                 pluginEnabled && config.getBoolean(root + "enabled", true),
-                clamp(config.getDouble(root + "tps-drop", 3.0D), 0.5D, 15.0D),
-                clamp(config.getDouble(root + "mspt-ratio", 1.6D), 1.1D, 10.0D),
-                clamp(config.getDouble(root + "min-mspt", 40.0D), 5.0D, 5_000.0D),
-                millis(config.getInt(root + "stall-ms", 2_500), 250, 60_000),
-                millis(config.getInt(root + "hold-ms", 3_000), 250, 60_000),
-                millis(config.getInt(root + "max-suppress-ms", 15_000), 1_000, 300_000));
+                defaults.tpsDrop(),
+                defaults.msptRatio(),
+                defaults.minMspt(),
+                defaults.stallNanos(),
+                defaults.holdNanos(),
+                defaults.maxSuppressNanos());
         if (!this.config.enabled()) {
             clear();
         }
@@ -95,6 +98,7 @@ public final class NlacLagGuard {
         }
 
         episodeStartNanos = Long.MIN_VALUE;
+        consecutiveStallSamples = 0;
         if (hasTps) {
             updateBaseline(true, safeTps);
         }
@@ -108,10 +112,16 @@ public final class NlacLagGuard {
         if (!current.enabled()) {
             return;
         }
-        if (!Double.isFinite(worstTickMillis) || worstTickMillis < current.minMspt()) {
+        if (!Double.isFinite(worstTickMillis) || worstTickMillis < current.minMspt()
+                || worstTickMillis > SANE_MAX_MSPT) {
+            consecutiveStallSamples = 0;
             return;
         }
         if (msptBaselineKnown && worstTickMillis < baselineMspt * current.msptRatio()) {
+            consecutiveStallSamples = 0;
+            return;
+        }
+        if (++consecutiveStallSamples < STALL_CONFIRM_SAMPLES) {
             return;
         }
 
@@ -120,6 +130,8 @@ public final class NlacLagGuard {
         }
         if (nowNanos - episodeStartNanos >= current.maxSuppressNanos()) {
             endEpisode(nowNanos);
+            consecutiveStallSamples = 0;
+            reanchor(false, 0.0D, true, worstTickMillis);
             return;
         }
         long until = NlacUtils.minNanos(nowNanos + current.holdNanos(),
@@ -156,12 +168,14 @@ public final class NlacLagGuard {
     public synchronized void clear() {
         unstableUntilNanos.set(Long.MIN_VALUE);
         lastSampleNanos.set(Long.MIN_VALUE);
+        suppressedViolations.reset();
         tpsBaselineKnown = false;
         msptBaselineKnown = false;
         tpsWarmupSum = 0.0D;
         msptWarmupSum = 0.0D;
         tpsWarmupCount = 0;
         msptWarmupCount = 0;
+        consecutiveStallSamples = 0;
         episodeStartNanos = Long.MIN_VALUE;
         baselineTps = 0.0D;
         baselineMspt = 0.0D;
@@ -230,15 +244,6 @@ public final class NlacLagGuard {
             }
             return current - untilNanos >= 0L ? current : untilNanos;
         });
-    }
-
-    private static long millis(int value, int minimum, int maximum) {
-        int clamped = Math.max(minimum, Math.min(maximum, value));
-        return TimeUnit.MILLISECONDS.toNanos(clamped);
-    }
-
-    private static double clamp(double value, double minimum, double maximum) {
-        return Double.isFinite(value) ? Math.max(minimum, Math.min(maximum, value)) : minimum;
     }
 
     record Config(boolean enabled, double tpsDrop, double msptRatio, double minMspt,

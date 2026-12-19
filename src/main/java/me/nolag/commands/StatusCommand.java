@@ -45,8 +45,7 @@ public final class StatusCommand implements SubCommand {
         if (args.length != 2) {
             return List.of();
         }
-        var statuses = ModuleStatusRegistry.collect(plugin);
-        int totalPages = totalPages(statuses.size());
+        int totalPages = totalPages(ModuleStatusRegistry.registeredModuleCount());
         List<String> pages = new ArrayList<>(totalPages);
         for (int i = 1; i <= totalPages; i++) {
             pages.add(Integer.toString(i));

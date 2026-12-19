@@ -12,6 +12,7 @@ import java.util.List;
 
 public final class ModuleStatusRegistry {
 
+    private static final int REGISTERED_MODULE_COUNT = 21;
     private static final long STATUS_CACHE_TTL_NANOS = 2_000_000_000L;
     private static final Object COLLECTION_LOCK = new Object();
 
@@ -21,6 +22,11 @@ public final class ModuleStatusRegistry {
     private static volatile CachedStatuses cachedStatuses;
 
     private ModuleStatusRegistry() {
+    }
+
+    public static int registeredModuleCount() {
+        CachedStatuses cached = cachedStatuses;
+        return cached != null ? cached.statuses().size() : REGISTERED_MODULE_COUNT;
     }
 
     public static void invalidateCache() {
@@ -54,7 +60,7 @@ public final class ModuleStatusRegistry {
             var scheduler = plugin.getSchedulerAdapter();
             boolean folia = isFolia(scheduler);
             var config = plugin.getConfig();
-            List<ModuleStatus> statuses = new ArrayList<>(20);
+            List<ModuleStatus> statuses = new ArrayList<>(REGISTERED_MODULE_COUNT);
 
         add(statuses, "Armor Stand Limiter", () -> {
             ArmorStandModule module = plugin.getArmorStandModule();
@@ -198,7 +204,10 @@ public final class ModuleStatusRegistry {
             var module = plugin.getEntityCullingModule();
             String detail = module == null
                     ? "Entity culling is unavailable."
-                    : "Hidden now: " + module.getCulledEntityCount()
+                    : (folia
+                            ? "Disabled on Folia (cross-chunk visibility scanning is not region-safe). "
+                            : "")
+                    + "Hidden now: " + module.getCulledEntityCount()
                     + ", hide operations: " + module.getTotalHideOperations()
                     + ", show failures: " + module.getShowFailureCount()
                     + ", hide failures: " + module.getHideFailureCount()
@@ -293,9 +302,8 @@ public final class ModuleStatusRegistry {
                     + ", portal " + dupeProtection.getPortalGravityBlocks()
                     + ", death " + dupeProtection.getDeathDisconnectBlocks()
                     + ", tripwire " + dupeProtection.getStringTripwireBlocks() + ").";
-            if (dupeProtection != null && dupeProtection.isMountProtectionSuppressedOnFolia()) {
-                detail = detail + " WARNING: mount inventory protection is DISABLED on Folia; "
-                        + "chested horse and minecart dupe vectors are not covered on this server.";
+            if (folia && dupeProtection != null && dupeProtection.isMountInventoryProtectionActive()) {
+                detail = detail + " Mount inventory protection: region-guarded on Folia.";
             }
             return status("Dupe Protection", enabled(config, "features.dupe-protection"), false,
                     dupeProtection != null && dupeProtection.isEnabled(), false, detail, folia);

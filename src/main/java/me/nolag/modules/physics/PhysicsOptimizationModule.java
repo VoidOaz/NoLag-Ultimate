@@ -291,13 +291,6 @@ public final class PhysicsOptimizationModule implements Listener {
                 && activeBuckets >= MIN_OSCILLATION_BUCKETS;
     }
 
-    static int dampenedCurrent(int oldCurrent, int newCurrent) {
-        if (newCurrent <= oldCurrent) {
-            return newCurrent;
-        }
-        return Math.min(newCurrent, oldCurrent + 1);
-    }
-
     static int suppressedCurrent(int oldCurrent, int newCurrent) {
         if (newCurrent > oldCurrent) {
             return oldCurrent;
@@ -573,7 +566,7 @@ public final class PhysicsOptimizationModule implements Listener {
         try {
             Block block = world.getBlockAt(x, y, z);
             if (block.getType() != Material.AIR) {
-                block.getState().update(false, true);
+                block.getState().update(true, true);
                 recoveredUpdates.increment();
             }
         } catch (RuntimeException ignored) {
@@ -893,7 +886,9 @@ public final class PhysicsOptimizationModule implements Listener {
             long expiredBeforeEpoch = currentBucket - Math.max(1L, Math.floorDiv(expirationNanos, EXPIRY_BUCKET_NANOS));
             int removed = 0;
             for (ExpiryBucket bucket : expiryBuckets) {
-                if (bucket.count == 0 || bucket.epoch == Long.MIN_VALUE || bucket.epoch > expiredBeforeEpoch) {
+                if ((bucket.count == 0 && !bucket.overflowed)
+                        || bucket.epoch == Long.MIN_VALUE
+                        || bucket.epoch > expiredBeforeEpoch) {
                     continue;
                 }
                 removed += drainBucket(bucket, nowNanos, expirationNanos);
@@ -917,7 +912,7 @@ public final class PhysicsOptimizationModule implements Listener {
                                          long expirationNanos, AtomicInteger globalTrackedCount) {
             ExpiryBucket bucket = expiryBuckets[(int) Math.floorMod(currentBucket, EXPIRY_RING_BUCKETS)];
             if (bucket.epoch != currentBucket) {
-                if (bucket.count > 0) {
+                if (bucket.count > 0 || bucket.overflowed) {
                     int drained = drainBucket(bucket, nowNanos, expirationNanos);
                     if (drained > 0 && globalTrackedCount != null) {
                         globalTrackedCount.updateAndGet(v -> Math.max(0, v - drained));
@@ -925,6 +920,7 @@ public final class PhysicsOptimizationModule implements Listener {
                 }
                 bucket.epoch = currentBucket;
                 bucket.count = 0;
+                bucket.overflowed = false;
             }
             bucket.add(key);
         }
@@ -933,6 +929,7 @@ public final class PhysicsOptimizationModule implements Listener {
             long bucketEpoch = bucket.epoch;
             int count = bucket.count;
             long[] bucketKeys = bucket.keys;
+            boolean overflowed = bucket.overflowed;
             int removed = 0;
             for (int i = 0; i < count; i++) {
                 long k = bucketKeys[i];
@@ -946,7 +943,29 @@ public final class PhysicsOptimizationModule implements Listener {
                     removed++;
                 }
             }
+            if (overflowed) {
+                boolean removedAny;
+                do {
+                    removedAny = false;
+                    int slot = 0;
+                    while (slot < keys.length) {
+                        if (!used[slot] || lastBucketEpoch[slot] != bucketEpoch) {
+                            slot++;
+                            continue;
+                        }
+                        RedstoneActivityWindow window = windows[slot];
+                        if (window != null && window.retireIfExpired(nowNanos, expirationNanos)) {
+                            removeAt(slot);
+                            removed++;
+                            removedAny = true;
+                            continue;
+                        }
+                        slot++;
+                    }
+                } while (removedAny);
+            }
             bucket.count = 0;
+            bucket.overflowed = false;
             bucket.epoch = Long.MIN_VALUE;
             return removed;
         }
@@ -1038,20 +1057,24 @@ public final class PhysicsOptimizationModule implements Listener {
             long epoch = Long.MIN_VALUE;
             long[] keys = new long[16];
             int count;
+            boolean overflowed;
 
-            void add(long key) {
+            boolean add(long key) {
                 if (count >= keys.length) {
                     if (keys.length >= MAX_SHARD_CAPACITY) {
-                        return;
+                        overflowed = true;
+                        return false;
                     }
                     keys = Arrays.copyOf(keys, Math.min(MAX_SHARD_CAPACITY, keys.length << 1));
                 }
                 keys[count++] = key;
+                return true;
             }
 
             void clear() {
                 epoch = Long.MIN_VALUE;
                 count = 0;
+                overflowed = false;
             }
         }
     }

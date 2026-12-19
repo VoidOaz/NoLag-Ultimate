@@ -28,7 +28,8 @@ import java.util.logging.Logger;
 public final class NlacNettyBridge {
     public static final String HANDLER_NAME = "nolag_anticheat";
     private static final int MAX_RETRY_ATTEMPTS = 12;
-    private static final long PACKET_COUNT_FLUSH_BATCH = 32L;
+    private static final long STABLE_INSTALL_RESET_NANOS = 5_000_000_000L;
+    private static final long CHANNEL_RECOVERY_DELAY_TICKS = 10L;
 
     private volatile boolean consoleAlertsEnabled = true;
     private volatile boolean opAlertsEnabled = true;
@@ -332,7 +333,7 @@ public final class NlacNettyBridge {
         if (entry.channel != channel) {
             detachChannelLocked(entry);
             entry.channel = channel;
-            ChannelFutureListener closeListener = future -> handleChannelClosed(entry);
+            ChannelFutureListener closeListener = future -> handleChannelClosed(entry, true);
             entry.closeListener = closeListener;
             channel.closeFuture().addListener(closeListener);
             if (entry.retired || !channel.isOpen() || entry.channel != channel) {
@@ -364,7 +365,12 @@ public final class NlacNettyBridge {
                     boolean installed = pipeline.get(HANDLER_NAME) == handler && entry.handler == handler;
                     entry.installed = installed;
                     if (installed) {
-                        entry.retryAttempts = 0;
+                        long now = System.nanoTime();
+                        if (entry.lastInstalledAtNanos == Long.MIN_VALUE
+                                || (now - entry.lastInstalledAtNanos) >= STABLE_INSTALL_RESET_NANOS) {
+                            entry.retryAttempts = 0;
+                        }
+                        entry.lastInstalledAtNanos = now;
                     } else {
                         synchronized (entry) {
                             entry.installationPending = false;
@@ -421,7 +427,7 @@ public final class NlacNettyBridge {
                 entry.retryAttempts++;
                 ensureInjectedLocked(entry);
             }
-        }, () -> handleChannelClosed(entry), 2L);
+        }, () -> handleChannelClosed(entry, false), 2L);
         entry.retryTask = task;
         if (task == null || task.isCancelled()) {
             entry.retryTask = null;
@@ -491,7 +497,10 @@ public final class NlacNettyBridge {
         }
     }
 
-    private void handleChannelClosed(PlayerChannelEntry entry) {
+    private void handleChannelClosed(PlayerChannelEntry entry, boolean allowRecovery) {
+        Player player;
+        String name;
+        UUID playerId;
         AutoTotemCheck autoTotem;
         AutoTotemCheck.Session autoTotemSession;
         BoatFlyCheck boatFly;
@@ -506,6 +515,9 @@ public final class NlacNettyBridge {
                 return;
             }
             entries.remove(entry.playerId, entry);
+            player = entry.player;
+            name = entry.name;
+            playerId = entry.playerId;
             autoTotem = entry.autoTotemCheck;
             autoTotemSession = entry.autoTotemSession;
             boatFly = entry.boatFlyCheck;
@@ -526,24 +538,100 @@ public final class NlacNettyBridge {
             retireLocked(entry);
         }
 
+        if (!allowRecovery || scheduler == null || player == null) {
+            discardClosedSessions(playerId, autoTotem, autoTotemSession, boatFly, boatFlySession,
+                    speed, speedSession, reach, reachSession);
+            return;
+        }
+
+        boolean pausedAutoTotem = autoTotem != null && autoTotemSession != null
+                && autoTotem.pauseForChannelClosed(playerId, autoTotemSession);
+        boolean pausedBoatFly = boatFly != null && boatFlySession != null
+                && boatFly.pauseForChannelClosed(playerId, boatFlySession);
+        boolean pausedSpeed = speed != null && speedSession != null
+                && speed.pauseForChannelClosed(playerId, speedSession);
+        boolean pausedReach = reach != null && reachSession != null
+                && reach.pauseForChannelClosed(playerId, reachSession);
+
+        if (!pausedAutoTotem && !pausedBoatFly && !pausedSpeed && !pausedReach) {
+            return;
+        }
+
+        Runnable cleanup = () -> {
+            if (pausedAutoTotem) {
+                autoTotem.discardClosedSession(playerId, autoTotemSession);
+            }
+            if (pausedBoatFly) {
+                boatFly.discardClosedSession(playerId, boatFlySession);
+            }
+            if (pausedSpeed) {
+                speed.discardClosedSession(playerId, speedSession);
+            }
+            if (pausedReach) {
+                reach.discardClosedSession(playerId, reachSession);
+            }
+        };
+
+        SchedulerAdapter.TaskHandle recoveryTask = scheduler.runEntityLater(player, () -> {
+            if (!player.isOnline()) {
+                cleanup.run();
+                return;
+            }
+            int restored = 0;
+            if (pausedAutoTotem && autoTotem.restoreAfterChannelClosed(playerId, autoTotemSession)) {
+                restored++;
+            } else if (pausedAutoTotem) {
+                autoTotem.discardClosedSession(playerId, autoTotemSession);
+            }
+            if (pausedBoatFly && boatFly.restoreAfterChannelClosed(playerId, boatFlySession)) {
+                restored++;
+            } else if (pausedBoatFly) {
+                boatFly.discardClosedSession(playerId, boatFlySession);
+            }
+            if (pausedSpeed && speed.restoreAfterChannelClosed(playerId, speedSession)) {
+                restored++;
+            } else if (pausedSpeed) {
+                speed.discardClosedSession(playerId, speedSession);
+            }
+            if (pausedReach && reach.restoreAfterChannelClosed(playerId, reachSession)) {
+                restored++;
+            } else if (pausedReach) {
+                reach.discardClosedSession(playerId, reachSession);
+            }
+            if (restored > 0 && logger != null) {
+                logger.warning("[NLAC] Packet monitoring was lost while " + name
+                        + " remained online; restored " + restored + " check session(s).");
+            }
+        }, cleanup, CHANNEL_RECOVERY_DELAY_TICKS);
+
+        if (recoveryTask == null || recoveryTask.isCancelled()) {
+            cleanup.run();
+        }
+    }
+
+    private static void discardClosedSessions(
+            UUID playerId,
+            AutoTotemCheck autoTotem, AutoTotemCheck.Session autoTotemSession,
+            BoatFlyCheck boatFly, BoatFlyCheck.Session boatFlySession,
+            SpeedCheck speed, SpeedCheck.Session speedSession,
+            ReachCheck reach, ReachCheck.PlayerData reachSession
+    ) {
         if (autoTotem != null && autoTotemSession != null) {
-            autoTotem.handleChannelClosed(entry.playerId, autoTotemSession);
+            autoTotem.discardClosedSession(playerId, autoTotemSession);
         }
         if (boatFly != null && boatFlySession != null) {
-            boatFly.handleChannelClosed(entry.playerId, boatFlySession);
+            boatFly.discardClosedSession(playerId, boatFlySession);
         }
         if (speed != null && speedSession != null) {
-            speed.handleChannelClosed(entry.playerId, speedSession);
+            speed.discardClosedSession(playerId, speedSession);
         }
         if (reach != null && reachSession != null) {
-            reach.handleChannelClosed(entry.playerId, reachSession);
+            reach.discardClosedSession(playerId, reachSession);
         }
     }
 
     private final class BridgeHandler extends ChannelDuplexHandler {
         private final PlayerChannelEntry entry;
-        private long batchClassified;
-        private long batchUnclassified;
 
         private BridgeHandler(PlayerChannelEntry entry) {
             this.entry = entry;
@@ -554,30 +642,13 @@ public final class NlacNettyBridge {
             if (message != null && !entry.retired && entry.handler == this) {
                 InboundPacketKind kind = INBOUND_KINDS.get(message.getClass());
                 if (kind != InboundPacketKind.OTHER) {
-                    if (++batchClassified >= PACKET_COUNT_FLUSH_BATCH) {
-                        classifiedPackets.add(batchClassified);
-                        batchClassified = 0L;
-                    }
+                    classifiedPackets.increment();
                     dispatchInbound(kind, message);
                 } else {
-                    if (++batchUnclassified >= PACKET_COUNT_FLUSH_BATCH) {
-                        unclassifiedPackets.add(batchUnclassified);
-                        batchUnclassified = 0L;
-                    }
+                    unclassifiedPackets.increment();
                 }
             }
             super.channelRead(context, message);
-        }
-
-        private void flushCounters() {
-            if (batchClassified > 0L) {
-                classifiedPackets.add(batchClassified);
-                batchClassified = 0L;
-            }
-            if (batchUnclassified > 0L) {
-                unclassifiedPackets.add(batchUnclassified);
-                batchUnclassified = 0L;
-            }
         }
 
         @Override
@@ -636,17 +707,23 @@ public final class NlacNettyBridge {
 
         @Override
         public void channelInactive(ChannelHandlerContext context) throws Exception {
-            flushCounters();
-            handleChannelClosed(entry);
+            handleChannelClosed(entry, true);
             super.channelInactive(context);
         }
 
         @Override
         public void handlerRemoved(ChannelHandlerContext context) {
-            flushCounters();
-            if (entry.handler == this) {
-                entry.installed = false;
-                entry.installationPending = false;
+            synchronized (entry) {
+                if (entry.handler == this) {
+                    entry.installed = false;
+                    entry.installationPending = false;
+                    entry.handler = null;
+                    Channel currentChannel = entry.channel;
+                    if (!entry.retired && entry.hasAnyCheck() && entries.get(entry.playerId) == entry
+                            && currentChannel != null && currentChannel.isOpen()) {
+                        scheduleRetryLocked(entry);
+                    }
+                }
             }
         }
 
@@ -671,6 +748,7 @@ public final class NlacNettyBridge {
         private volatile ChannelFutureListener closeListener;
         private volatile SchedulerAdapter.TaskHandle retryTask;
         private volatile int retryAttempts;
+        private volatile long lastInstalledAtNanos = Long.MIN_VALUE;
 
         private volatile AutoTotemCheck autoTotemCheck;
         private volatile AutoTotemCheck.Session autoTotemSession;

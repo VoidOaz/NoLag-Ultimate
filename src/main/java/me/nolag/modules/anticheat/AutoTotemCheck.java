@@ -36,12 +36,15 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public final class AutoTotemCheck implements Listener {
+    private static final int MAX_CHANNEL_RECOVERIES = 5;
+    private static final long FALLBACK_ALERT_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(5L);
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final long INHUMAN_HOTBAR_SWAP_NANOS = TimeUnit.MILLISECONDS.toNanos(50);
     private static final long INHUMAN_SWAP_REACTION_NANOS = TimeUnit.MILLISECONDS.toNanos(60);
@@ -317,8 +320,9 @@ public final class AutoTotemCheck implements Listener {
 
         ItemStack previousOffHand = player.getInventory().getItemInOffHand();
         ItemStack newOffHand = event.getOffHandItem();
+        Material previousOffHandType = previousOffHand == null ? Material.AIR : previousOffHand.getType();
         boolean becameTotem = newOffHand != null && newOffHand.getType() == Material.TOTEM_OF_UNDYING
-                && previousOffHand.getType() != Material.TOTEM_OF_UNDYING;
+                && previousOffHandType != Material.TOTEM_OF_UNDYING;
         if (!becameTotem) return;
 
         long now = System.nanoTime();
@@ -360,8 +364,7 @@ public final class AutoTotemCheck implements Listener {
     private void resetTransientState(Player player) {
         Session session = sessions.get(player.getUniqueId());
         if (session != null) {
-            session.lastTotemUseNanos.set(Long.MIN_VALUE);
-            session.resetPacketBurst();
+            session.resetTransientState();
         }
     }
 
@@ -385,12 +388,37 @@ public final class AutoTotemCheck implements Listener {
 
     private void retire(Session session) {
         session.active = false;
-        session.lastTotemUseNanos.set(Long.MIN_VALUE);
-        session.resetPacketBurst();
+        session.resetTransientState();
         nettyBridge.unregisterAutoTotem(session.id, session);
     }
 
-    void handleChannelClosed(UUID playerId, Session session) {
+    boolean pauseForChannelClosed(UUID playerId, Session session) {
+        if (sessions.get(playerId) != session) {
+            return false;
+        }
+        session.active = false;
+        session.lastTotemUseNanos.set(Long.MIN_VALUE);
+        session.resetPacketBurst();
+        if (session.channelRecoveries.incrementAndGet() > MAX_CHANNEL_RECOVERIES) {
+            if (sessions.remove(playerId, session)) {
+                logger.warning("[NLAC] AutoTotem monitoring lost for " + session.name
+                        + " after repeated channel closes.");
+            }
+            return false;
+        }
+        return true;
+    }
+
+    boolean restoreAfterChannelClosed(UUID playerId, Session session) {
+        if (!isEnabled() || sessions.get(playerId) != session || session.active || !session.player.isOnline()) {
+            return false;
+        }
+        session.active = true;
+        nettyBridge.registerAutoTotem(session.player, this, session);
+        return true;
+    }
+
+    void discardClosedSession(UUID playerId, Session session) {
         if (sessions.remove(playerId, session)) {
             session.active = false;
             session.lastTotemUseNanos.set(Long.MIN_VALUE);
@@ -398,10 +426,13 @@ public final class AutoTotemCheck implements Listener {
         }
     }
 
+    void handleChannelClosed(UUID playerId, Session session) {
+        discardClosedSession(playerId, session);
+    }
+
     void onInboundPacket(Session session, NlacNettyBridge.InboundPacketKind kind, Object message, long now) {
         if (!session.active || !isEnabled()) return;
         if (session.lastTotemUseNanos.get() == Long.MIN_VALUE) return;
-        long sequence = session.nextPacketSequence();
         Class<?> messageClass = message.getClass();
         switch (kind) {
             case CONTAINER_CLICK -> {
@@ -412,16 +443,21 @@ public final class AutoTotemCheck implements Listener {
                     } else {
                         try {
                             int containerId = (int) clickAccessors.containerId().invokeExact(message);
-                            int clickedSlot = (int) clickAccessors.slot().invokeExact(message);
                             int button = clickAccessors.button() == null
                                     ? -1 : (int) clickAccessors.button().invokeExact(message);
                             Object clickType = clickAccessors.clickType() == null
                                     ? null : clickAccessors.clickType().invokeExact(message);
-                            boolean touchesOffhand = touchesOffhand(containerId, clickedSlot, button, clickType,
-                                    clickAccessors.changedSlots(), message);
-                            if (containerId == 0 || touchesOffhand) {
-                                session.recordInventoryPacket(now, touchesOffhand, sequence, settings);
+                            boolean isOffhandSwap = button == HOTBAR_OFFHAND_SWAP_BUTTON
+                                    && isEnumConstant(clickType, "SWAP");
+                            if (containerId != 0 && !isOffhandSwap) {
+                                return;
                             }
+                            int clickedSlot = isOffhandSwap
+                                    ? -1 : (int) clickAccessors.slot().invokeExact(message);
+                            boolean touchesOffhand = isOffhandSwap || touchesOffhand(
+                                    containerId, clickedSlot, button, clickType,
+                                    clickAccessors.changedSlots(), message);
+                            session.recordInventoryPacket(now, touchesOffhand, settings);
                         } catch (Throwable failure) {
                             if (failure instanceof Error error) throw error;
                             logPacketFailure(session, failure);
@@ -438,7 +474,7 @@ public final class AutoTotemCheck implements Listener {
                         try {
                             int slot = (int) carriedAccessors.slot().invokeExact(message);
                             if (slot >= 0 && slot <= 8) {
-                                session.recordHotbarSwitchPacket(now, slot, sequence, settings);
+                                session.recordHotbarSwitchPacket(now, slot, settings);
                             }
                         } catch (Throwable failure) {
                             if (failure instanceof Error error) throw error;
@@ -456,7 +492,7 @@ public final class AutoTotemCheck implements Listener {
                         try {
                             Object actionValue = actionAccessors.action().invokeExact(message);
                             if (isEnumConstant(actionValue, SWAP_ACTION_NAME)) {
-                                session.recordSwapPacket(now, sequence, settings);
+                                session.recordSwapPacket(now, settings);
                             }
                         } catch (Throwable failure) {
                             if (failure instanceof Error error) throw error;
@@ -482,7 +518,7 @@ public final class AutoTotemCheck implements Listener {
         Settings currentSettings = settings;
         if (useAt == Long.MIN_VALUE) return;
 
-        if (lagGuard.shouldSuppress(refillAt)) {
+        if (lagGuard.isUnstable(refillAt)) {
             session.resetPacketBurst();
             return;
         }
@@ -501,17 +537,41 @@ public final class AutoTotemCheck implements Listener {
         long useSequence = session.lastTotemUsePacketSequence;
         long packetEvidenceWindowNanos = Math.min(maximumDelayNanos,
                 currentSettings.instantRefillDelayNanos() + latencyAllowanceNanos);
-        boolean packetEvidence;
-        if (nettyBridge.isInstalled(session.id)) {
-            packetEvidence = delayNanos <= packetEvidenceWindowNanos
-                    && session.hasOffhandPacketEvidence(useAt, refillAt, useSequence, currentSettings,
-                            latencyAllowanceNanos);
-        } else {
+        boolean packetMonitoringActive = nettyBridge.isInstalled(session.id);
+        if (!packetMonitoringActive) {
             long bukkitFallbackWindowNanos = Math.min(packetEvidenceWindowNanos,
                     BUKKIT_FALLBACK_REFILL_NANOS + latencyAllowanceNanos);
-            packetEvidence = delayNanos <= bukkitFallbackWindowNanos;
+            session.resetPacketBurst();
+            if (delayNanos > bukkitFallbackWindowNanos || session.enforcementScheduled.get()) {
+                return;
+            }
+            if (lagGuard.shouldSuppress(refillAt)) {
+                return;
+            }
+            long lastAlert = session.lastFallbackAlertNanos.get();
+            if (lastAlert == Long.MIN_VALUE || refillAt - lastAlert >= FALLBACK_ALERT_COOLDOWN_NANOS) {
+                if (session.lastFallbackAlertNanos.compareAndSet(lastAlert, refillAt)) {
+                    detections.increment();
+                    notifyOperators(session, 1, currentSettings);
+                }
+            }
+            if (currentSettings.kickEnabled()
+                    && currentSettings.requirePacketEvidenceForKick()
+                    && session.kickSkippedNoPacketWarningLogged.compareAndSet(false, true)) {
+                logger.warning("[NLAC] AutoTotem kick disabled for " + session.name
+                        + " while Netty packet monitoring is unavailable; alert-only fallback active.");
+            }
+            return;
         }
+
+        boolean packetEvidence = delayNanos <= packetEvidenceWindowNanos
+                && session.hasOffhandPacketEvidence(useAt, refillAt, useSequence, currentSettings,
+                        latencyAllowanceNanos);
         if (!packetEvidence) {
+            session.resetPacketBurst();
+            return;
+        }
+        if (lagGuard.shouldSuppress(refillAt)) {
             session.resetPacketBurst();
             return;
         }
@@ -526,6 +586,10 @@ public final class AutoTotemCheck implements Listener {
         boolean shouldNotify = false;
 
         synchronized (session.packetLock) {
+            if (session.enforcementScheduled.get()) {
+                session.resetPacketBurstLocked();
+                return;
+            }
             long first = session.firstConfirmationNanos;
             if (first == Long.MIN_VALUE
                     || confirmedAt - first < 0L
@@ -580,12 +644,9 @@ public final class AutoTotemCheck implements Listener {
             return;
         }
         if (currentSettings.requirePacketEvidenceForKick() && !nettyBridge.isInstalled(session.id)) {
-            if (player.isOnline() && session.active && nettyBridge.isPacketMonitoringSupported()) {
-                nettyBridge.registerAutoTotem(player, this, session);
-            }
             if (session.kickSkippedNoPacketWarningLogged.compareAndSet(false, true)) {
                 logger.warning("[NLAC] AutoTotem kick skipped for " + session.name
-                        + " because Netty packet monitoring is not installed (require-packet-evidence-for-kick=true).");
+                        + " because Netty packet monitoring is not installed.");
             }
             session.enforcementScheduled.set(false);
             return;
@@ -771,11 +832,13 @@ public final class AutoTotemCheck implements Listener {
         private final AtomicBoolean enforcementScheduled = new AtomicBoolean();
         private final AtomicBoolean packetFailureLogged = new AtomicBoolean();
         private final AtomicBoolean kickSkippedNoPacketWarningLogged = new AtomicBoolean();
+        private final AtomicInteger channelRecoveries = new AtomicInteger();
         private final Object packetLock = new Object();
         private volatile boolean active = true;
         private volatile boolean lastKickCancelled;
         private final AtomicLong lastTotemUseNanos = new AtomicLong(Long.MIN_VALUE);
-        private final AtomicLong packetSequence = new AtomicLong();
+        private final AtomicLong lastFallbackAlertNanos = new AtomicLong(Long.MIN_VALUE);
+        private long packetSequence;
         private volatile long lastTotemUsePacketSequence;
         private long lastInventoryPacketSequence;
         private long lastOffhandPacketSequence;
@@ -804,8 +867,8 @@ public final class AutoTotemCheck implements Listener {
             this.name = player.getName();
         }
 
-        private long nextPacketSequence() {
-            return packetSequence.incrementAndGet();
+        private long nextPacketSequenceLocked() {
+            return ++packetSequence;
         }
 
         private void ensureBurstWindow(long now, Settings settings) {
@@ -831,8 +894,9 @@ public final class AutoTotemCheck implements Listener {
             }
         }
 
-        private void recordInventoryPacket(long now, boolean touchesOffhand, long sequence, Settings settings) {
+        private void recordInventoryPacket(long now, boolean touchesOffhand, Settings settings) {
             synchronized (packetLock) {
+                long sequence = nextPacketSequenceLocked();
                 ensureBurstWindow(now, settings);
                 packetBurstCount++;
                 lastInventoryPacketSequence = sequence;
@@ -845,8 +909,9 @@ public final class AutoTotemCheck implements Listener {
             }
         }
 
-        private void recordHotbarSwitchPacket(long now, int slot, long sequence, Settings settings) {
+        private void recordHotbarSwitchPacket(long now, int slot, Settings settings) {
             synchronized (packetLock) {
+                long sequence = nextPacketSequenceLocked();
                 ensureBurstWindow(now, settings);
                 hotbarSwitchCount++;
                 lastHotbarSwitchNanos = now;
@@ -865,8 +930,9 @@ public final class AutoTotemCheck implements Listener {
             }
         }
 
-        private void recordSwapPacket(long now, long sequence, Settings settings) {
+        private void recordSwapPacket(long now, Settings settings) {
             synchronized (packetLock) {
+                long sequence = nextPacketSequenceLocked();
                 ensureBurstWindow(now, settings);
                 swapPacketCount++;
                 lastSwapPacketNanos = now;
@@ -905,8 +971,19 @@ public final class AutoTotemCheck implements Listener {
 
         private void beginTotemUseWindow(long now) {
             synchronized (packetLock) {
-                lastTotemUsePacketSequence = packetSequence.get();
+                lastTotemUsePacketSequence = packetSequence;
                 lastTotemUseNanos.set(now);
+                resetPacketBurstLocked();
+            }
+        }
+
+        private void resetTransientState() {
+            synchronized (packetLock) {
+                lastTotemUseNanos.set(Long.MIN_VALUE);
+                lastTotemUsePacketSequence = packetSequence;
+                firstConfirmationNanos = Long.MIN_VALUE;
+                confirmations = 0;
+                lastNotifiedConfirmations = 0;
                 resetPacketBurstLocked();
             }
         }
@@ -1030,14 +1107,14 @@ public final class AutoTotemCheck implements Listener {
             return new Settings(
                     pluginEnabled && config.getBoolean(root + "enabled", true),
                     config.getBoolean(root + "kick.enabled", false),
-                    config.getBoolean(root + "detection.require-packet-evidence-for-kick", true),
-                    clamp(config.getInt(root + "packet.minimum-click-packets", 2), 2, 10),
-                    clamp(config.getDouble(root + "packet.minimum-rate-per-second", 24.0d), 10.0d, 100.0d),
-                    millis(config.getInt(root + "packet.window-ms", 750), 500, 1500),
-                    millis(config.getInt(root + "detection.maximum-refill-delay-ms", 1000), 500, 2000),
-                    millis(config.getInt(root + "detection.instant-refill-delay-ms", 350), 150, 500),
-                    clamp(config.getInt(root + "detection.required-confirmations", 3), 1, 5),
-                    millis(config.getInt(root + "detection.confirmation-window-ms", 30000), 10000, 300000),
+                    true,
+                    2,
+                    24.0d,
+                    millis(750, 500, 1500),
+                    millis(1000, 500, 2000),
+                    millis(350, 150, 500),
+                    3,
+                    millis(30000, 10000, 300000),
                     text(config.getString(root + "messages.kick"), "&c[NLAC] AutoTotem detected."),
                     text(config.getString(root + "messages.alert"), "&8[&cNLAC&8] &e{player} &7| &c{type} suspicion detected &7| &e{confirmations}/{required}")
             );
@@ -1051,10 +1128,6 @@ public final class AutoTotemCheck implements Listener {
 
         private static int clamp(int value, int minimum, int maximum) {
             return Math.max(minimum, Math.min(maximum, value));
-        }
-
-        private static double clamp(double value, double minimum, double maximum) {
-            return Double.isFinite(value) ? Math.max(minimum, Math.min(maximum, value)) : minimum;
         }
 
         private static long millis(int value, int minimum, int maximum) {

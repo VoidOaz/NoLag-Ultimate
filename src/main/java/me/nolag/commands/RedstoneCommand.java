@@ -11,6 +11,7 @@ import org.bukkit.entity.Player;
 
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Function;
 
 public final class RedstoneCommand implements SubCommand {
 
@@ -124,8 +125,8 @@ public final class RedstoneCommand implements SubCommand {
         if (args.length == 6) {
             executeAtCoordinates(ctx, args, target -> {
                 module.unfreeze(target);
-                ctx.prefixed("&aFreeze lifted for &f" + describe(target)
-                        + "&a and its redstone evidence was cleared.");
+                return "&aFreeze lifted for &f" + describe(target)
+                        + "&a and its redstone evidence was cleared.";
             });
             return;
         }
@@ -168,7 +169,7 @@ public final class RedstoneCommand implements SubCommand {
                 } else {
                     module.unexemptBlock(target);
                 }
-                ctx.prefixed((exempt ? "&aExempted &f" : "&aRemoved exemption for &f") + describe(target));
+                return (exempt ? "&aExempted &f" : "&aRemoved exemption for &f") + describe(target);
             });
             return;
         }
@@ -213,7 +214,7 @@ public final class RedstoneCommand implements SubCommand {
         action.accept(target);
     }
 
-    private void executeAtCoordinates(CommandContext ctx, String[] args, java.util.function.Consumer<Block> action) {
+    private void executeAtCoordinates(CommandContext ctx, String[] args, Function<Block, String> action) {
         World world = args[2] == null ? null : Bukkit.getWorld(args[2]);
         if (world == null) {
             ctx.prefixed("&cUnknown world: &f" + args[2]);
@@ -230,10 +231,27 @@ public final class RedstoneCommand implements SubCommand {
             ctx.prefixed("&cInvalid coordinates. Usage: &f" + usage(ctx.label()));
             return;
         }
+        if (y < world.getMinHeight() || y >= world.getMaxHeight()) {
+            ctx.prefixed("&cY coordinate out of world bounds (&f"
+                    + world.getMinHeight() + ".." + (world.getMaxHeight() - 1) + "&c).");
+            return;
+        }
+        int chunkX = x >> 4;
+        int chunkZ = z >> 4;
         Location targetLocation = new Location(world, x, y, z);
         var scheduler = plugin.getSchedulerAdapter();
         if (scheduler != null) {
-            var handle = scheduler.runRegion(targetLocation, () -> action.accept(world.getBlockAt(x, y, z)));
+            var handle = scheduler.runRegion(targetLocation, () -> {
+                if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                    ctx.prefixedSafe("&cChunk is not loaded at &f"
+                            + world.getName() + " " + x + " " + y + " " + z + "&c.");
+                    return;
+                }
+                String feedback = action.apply(world.getBlockAt(x, y, z));
+                if (feedback != null) {
+                    ctx.prefixedSafe(feedback);
+                }
+            });
             if (handle == null || handle.isCancelled()) {
                 ctx.prefixed("&cScheduler unavailable; could not access block at &f"
                         + world.getName() + " " + x + " " + y + " " + z + "&c.");
@@ -241,7 +259,15 @@ public final class RedstoneCommand implements SubCommand {
             return;
         }
         if (Bukkit.isPrimaryThread()) {
-            action.accept(world.getBlockAt(x, y, z));
+            if (!world.isChunkLoaded(chunkX, chunkZ)) {
+                ctx.prefixedSafe("&cChunk is not loaded at &f"
+                        + world.getName() + " " + x + " " + y + " " + z + "&c.");
+                return;
+            }
+            String feedback = action.apply(world.getBlockAt(x, y, z));
+            if (feedback != null) {
+                ctx.prefixedSafe(feedback);
+            }
         } else {
             ctx.prefixed("&cScheduler unavailable; could not access block safely.");
         }

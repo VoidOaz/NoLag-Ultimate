@@ -12,6 +12,7 @@ import org.bukkit.entity.Item;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.ItemMergeEvent;
 import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.inventory.ItemStack;
 
@@ -451,6 +452,26 @@ public final class ItemStackerModule implements Listener {
             return;
         }
 
+        ItemMergeEvent mergeEvent = new ItemMergeEvent(source, target);
+        Bukkit.getPluginManager().callEvent(mergeEvent);
+        if (mergeEvent.isCancelled()) {
+            return;
+        }
+        if (!enabled || source == target || !isUsableItem(source) || !canReceive(target)
+                || !sameOwnership(source, target)) {
+            return;
+        }
+        sourceStack = source.getItemStack();
+        targetStack = target.getItemStack();
+        if (!sourceStack.isSimilar(targetStack)) {
+            return;
+        }
+        capacity = targetStack.getMaxStackSize() - targetStack.getAmount();
+        moved = Math.min(capacity, sourceStack.getAmount());
+        if (moved <= 0) {
+            return;
+        }
+
         int pickupDelay = Math.max(source.getPickupDelay(), target.getPickupDelay());
         int livedTicks = Math.max(1, Math.min(source.getTicksLived(), target.getTicksLived()));
 
@@ -468,11 +489,6 @@ public final class ItemStackerModule implements Listener {
             source.setItemStack(sourceStack);
             source.setPickupDelay(pickupDelay);
             source.setTicksLived(livedTicks);
-        }
-
-        ItemExpiryModule expiryModule = plugin.getItemExpiryModule();
-        if (expiryModule != null && expiryModule.isEnabled()) {
-            expiryModule.onItemsMerged(source, target, sourceConsumed);
         }
     }
 

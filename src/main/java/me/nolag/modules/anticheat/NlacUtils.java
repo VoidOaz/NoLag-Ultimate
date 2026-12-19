@@ -1,57 +1,63 @@
 package me.nolag.modules.anticheat;
 
+import org.bukkit.Bukkit;
+import org.bukkit.World;
+
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicLong;
 
 final class NlacUtils {
+    static final long NO_GRACE = Long.MIN_VALUE;
     private static final MethodHandles.Lookup PUBLIC_LOOKUP = MethodHandles.publicLookup();
     private static final MethodHandles.Lookup PRIVATE_LOOKUP = MethodHandles.lookup();
+    private static final MethodHandle OWNED_BY_REGION_WORLD_CHUNK = findOwnedByRegionWorldChunk();
 
     private NlacUtils() {
     }
 
-    record GraceState(long untilNanos) {
-        static final GraceState NONE = new GraceState(Long.MIN_VALUE);
-    }
-
-    static GraceState extendGrace(AtomicReference<GraceState> stateRef, long now, long durationNanos) {
+    static long extendGrace(AtomicLong untilRef, long now, long durationNanos) {
         long until = now + durationNanos;
-        if (until == Long.MIN_VALUE) {
-            until = Long.MIN_VALUE + 1L;
+        if (until == NO_GRACE) {
+            until = NO_GRACE + 1L;
         }
-        long targetUntil = until;
-        return stateRef.updateAndGet(current ->
-                current.untilNanos() != Long.MIN_VALUE && current.untilNanos() - targetUntil >= 0L
-                        ? current
-                        : new GraceState(targetUntil));
+        while (true) {
+            long current = untilRef.get();
+            if (current != NO_GRACE && current - until >= 0L) {
+                return current;
+            }
+            if (untilRef.compareAndSet(current, until)) {
+                return until;
+            }
+        }
     }
 
-    static boolean clearExpiredGrace(AtomicReference<GraceState> stateRef, long now) {
-        GraceState current = stateRef.get();
-        if (current.untilNanos() == Long.MIN_VALUE || now - current.untilNanos() < 0L) {
+    static boolean clearExpiredGrace(AtomicLong untilRef, long now) {
+        long current = untilRef.get();
+        if (current == NO_GRACE || now - current < 0L) {
             return false;
         }
-        return stateRef.compareAndSet(current, GraceState.NONE);
+        return untilRef.compareAndSet(current, NO_GRACE);
     }
 
-    static boolean isGraceActive(GraceState state, long now) {
-        return state != null && state.untilNanos() != Long.MIN_VALUE && now - state.untilNanos() < 0L;
+    static boolean isGraceActive(long untilNanos, long now) {
+        return untilNanos != NO_GRACE && now - untilNanos < 0L;
     }
 
-    static long activeGraceUntil(GraceState state, long now) {
-        return isGraceActive(state, now) ? state.untilNanos() : Long.MIN_VALUE;
+    static long activeGraceUntil(long untilNanos, long now) {
+        return isGraceActive(untilNanos, now) ? untilNanos : NO_GRACE;
     }
 
-    static long activeGraceUntil(GraceState state, long previousUntil, long now) {
-        long currentUntil = activeGraceUntil(state, now);
-        if (previousUntil != Long.MIN_VALUE && now - previousUntil < 0L
-                && (currentUntil == Long.MIN_VALUE || previousUntil - currentUntil > 0L)) {
+    static long activeGraceUntil(long currentUntil, long previousUntil, long now) {
+        long activeCurrent = activeGraceUntil(currentUntil, now);
+        if (previousUntil != NO_GRACE && now - previousUntil < 0L
+                && (activeCurrent == NO_GRACE || previousUntil - activeCurrent > 0L)) {
             return previousUntil;
         }
-        return currentUntil;
+        return activeCurrent;
     }
 
     static long minNanos(long a, long b) {
@@ -63,6 +69,9 @@ final class NlacUtils {
     }
 
     static MethodHandle unreflectMethod(Method method) throws IllegalAccessException {
+        if (method == null) {
+            return null;
+        }
         if (Modifier.isPublic(method.getModifiers())
                 && Modifier.isPublic(method.getDeclaringClass().getModifiers())) {
             return PUBLIC_LOOKUP.unreflect(method);
@@ -70,7 +79,7 @@ final class NlacUtils {
         if (method.trySetAccessible()) {
             return PRIVATE_LOOKUP.unreflect(method);
         }
-        return PUBLIC_LOOKUP.unreflect(method);
+        return null;
     }
 
     static int floor(double value) {
@@ -82,10 +91,38 @@ final class NlacUtils {
     }
 
     static double clamp(double value, double minimum, double maximum) {
+        if (Double.isNaN(value)) return minimum;
         return Math.max(minimum, Math.min(maximum, value));
     }
 
     static int clampInt(int value, int minimum, int maximum) {
         return Math.max(minimum, Math.min(maximum, value));
+    }
+
+    static boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ) {
+        if (world == null) {
+            return false;
+        }
+        if (OWNED_BY_REGION_WORLD_CHUNK == null) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+        try {
+            return (boolean) OWNED_BY_REGION_WORLD_CHUNK.invokeExact(world, chunkX, chunkZ);
+        } catch (Error error) {
+            throw error;
+        } catch (Throwable ignored) {
+            return Bukkit.getServer() == null || Bukkit.isPrimaryThread();
+        }
+    }
+
+    private static MethodHandle findOwnedByRegionWorldChunk() {
+        try {
+            return PUBLIC_LOOKUP.findStatic(
+                    Bukkit.class,
+                    "isOwnedByCurrentRegion",
+                    MethodType.methodType(boolean.class, World.class, int.class, int.class));
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError ignored) {
+            return null;
+        }
     }
 }

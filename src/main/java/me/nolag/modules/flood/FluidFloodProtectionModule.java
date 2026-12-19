@@ -98,7 +98,6 @@ public final class FluidFloodProtectionModule implements Listener {
     private final Map<UUID, PlayerState> players = new ConcurrentHashMap<>();
     private final Map<UUID, WorldState> worlds = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> whitelistedWorldCache = new ConcurrentHashMap<>();
-    private final AtomicBoolean legacyWarningLogged = new AtomicBoolean();
     private final AtomicBoolean foliaWarningLogged = new AtomicBoolean();
     private final LongAdder cancelledFlows = new LongAdder();
     private final LongAdder suppressedMachines = new LongAdder();
@@ -194,14 +193,6 @@ public final class FluidFloodProtectionModule implements Listener {
                     + "event-based protection stays active without the background maintenance task.");
         }
 
-        var config = plugin.getConfig();
-        if ((config.getBoolean("features.fluid-flood-protection.break-machine-components", false)
-                || config.getBoolean("features.fluid-flood-protection.neutralize-fluid", false)
-                || config.getBoolean("features.fluid-flood-protection.neutralize-ice", false))
-                && legacyWarningLogged.compareAndSet(false, true)) {
-            plugin.getLogger().warning("[NoLag] Fluid flood legacy block-edit options are ignored; protection only cancels future events and never deletes existing blocks.");
-        }
-
         if (runtimeDisabled && next.enabled && foliaWarningLogged.compareAndSet(false, true)) {
             plugin.getLogger().warning("[NoLag] FluidFloodProtection is disabled on Folia because its flood correlation state is global.");
         }
@@ -259,6 +250,7 @@ public final class FluidFloodProtectionModule implements Listener {
         players.clear();
         worlds.clear();
         whitelistedWorldCache.clear();
+        REUSABLE_INSPECTION.remove();
     }
 
     private void startMaintenanceTaskIfNeeded() {
@@ -2331,48 +2323,45 @@ public final class FluidFloodProtectionModule implements Listener {
             machineNeutralizedComponent = prefixComponent.append(deserializeSafely(
                     cfg.getString("messages.flood.machine-neutralized", "&cSuspicious fluid activity was temporarily restricted.")));
 
-            maxFlowCellsPerWorld = clamp(cfg.getInt(base + "max-flow-cells-per-world", 128), 16, 512);
-            machineInspectionRadius = clamp(cfg.getInt(base + "machine-inspection-radius", 2), 1, 4);
-            maxInspectionBlocks = clamp(cfg.getInt(base + "max-inspection-blocks", 96), 32, 256);
-            maxDeepInspectionsPerTick = clamp(cfg.getInt(base + "max-deep-inspections-per-tick", 4), 1, 32);
-            machineTrackRadiusBlocks = clamp(cfg.getInt(base + "machine-track-radius", 10), 4, 16);
-            maxMachineTracks = clamp(cfg.getInt(base + "max-machine-tracks", 48), 8, 128);
-            maxDispenserTracks = clamp(cfg.getInt(base + "max-dispenser-tracks", 4096), 64, 16384);
-            maxEmergencyZoneChunks = clamp(cfg.getInt(base + "max-emergency-zone-chunks", 1024), 64, 8192);
-            maxWatchZoneChunks = clamp(cfg.getInt(base + "max-watch-zone-chunks", 2048), 64, 16384);
-            machineMinPulses = clamp(cfg.getInt(base + "machine-min-pulses", 3), 2, 8);
-            machineBreakConfidence = clamp(cfg.getInt(base + "machine-break-confidence", 16), 10, 22);
-            emergencyChunkRadius = clamp(cfg.getInt(base + "emergency-chunk-radius", 1), 0, 2);
-            flowBurstThreshold = clamp(cfg.getInt(base + "flow-burst-threshold", 128), 16, 512);
-            criticalFlowBurstThreshold = Math.max(flowBurstThreshold,
-                    clamp(cfg.getInt(base + "critical-flow-burst-threshold", 256), 32, 1024));
-            minimumSourceSignals = clamp(cfg.getInt(base + "minimum-source-signals", 16), 2, 128);
-            playerSourceBurstThreshold = clamp(cfg.getInt(base + "player-source-burst-threshold", 12), 4, 64);
-            criticalSourceBurstThreshold = Math.max(playerSourceBurstThreshold,
-                    clamp(cfg.getInt(base + "critical-source-burst-threshold", 20), 6, 96));
-            compactSourceThreshold = clamp(cfg.getInt(base + "compact-source-threshold", 8), 3, 32);
-            sourceCompactRadiusBlocks = clamp(cfg.getInt(base + "source-compact-radius-blocks", 4), 2, 8);
-            minimumDispenserRedstoneSignals = clamp(cfg.getInt(base + "minimum-dispenser-redstone-signals", 1), 1, 8);
-            dispenserMaxPulses = clamp(cfg.getInt(base + "dispenser-max-pulses", 10), 6, 32);
-            flowBurstSignalCount = clamp(cfg.getInt(base + "flow-burst-signal-count", 4), 1, 16);
-            playerSourceSignalCount = clamp(cfg.getInt(base + "player-source-signal-count", 2), 1, 16);
+            maxFlowCellsPerWorld = 128;
+            machineInspectionRadius = 2;
+            maxInspectionBlocks = 96;
+            maxDeepInspectionsPerTick = 4;
+            machineTrackRadiusBlocks = 10;
+            maxMachineTracks = 48;
+            maxDispenserTracks = 4096;
+            maxEmergencyZoneChunks = 1024;
+            maxWatchZoneChunks = 2048;
+            machineMinPulses = 3;
+            machineBreakConfidence = 16;
+            emergencyChunkRadius = 1;
+            flowBurstThreshold = 128;
+            criticalFlowBurstThreshold = 256;
+            minimumSourceSignals = 16;
+            playerSourceBurstThreshold = 12;
+            criticalSourceBurstThreshold = 20;
+            compactSourceThreshold = 8;
+            sourceCompactRadiusBlocks = 4;
+            minimumDispenserRedstoneSignals = 1;
+            dispenserMaxPulses = 10;
+            flowBurstSignalCount = 4;
+            playerSourceSignalCount = 2;
 
-            flowAnalysisIntervalNanos = millis(cfg.getLong(base + "flow-analysis-interval-ms", 200L), 50L, 1_000L);
-            flowWindowNanos = millis(cfg.getLong(base + "flow-window-ms", 1_000L), 250L, 5_000L);
-            flowCellTtlNanos = millis(cfg.getLong(base + "flow-cell-ttl-ms", 6_000L), 1_000L, 30_000L);
-            machinePulseWindowNanos = millis(cfg.getLong(base + "machine-pulse-window-ms", 1_800L), 500L, 5_000L);
-            pistonInspectionCooldownNanos = millis(cfg.getLong(base + "piston-inspection-cooldown-ms", 1_500L), 100L, 5_000L);
-            machineInspectionCooldownNanos = millis(cfg.getLong(base + "machine-inspection-cooldown-ms", 250L), 50L, 1_000L);
-            machineTrackTtlNanos = millis(cfg.getLong(base + "machine-track-ttl-ms", 4_000L), 1_000L, 15_000L);
-            machineNeutralizeCooldownNanos = millis(cfg.getLong(base + "machine-neutralize-cooldown-ms", 5_000L), 1_000L, 30_000L);
-            emergencyThrottleNanos = millis(cfg.getLong(base + "emergency-throttle-ms", 3_500L), 500L, 15_000L);
-            emergencyMaxLifetimeNanos = millis(cfg.getLong(base + "emergency-max-duration-ms", 14_000L),
-                    emergencyThrottleNanos / NANO_PER_MILLI, 60_000L);
-            watchWindowNanos = millis(cfg.getLong(base + "watch-window-ms", 6_000L), 1_000L, 30_000L);
-            sourceWindowNanos = millis(cfg.getLong(base + "source-window-ms", 2_500L), 500L, 10_000L);
-            dispenserWindowNanos = millis(cfg.getLong(base + "dispenser-window-ms", 1_200L), 250L, 5_000L);
-            dispenserTtlNanos = millis(cfg.getLong(base + "dispenser-ttl-ms", 10_000L), 2_000L, 60_000L);
-            playerStateTtlNanos = millis(cfg.getLong(base + "player-state-expire-ms", 90_000L), 10_000L, 600_000L);
+            flowAnalysisIntervalNanos = 200L * NANO_PER_MILLI;
+            flowWindowNanos = 1_000L * NANO_PER_MILLI;
+            flowCellTtlNanos = 6_000L * NANO_PER_MILLI;
+            machinePulseWindowNanos = 1_800L * NANO_PER_MILLI;
+            pistonInspectionCooldownNanos = 1_500L * NANO_PER_MILLI;
+            machineInspectionCooldownNanos = 250L * NANO_PER_MILLI;
+            machineTrackTtlNanos = 4_000L * NANO_PER_MILLI;
+            machineNeutralizeCooldownNanos = 5_000L * NANO_PER_MILLI;
+            emergencyThrottleNanos = 3_500L * NANO_PER_MILLI;
+            emergencyMaxLifetimeNanos = 14_000L * NANO_PER_MILLI;
+            watchWindowNanos = 6_000L * NANO_PER_MILLI;
+            sourceWindowNanos = 2_500L * NANO_PER_MILLI;
+            dispenserWindowNanos = 1_200L * NANO_PER_MILLI;
+            dispenserTtlNanos = 10_000L * NANO_PER_MILLI;
+            playerStateTtlNanos = 90_000L * NANO_PER_MILLI;
         }
 
         Settings(int machineMinPulses, int machineBreakConfidence, int flowBurstSignalCount,
@@ -2439,15 +2428,6 @@ public final class FluidFloodProtectionModule implements Listener {
             } catch (RuntimeException failure) {
                 return Component.text(raw == null ? "" : raw);
             }
-        }
-
-        private static long millis(long value, long min, long max) {
-            long clamped = Math.max(min, Math.min(max, value));
-            return clamped * NANO_PER_MILLI;
-        }
-
-        private static int clamp(int value, int min, int max) {
-            return Math.max(min, Math.min(max, value));
         }
     }
 }

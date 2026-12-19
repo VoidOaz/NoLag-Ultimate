@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 
 public final class TNTProtectionModule implements Listener {
@@ -96,16 +97,9 @@ public final class TNTProtectionModule implements Listener {
         antiTntChainEnabled = config.getBoolean("features.anti-tnt-chain", true);
         maxPrimedTntPerChunk = Math.max(1, Math.min(1_000,
                 config.getInt("tnt-protection.max-primed-tnt-per-chunk", 25)));
-        dropSuppressionThreshold = Math.max(1, Math.min(10_000,
-                config.getInt("tnt-protection.drop-suppression-threshold",
-                        config.getInt("tnt-protection.yield-zero-threshold", 120))));
-        double configuredYield = config.getDouble("tnt-protection.drop-suppression-yield",
-                config.getDouble("tnt-protection.yield-zero-value", 0.35D));
-        dropSuppressionYield = (float) (Double.isFinite(configuredYield)
-                ? Math.max(0.0D, Math.min(1.0D, configuredYield)) : 0.35D);
-        double configuredTpsGate = config.getDouble("tnt-protection.drop-suppression-tps-gate", 18.5D);
-        dropSuppressionTpsGate = Double.isFinite(configuredTpsGate)
-                ? Math.max(0.0D, Math.min(20.0D, configuredTpsGate)) : 18.5D;
+        dropSuppressionThreshold = 120;
+        dropSuppressionYield = 0.35F;
+        dropSuppressionTpsGate = 18.5D;
         disableExplosionFire = config.getBoolean("tnt-protection.disable-explosion-fire", true);
 
         if (tntProtectionEnabled) {
@@ -212,7 +206,23 @@ public final class TNTProtectionModule implements Listener {
         }
         if (!entity.isValid() || entity.isDead() || !isTrackedExplosive(entity)) {
             unregister(entityId);
+            return;
         }
+        Location currentLocation = entity.getLocation();
+        World currentWorld = currentLocation.getWorld();
+        if (currentWorld != null) {
+            ChunkKey currentKey = new ChunkKey(
+                    currentWorld.getUID(),
+                    currentLocation.getBlockX() >> 4,
+                    currentLocation.getBlockZ() >> 4);
+            if (needsChunkReassignment(expected, currentKey)) {
+                updateTrackedEntityChunk(entity, currentLocation);
+            }
+        }
+    }
+
+    static boolean needsChunkReassignment(ChunkKey expected, ChunkKey current) {
+        return expected != null && current != null && !expected.equals(current);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -304,6 +314,56 @@ public final class TNTProtectionModule implements Listener {
             }
             registerEntityLocked(entity, key, state);
         }
+        scheduleFoliaTntMovementTracking(entity);
+    }
+
+    private void scheduleFoliaTntMovementTracking(Entity entity) {
+        SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+        if (scheduler == null || !scheduler.isFolia() || !(entity instanceof TNTPrimed)) {
+            return;
+        }
+        UUID entityId = entity.getUniqueId();
+        AtomicReference<SchedulerAdapter.TaskHandle> handleRef = new AtomicReference<>();
+        SchedulerAdapter.TaskHandle handle = scheduler.runEntityTimer(entity, () -> {
+            if (!tntProtectionEnabled || !entity.isValid() || entity.isDead()) {
+                unregister(entityId);
+                SchedulerAdapter.TaskHandle active = handleRef.get();
+                if (active != null && !active.isCancelled()) {
+                    active.cancel();
+                }
+                return;
+            }
+            Location location = entity.getLocation();
+            World currentWorld = location.getWorld();
+            if (currentWorld == null) {
+                return;
+            }
+            ChunkKey expected;
+            synchronized (trackingLock) {
+                expected = trackedEntities.get(entityId);
+            }
+            if (expected == null) {
+                SchedulerAdapter.TaskHandle active = handleRef.get();
+                if (active != null && !active.isCancelled()) {
+                    active.cancel();
+                }
+                return;
+            }
+            ChunkKey current = new ChunkKey(
+                    currentWorld.getUID(),
+                    location.getBlockX() >> 4,
+                    location.getBlockZ() >> 4);
+            if (needsChunkReassignment(expected, current)) {
+                updateTrackedEntityChunk(entity, location);
+            }
+        }, () -> unregister(entityId), MOVEMENT_TRACK_INTERVAL_TICKS, MOVEMENT_TRACK_INTERVAL_TICKS);
+        handleRef.set(handle);
+        if (handle == null || handle.isCancelled()) {
+            return;
+        }
+        if (!tntProtectionEnabled || !entity.isValid() || entity.isDead()) {
+            handle.cancel();
+        }
     }
 
     private List<Entity> scanLoadedExplosives(World world, int chunkX, int chunkZ, UUID excludedEntityId) {
@@ -368,7 +428,7 @@ public final class TNTProtectionModule implements Listener {
     }
 
     private void updateTrackedEntityChunk(Entity entity, Location location) {
-        if (location == null || !(entity instanceof ExplosiveMinecart)
+        if (location == null || !isTrackedExplosive(entity)
                 || !tntProtectionEnabled || !entity.isValid() || entity.isDead()) {
             return;
         }
@@ -558,7 +618,7 @@ public final class TNTProtectionModule implements Listener {
     public void onEntityTeleport(EntityTeleportEvent event) {
         Entity entity = event.getEntity();
         if (tntProtectionEnabled && event.getTo() != null
-                && entity instanceof ExplosiveMinecart) {
+                && isTrackedExplosive(entity)) {
             updateTrackedEntityChunk(entity, event.getTo());
         }
     }

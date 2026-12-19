@@ -60,6 +60,7 @@ public final class EntityAIOptimizationModule implements Listener {
     private static final int DEFAULT_ENTITIES_PER_RUN = 500;
     private static final long MAX_SCAN_NANOS = 2_000_000L;
     private static final int MAX_TRACKED_CHUNKS_PER_WORLD = 32_768;
+    private static final int SEED_CHUNKS_PER_RUN = 256;
     private static final int MAX_RECOVERY_SNAPSHOT_IDS = 50_000;
     private static final long RECOVERY_FLUSH_INTERVAL_NANOS = 5_000_000_000L;
     private static final String RECOVERY_FILE_NAME = "entity-ai-recovery.txt";
@@ -72,6 +73,7 @@ public final class EntityAIOptimizationModule implements Listener {
     private final Set<UUID> orphanedCrashEntityIds = ConcurrentHashMap.newKeySet();
     private final ConcurrentMap<UUID, Set<Long>> loadedChunksByWorld = new ConcurrentHashMap<>();
     private final Set<UUID> seededWorlds = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, PendingWorldSeed> pendingWorldSeeds = new HashMap<>();
     private final Map<UUID, List<Location>> cachedPlayerLocationsByWorld = new HashMap<>();
     private final Object recoveryFileLock = new Object();
     private final AtomicBoolean recoveryWriteInFlight = new AtomicBoolean();
@@ -110,7 +112,7 @@ public final class EntityAIOptimizationModule implements Listener {
         boolean wasRunning = aiTask != null && !aiTask.isCancelled();
         loadConfiguration();
 
-        if (!enabled || plugin.getSchedulerAdapter().isFolia()) {
+        if (!enabled || isFolia()) {
             stop();
         } else if (!wasRunning) {
             startTask();
@@ -118,6 +120,7 @@ public final class EntityAIOptimizationModule implements Listener {
             resetScanState();
             loadedChunksByWorld.clear();
             seededWorlds.clear();
+            pendingWorldSeeds.clear();
         }
     }
 
@@ -127,14 +130,17 @@ public final class EntityAIOptimizationModule implements Listener {
         activationRange = finiteClamp(
                 config.getDouble("optimization.activation-range.range", 48.0), 48.0, 8.0, 256.0);
         rangeSquared = activationRange * activationRange;
-        entitiesPerRun = Math.max(50, Math.min(5_000,
-                config.getInt("optimization.activation-range.entities-per-run", DEFAULT_ENTITIES_PER_RUN)));
-        emergencyMSPT = finiteClamp(
-                config.getDouble("optimization.activation-range.emergency-mspt", 55.0), 55.0, 1.0, 200.0);
+        entitiesPerRun = DEFAULT_ENTITIES_PER_RUN;
+        emergencyMSPT = 55.0D;
+    }
+
+    private boolean isFolia() {
+        var scheduler = plugin.getSchedulerAdapter();
+        return scheduler != null && scheduler.isFolia();
     }
 
     public boolean isEnabled() {
-        return enabled && !plugin.getSchedulerAdapter().isFolia();
+        return enabled && !isFolia();
     }
 
     public synchronized void startTask() {
@@ -146,6 +152,7 @@ public final class EntityAIOptimizationModule implements Listener {
         }
         resetScanState();
         seededWorlds.clear();
+        pendingWorldSeeds.clear();
         loadedChunksByWorld.clear();
         var scheduler = plugin.getSchedulerAdapter();
         if (!enabled || scheduler == null || scheduler.isFolia()) {
@@ -174,14 +181,18 @@ public final class EntityAIOptimizationModule implements Listener {
         restoreDisabledEntities();
         loadedChunksByWorld.clear();
         seededWorlds.clear();
+        pendingWorldSeeds.clear();
         cachedPlayerLocationsByWorld.clear();
-        orphanedCrashEntityIds.clear();
         recoverySnapshotDirty = false;
-        if (aiDisabledEntities.isEmpty()) {
+        if (aiDisabledEntities.isEmpty() && orphanedCrashEntityIds.isEmpty()) {
             deleteRecoverySnapshotFile();
         } else {
-            writeRecoverySnapshotToDisk(new ArrayList<>(aiDisabledEntities.keySet()), -1L);
+            List<UUID> combined = new ArrayList<>(aiDisabledEntities.size() + orphanedCrashEntityIds.size());
+            combined.addAll(aiDisabledEntities.keySet());
+            combined.addAll(orphanedCrashEntityIds);
+            writeRecoverySnapshotToDisk(combined, -1L);
         }
+        orphanedCrashEntityIds.clear();
     }
 
     private void resetScanState() {
@@ -194,23 +205,67 @@ public final class EntityAIOptimizationModule implements Listener {
         entityCursor = 0;
     }
 
-    private void ensureWorldChunksSeeded(World world) {
+    private void ensureWorldChunksSeeded(World world, long deadline) {
         UUID worldId = world.getUID();
-        if (!seededWorlds.add(worldId)) {
+        if (seededWorlds.contains(worldId)) {
             return;
         }
         Set<Long> tracked = loadedChunksByWorld.computeIfAbsent(
                 worldId, ignored -> ConcurrentHashMap.newKeySet());
-        for (Chunk chunk : world.getLoadedChunks()) {
-            if (tracked.size() >= MAX_TRACKED_CHUNKS_PER_WORLD) {
-                break;
+        if (tracked.size() >= MAX_TRACKED_CHUNKS_PER_WORLD) {
+            pendingWorldSeeds.remove(worldId);
+            seededWorlds.add(worldId);
+            return;
+        }
+        PendingWorldSeed pending = pendingWorldSeeds.get(worldId);
+        if (pending == null) {
+            Chunk[] loaded = world.getLoadedChunks();
+            if (loaded.length == 0) {
+                seededWorlds.add(worldId);
+                return;
             }
-            tracked.add(packChunk(chunk.getX(), chunk.getZ()));
+            pending = new PendingWorldSeed(loaded);
+            pendingWorldSeeds.put(worldId, pending);
+        }
+        int remaining = Math.min(pending.chunks.length - pending.cursor,
+                MAX_TRACKED_CHUNKS_PER_WORLD - tracked.size());
+        int batchLimit = nextSeedBatchLimit(remaining, SEED_CHUNKS_PER_RUN);
+        int processed = 0;
+        while (processed < batchLimit && pending.cursor < pending.chunks.length
+                && tracked.size() < MAX_TRACKED_CHUNKS_PER_WORLD
+                && (processed == 0 || System.nanoTime() < deadline)) {
+            Chunk chunk = pending.chunks[pending.cursor];
+            pending.chunks[pending.cursor] = null;
+            pending.cursor++;
+            processed++;
+            if (chunk != null && chunk.isLoaded()) {
+                tracked.add(packChunk(chunk.getX(), chunk.getZ()));
+            }
+        }
+        if (pending.cursor >= pending.chunks.length || tracked.size() >= MAX_TRACKED_CHUNKS_PER_WORLD) {
+            pendingWorldSeeds.remove(worldId);
+            seededWorlds.add(worldId);
+        }
+    }
+
+    static int nextSeedBatchLimit(int remaining, int perSliceLimit) {
+        if (remaining <= 0 || perSliceLimit <= 0) {
+            return 0;
+        }
+        return Math.min(remaining, perSliceLimit);
+    }
+
+    private static final class PendingWorldSeed {
+        final Chunk[] chunks;
+        int cursor;
+
+        PendingWorldSeed(Chunk[] chunks) {
+            this.chunks = chunks;
         }
     }
 
     private void recordLoadedChunk(Chunk chunk) {
-        if (plugin.getSchedulerAdapter().isFolia()) {
+        if (isFolia()) {
             return;
         }
         Set<Long> tracked = loadedChunksByWorld.computeIfAbsent(
@@ -354,7 +409,7 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     private void optimizeEntityAI() {
-        if (plugin.getSchedulerAdapter().isFolia()
+        if (isFolia()
                 || (plugin.getWorldModule() != null && plugin.getWorldModule().shouldPauseBackgroundWork())) {
             return;
         }
@@ -375,10 +430,14 @@ public final class EntityAIOptimizationModule implements Listener {
         if (!throttling) {
             restoreTrackedDisabledEntitiesBounded(entitiesPerRun, deadline);
             resetScanState();
-            if (!enabled && aiDisabledEntities.isEmpty() && aiTask != null) {
-                aiTask.cancel();
-                aiTask = null;
-                return;
+            if (!enabled && aiDisabledEntities.isEmpty()) {
+                synchronized (this) {
+                    if (!enabled && aiDisabledEntities.isEmpty() && aiTask != null) {
+                        aiTask.cancel();
+                        aiTask = null;
+                        return;
+                    }
+                }
             }
             if (enabled && aiDisabledEntities.isEmpty()
                     && Double.isFinite(currentTps) && currentTps >= 19.5D
@@ -416,9 +475,13 @@ public final class EntityAIOptimizationModule implements Listener {
 
                     if (worldCursor >= scanWorlds.size()) {
                         resetScanState();
-                        if (!enabled && aiTask != null) {
-                            aiTask.cancel();
-                            aiTask = null;
+                        if (!enabled) {
+                            synchronized (this) {
+                                if (!enabled && aiTask != null) {
+                                    aiTask.cancel();
+                                    aiTask = null;
+                                }
+                            }
                         }
                         return;
                     }
@@ -427,7 +490,7 @@ public final class EntityAIOptimizationModule implements Listener {
                     if (Bukkit.getWorld(candidate.getUID()) != candidate) {
                         continue;
                     }
-                    ensureWorldChunksSeeded(candidate);
+                    ensureWorldChunksSeeded(candidate, deadline);
                     Set<Long> worldChunks = loadedChunksByWorld.get(candidate.getUID());
                     if (worldChunks == null || worldChunks.isEmpty()) {
                         continue;
@@ -550,7 +613,7 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     private int restoreTrackedDisabledEntitiesBounded(int maxEntities, long deadline) {
-        if (plugin.getSchedulerAdapter().isFolia() || aiDisabledEntities.isEmpty() || maxEntities <= 0) {
+        if (isFolia() || aiDisabledEntities.isEmpty() || maxEntities <= 0) {
             return 0;
         }
         int handled = 0;
@@ -585,17 +648,44 @@ public final class EntityAIOptimizationModule implements Listener {
 
     private void applyDisableEntityAI(LivingEntity entity, UUID entityId, WeakReference<LivingEntity> ref) {
         try {
+            if (!markAiDisabledKey(entity, aiDisabledKey)) {
+                aiDisabledEntities.remove(entityId, ref);
+                return;
+            }
             entity.setAI(false);
             recoverySnapshotDirty = true;
         } catch (RuntimeException | LinkageError failure) {
             try {
-                if (entity.isValid() && !entity.isDead() && !entity.hasAI()) {
-                    entity.setAI(true);
+                if (entity.isValid() && !entity.isDead()) {
+                    if (!entity.hasAI()) {
+                        entity.setAI(true);
+                    }
+                    clearAiDisabledKey(entity, aiDisabledKey);
                 }
             } catch (RuntimeException | LinkageError ignored) {
             }
             aiDisabledEntities.remove(entityId, ref);
         }
+    }
+
+    static boolean markAiDisabledKey(LivingEntity entity, NamespacedKey key) {
+        if (entity == null || key == null) {
+            return false;
+        }
+        entity.getPersistentDataContainer().set(key, PersistentDataType.BYTE, (byte) 1);
+        return true;
+    }
+
+    static boolean clearAiDisabledKey(LivingEntity entity, NamespacedKey key) {
+        if (entity == null || key == null) {
+            return false;
+        }
+        var container = entity.getPersistentDataContainer();
+        if (container.has(key, PersistentDataType.BYTE)) {
+            container.remove(key);
+            return true;
+        }
+        return false;
     }
 
     private boolean restoreEntityAI(LivingEntity entity, boolean requireValid) {
@@ -618,9 +708,7 @@ public final class EntityAIOptimizationModule implements Listener {
             if (!entity.hasAI()) {
                 entity.setAI(true);
             }
-            if (entity.getPersistentDataContainer().has(aiDisabledKey, PersistentDataType.BYTE)) {
-                entity.getPersistentDataContainer().remove(aiDisabledKey);
-            }
+            clearAiDisabledKey(entity, aiDisabledKey);
             if (removeFromMap && aiDisabledEntities.remove(entityId) != null) {
                 recoverySnapshotDirty = true;
             }
@@ -807,6 +895,7 @@ public final class EntityAIOptimizationModule implements Listener {
         UUID worldId = event.getWorld().getUID();
         loadedChunksByWorld.remove(worldId);
         seededWorlds.remove(worldId);
+        pendingWorldSeeds.remove(worldId);
         cachedPlayerLocationsByWorld.remove(worldId);
     }
 
@@ -818,7 +907,7 @@ public final class EntityAIOptimizationModule implements Listener {
         var tpsMonitor = plugin.getTPSMonitor();
         double currentTps = tpsMonitor != null ? tpsMonitor.getTPS() : 20.0D;
         double currentMspt = tpsMonitor != null ? tpsMonitor.getMSPT() : 0.0D;
-        boolean restoreAll = !enabled || plugin.getSchedulerAdapter().isFolia()
+        boolean restoreAll = !enabled || isFolia()
                 || !shouldThrottle(currentTps, currentMspt, emergencyMSPT, throttlingActive);
 
         for (Entity entity : event.getEntities()) {
@@ -827,10 +916,13 @@ public final class EntityAIOptimizationModule implements Listener {
             }
             UUID entityId = living.getUniqueId();
             boolean wasOrphaned = orphanedCrashEntityIds.remove(entityId);
-            boolean legacyMarked = !living.hasAI()
-                    && living.getPersistentDataContainer().has(aiDisabledKey, PersistentDataType.BYTE);
+            boolean hasMarkedKey = living.getPersistentDataContainer().has(aiDisabledKey, PersistentDataType.BYTE);
+            boolean legacyMarked = !living.hasAI() && hasMarkedKey;
             WeakReference<LivingEntity> trackedRef = aiDisabledEntities.get(entityId);
             if (!legacyMarked && !wasOrphaned && trackedRef == null) {
+                if (hasMarkedKey && living.hasAI()) {
+                    clearAiDisabledKey(living, aiDisabledKey);
+                }
                 continue;
             }
             aiDisabledEntities.put(entityId, new WeakReference<>(living));
@@ -849,9 +941,7 @@ public final class EntityAIOptimizationModule implements Listener {
             if (!entity.hasAI()) {
                 entity.setAI(true);
             }
-            if (entity.getPersistentDataContainer().has(aiDisabledKey, PersistentDataType.BYTE)) {
-                entity.getPersistentDataContainer().remove(aiDisabledKey);
-            }
+            clearAiDisabledKey(entity, aiDisabledKey);
         } catch (RuntimeException | LinkageError failure) {
             plugin.getLogger().warning("Could not restore entity AI on unload for " + entityId + ": " + failure.getMessage());
         }
@@ -904,7 +994,7 @@ public final class EntityAIOptimizationModule implements Listener {
     }
 
     public int trimCaches() {
-        if (plugin.getSchedulerAdapter().isFolia()) {
+        if (isFolia()) {
             int size = aiDisabledEntities.size();
             aiDisabledEntities.clear();
             return size;

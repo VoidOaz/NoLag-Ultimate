@@ -29,8 +29,10 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -210,7 +212,10 @@ public final class ChunkOptimizationModule implements Listener {
             distanceStepsApplied.add(Math.abs(pressure - previousPressure));
         }
 
-        if (pressure != previousPressure || (pressure > 0 && hasRecoverableExternalStates(current))) {
+        boolean pendingIdleRestore = pressure == 0
+                && (hasAnyOwnedWorldDistances() || hasAnyOwnedPlayerViews());
+        if (pressure != previousPressure || pendingIdleRestore
+                || (pressure > 0 && hasRecoverableExternalStates(current))) {
             applyCurrentDistances();
         }
 
@@ -251,17 +256,82 @@ public final class ChunkOptimizationModule implements Listener {
         final int viewReduction = current.currentViewReduction();
         final int simulationReduction = current.currentSimulationReduction();
         final long expectedGeneration = trackingGeneration;
-        for (World world : Bukkit.getWorlds()) {
-            boolean hasPlayers = !world.getPlayers().isEmpty();
-            applyWorldDistances(world,
-                    hasPlayers ? viewReduction : 0,
-                    hasPlayers ? simulationReduction : 0,
-                    expectedGeneration);
+        if (!foliaServer) {
+            for (World world : Bukkit.getWorlds()) {
+                boolean hasPlayers = !world.getPlayers().isEmpty();
+                applyWorldDistances(world,
+                        hasPlayers ? viewReduction : 0,
+                        hasPlayers ? simulationReduction : 0,
+                        expectedGeneration);
+            }
+            for (Player player : Bukkit.getOnlinePlayers()) {
+                applyPlayerDistance(player, viewReduction, expectedGeneration);
+            }
+            refreshDistanceModified();
+            return;
         }
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            runForPlayer(player, () -> applyPlayerDistance(player, viewReduction, expectedGeneration));
+
+        List<Player> onlinePlayers = new ArrayList<>(Bukkit.getOnlinePlayers());
+        if (onlinePlayers.isEmpty()) {
+            for (World world : Bukkit.getWorlds()) {
+                applyWorldDistances(world, 0, 0, expectedGeneration);
+            }
+            refreshDistanceModified();
+            return;
         }
-        refreshDistanceModified();
+
+        Set<UUID> populatedWorldIds = ConcurrentHashMap.newKeySet();
+        AtomicInteger remaining = new AtomicInteger(onlinePlayers.size());
+        Runnable finishAll = () -> {
+            if (remaining.decrementAndGet() == 0) {
+                runGlobalIfNeeded(() -> {
+                    PressureController latest = controller;
+                    if (latest == null
+                            || !shouldApplyTrackedUpdate(shuttingDown, latest.settings().enabled(),
+                            trackingGeneration, expectedGeneration)) {
+                        refreshDistanceModified();
+                        return;
+                    }
+                    for (World world : Bukkit.getWorlds()) {
+                        boolean hasPlayers = populatedWorldIds.contains(world.getUID());
+                        applyWorldDistances(world,
+                                hasPlayers ? viewReduction : 0,
+                                hasPlayers ? simulationReduction : 0,
+                                expectedGeneration);
+                    }
+                    refreshDistanceModified();
+                });
+            }
+        };
+
+        for (Player player : onlinePlayers) {
+            AtomicBoolean completed = new AtomicBoolean(false);
+            Runnable markDone = () -> {
+                if (completed.compareAndSet(false, true)) {
+                    finishAll.run();
+                }
+            };
+            if (shuttingDown || !plugin.isEnabled()) {
+                markDone.run();
+                continue;
+            }
+            TaskHandle handle = plugin.getSchedulerAdapter().runEntity(player, () -> {
+                try {
+                    if (player.isOnline()) {
+                        World playerWorld = player.getWorld();
+                        if (playerWorld != null) {
+                            populatedWorldIds.add(playerWorld.getUID());
+                        }
+                    }
+                    applyPlayerDistance(player, viewReduction, expectedGeneration);
+                } finally {
+                    markDone.run();
+                }
+            }, markDone);
+            if (handle == null || handle.isCancelled()) {
+                markDone.run();
+            }
+        }
     }
 
     private void applyWorldDistances(World world, int viewReduction, int simulationReduction,
@@ -456,10 +526,12 @@ public final class ChunkOptimizationModule implements Listener {
                 || (previous != null && previous.ownsView() && actualPlayerView == previous.viewDistance()));
         if (!nextExternalView && !ownsView && actualPlayerView == baseView) {
             appliedPlayerDistances.remove(player.getUniqueId());
+            refreshDistanceModified();
             return;
         }
         appliedPlayerDistances.put(player.getUniqueId(), new PlayerApplyState(
                 actualPlayerView, ownsView, nextExternalView, nextStableCycles));
+        refreshDistanceModified();
         if (!nextExternalView && !viewMatches) {
             logPartialFineOnce(lastPartialPlayerLogNanos,
                     "Player view distance target was not accepted; will retry.");
@@ -509,16 +581,19 @@ public final class ChunkOptimizationModule implements Listener {
             return;
         }
         if (!foliaServer) {
-            restoreAllWorldsSynchronously();
+            boolean allWorldsRestored = restoreAllWorldsSynchronously();
+            boolean allPlayersRestored = true;
             for (Player player : Bukkit.getOnlinePlayers()) {
                 PlayerBaseline baseline = playerBaselines.get(player.getUniqueId());
                 PlayerApplyState applied = appliedPlayerDistances.get(player.getUniqueId());
                 if (baseline != null && applied != null) {
-                    restorePlayerView(player, applied, resolvePlayerRestoreDistance(baseline.viewDistance()),
-                            worldBaselineFor(player.getWorld()));
+                    if (!restorePlayerView(player, applied, resolvePlayerRestoreDistance(baseline.viewDistance()),
+                            worldBaselineFor(player.getWorld()))) {
+                        allPlayersRestored = false;
+                    }
                 }
             }
-            clearTracking();
+            clearRestoredTracking(allWorldsRestored, allPlayersRestored);
             return;
         }
 
@@ -526,18 +601,16 @@ public final class ChunkOptimizationModule implements Listener {
         final AtomicInteger pendingRestores = new AtomicInteger(1);
         final AtomicBoolean finalized = new AtomicBoolean();
         final AtomicBoolean preserveWorldTracking = new AtomicBoolean();
+        final AtomicBoolean allPlayersRestored = new AtomicBoolean(true);
         final Runnable completeRestore = () -> {
             if (pendingRestores.decrementAndGet() == 0 && finalized.compareAndSet(false, true)) {
-                if (preserveWorldTracking.get()) {
-                    clearNonWorldTrackingIfGeneration(restoreGeneration);
-                } else {
-                    clearTrackingIfGeneration(restoreGeneration);
-                }
+                finalizeRestoreTrackingIfGeneration(restoreGeneration,
+                        !preserveWorldTracking.get(), allPlayersRestored.get());
             }
         };
 
         scheduleFoliaWorldRestore(forShutdown, pendingRestores, preserveWorldTracking, completeRestore);
-        scheduleFoliaPlayerRestores(forShutdown, pendingRestores, completeRestore);
+        scheduleFoliaPlayerRestores(forShutdown, pendingRestores, allPlayersRestored, completeRestore);
         completeRestore.run();
     }
 
@@ -547,31 +620,35 @@ public final class ChunkOptimizationModule implements Listener {
             return;
         }
         if (isGlobalTickThread()) {
-            restoreAllWorldsSynchronously();
+            if (!restoreAllWorldsSynchronously()) {
+                preserveWorldTracking.set(true);
+            }
         } else if (plugin.isEnabled()) {
             pendingRestores.incrementAndGet();
             TaskHandle handle = plugin.getSchedulerAdapter().runGlobal(() -> {
                 try {
-                    restoreAllWorldsSynchronously();
+                    if (!restoreAllWorldsSynchronously()) {
+                        preserveWorldTracking.set(true);
+                    }
                 } finally {
                     completeRestore.run();
                 }
             });
             if (handle == null || handle.isCancelled()) {
                 pendingRestores.decrementAndGet();
-                preserveWorldTracking.set(forShutdown);
+                preserveWorldTracking.set(true);
                 plugin.getLogger().warning("Could not schedule global world distance restoration on Folia; "
-                        + "modified world distances may stay reduced.");
+                        + "keeping tracked world baselines for retry.");
             }
         } else {
-            preserveWorldTracking.set(forShutdown);
+            preserveWorldTracking.set(true);
             plugin.getLogger().warning("Folia plugin is already disabled before global world distance "
                     + "restoration could be scheduled; keeping world baselines for unload restoration.");
         }
     }
 
     private void scheduleFoliaPlayerRestores(boolean forShutdown, AtomicInteger pendingRestores,
-                                             Runnable completeRestore) {
+                                             AtomicBoolean allPlayersRestored, Runnable completeRestore) {
         int unscheduledPlayers = 0;
         for (Player player : Bukkit.getOnlinePlayers()) {
             if (!player.isOnline()) {
@@ -584,17 +661,25 @@ public final class ChunkOptimizationModule implements Listener {
             }
             int restoreTarget = resolvePlayerRestoreDistance(baseline.viewDistance());
             if (isOwnedByCurrentRegion(player)) {
-                restorePlayerView(player, applied, restoreTarget, worldBaselines.get(player.getWorld().getUID()));
+                if (!restorePlayerView(player, applied, restoreTarget,
+                        worldBaselines.get(player.getWorld().getUID()))) {
+                    allPlayersRestored.set(false);
+                }
             } else if (plugin.isEnabled()) {
                 pendingRestores.incrementAndGet();
                 TaskHandle handle = plugin.getSchedulerAdapter().runEntity(player, () -> {
                     try {
-                        restorePlayerView(player, applied, restoreTarget,
-                                worldBaselines.get(player.getWorld().getUID()));
+                        if (!restorePlayerView(player, applied, restoreTarget,
+                                worldBaselines.get(player.getWorld().getUID()))) {
+                            allPlayersRestored.set(false);
+                        }
                     } finally {
                         completeRestore.run();
                     }
-                }, completeRestore);
+                }, () -> {
+                    allPlayersRestored.set(false);
+                    completeRestore.run();
+                });
                 if (handle == null || handle.isCancelled()) {
                     pendingRestores.decrementAndGet();
                     unscheduledPlayers++;
@@ -604,32 +689,48 @@ public final class ChunkOptimizationModule implements Listener {
             }
         }
         if (unscheduledPlayers > 0) {
+            allPlayersRestored.set(false);
             plugin.getLogger().warning("Could not schedule Folia entity distance restoration for "
                     + unscheduledPlayers + " player(s)" + (forShutdown ? " during plugin disable." : "."));
         }
     }
 
-    private void restorePlayerView(Player player, PlayerApplyState applied, int restoreTarget,
-                                   WorldBaseline worldBaseline) {
+    private boolean restorePlayerView(Player player, PlayerApplyState applied, int restoreTarget,
+                                      WorldBaseline worldBaseline) {
         if (!player.isOnline()) {
-            return;
+            appliedPlayerDistances.remove(player.getUniqueId(), applied);
+            return true;
         }
         int observed = nativeApi.getPlayerViewDistance(player, restoreTarget);
         if (shouldRestoreAxis(applied.ownsView(), observed, applied.viewDistance())
                 && isRestorableDistance(restoreTarget)) {
-            if (nativeApi.setPlayerViewDistance(player, restoreTarget)
-                    && restoreTarget == -1) {
+            if (!nativeApi.setPlayerViewDistance(player, restoreTarget)) {
+                plugin.getLogger().warning("Failed to restore view distance for player '"
+                        + player.getName() + "' to " + restoreTarget + "; keeping applied state for retry.");
+                refreshDistanceModified();
+                return false;
+            }
+            if (restoreTarget == -1) {
                 WorldBaseline effectiveBaseline = worldBaseline != null
                         ? worldBaseline : worldBaselineFor(player.getWorld());
                 int afterReset = nativeApi.getPlayerViewDistance(player, -1);
                 int worldView = clampDistance(nativeApi.getWorldViewDistance(
                         player.getWorld(), effectiveBaseline.viewDistance()));
                 if (afterReset != -1 && afterReset != worldView && afterReset == applied.viewDistance()) {
-                    nativeApi.setPlayerViewDistance(player, clampDistance(effectiveBaseline.viewDistance()));
+                    int fallbackTarget = clampDistance(effectiveBaseline.viewDistance());
+                    if (!nativeApi.setPlayerViewDistance(player, fallbackTarget)) {
+                        plugin.getLogger().warning("Failed to apply fallback world view distance "
+                                + fallbackTarget + " for player '" + player.getName()
+                                + "'; keeping applied state for retry.");
+                        refreshDistanceModified();
+                        return false;
+                    }
                 }
             }
         }
         appliedPlayerDistances.remove(player.getUniqueId(), applied);
+        refreshDistanceModified();
+        return true;
     }
 
     private boolean hasAnyOwnedWorldDistances() {
@@ -658,46 +759,106 @@ public final class ChunkOptimizationModule implements Listener {
         distanceModified = hasAnyOwnedWorldDistances() || hasAnyOwnedPlayerViews();
     }
 
-    private void restoreAllWorldsSynchronously() {
+    private boolean restoreAllWorldsSynchronously() {
+        boolean allSucceeded = true;
         for (World world : Bukkit.getWorlds()) {
-            restoreSingleWorld(world);
+            if (!restoreSingleWorld(world)) {
+                allSucceeded = false;
+            }
         }
+        return allSucceeded;
     }
 
-    private void restoreSingleWorld(World world) {
+    private boolean restoreSingleWorld(World world) {
         UUID worldId = world.getUID();
         WorldBaseline baseline = worldBaselines.get(worldId);
         WorldApplyState applied = appliedWorldDistances.get(worldId);
         if (baseline == null || applied == null) {
-            return;
+            return true;
         }
+
+        int currentView = nativeApi.getWorldViewDistance(world, baseline.viewDistance());
+        int currentSend = nativeApi.getWorldSendViewDistance(world, baseline.sendViewDistance());
+        int currentSimulation = nativeApi.getWorldSimulationDistance(world, baseline.simulationDistance());
 
         WorldRestorePlan plan = planWorldRestore(
                 applied.ownsView(), applied.ownsSend(), applied.ownsSimulation(),
                 baseline.viewDistance(), baseline.sendViewDistance(), baseline.simulationDistance(),
-                nativeApi.getWorldViewDistance(world, baseline.viewDistance()),
-                nativeApi.getWorldSendViewDistance(world, baseline.sendViewDistance()),
-                nativeApi.getWorldSimulationDistance(world, baseline.simulationDistance()),
+                currentView, currentSend, currentSimulation,
                 applied.values().viewDistance(), applied.values().sendViewDistance(),
                 applied.values().simulationDistance()
         );
-        if (plan.restoreView()) {
-            nativeApi.setWorldViewDistance(world, baseline.viewDistance());
+
+        boolean viewFailed = plan.restoreView()
+                && !nativeApi.setWorldViewDistance(world, baseline.viewDistance());
+        boolean sendFailed = plan.restoreSend()
+                && !nativeApi.setWorldSendViewDistance(world, baseline.sendViewDistance());
+        boolean simulationFailed = plan.restoreSimulation()
+                && !nativeApi.setWorldSimulationDistance(world, baseline.simulationDistance());
+
+        if (viewFailed || sendFailed || simulationFailed) {
+            WorldDistanceState actual = new WorldDistanceState(
+                    nativeApi.getWorldViewDistance(world, currentView),
+                    nativeApi.getWorldSendViewDistance(world, currentSend),
+                    nativeApi.getWorldSimulationDistance(world, currentSimulation)
+            );
+            WorldApplyState retained = retainFailedWorldAxes(
+                    applied, actual, viewFailed, sendFailed, simulationFailed);
+            appliedWorldDistances.put(worldId, retained);
+            refreshDistanceModified();
+            plugin.getLogger().warning("Failed to restore "
+                    + describeFailedWorldAxes(viewFailed, sendFailed, simulationFailed)
+                    + " for world '" + world.getName() + "'; retaining state for retry.");
+            scheduleBaselineSnapshotWrite();
+            return false;
         }
-        if (plan.restoreSend()) {
-            nativeApi.setWorldSendViewDistance(world, baseline.sendViewDistance());
-        }
-        if (plan.restoreSimulation()) {
-            nativeApi.setWorldSimulationDistance(world, baseline.simulationDistance());
-        }
+
         appliedWorldDistances.remove(worldId, applied);
-        if (forShutdownOrIdleEmpty()) {
+        refreshDistanceModified();
+        if (shouldDeleteBaselineRecoveryFile(true, hasAnyOwnedWorldDistances(), !orphanedCrashBaselines.isEmpty())) {
             deleteBaselineRecoveryFile();
+        } else if (hasAnyOwnedWorldDistances()) {
+            scheduleBaselineSnapshotWrite();
         }
+        return true;
     }
 
-    private boolean forShutdownOrIdleEmpty() {
-        return !hasAnyOwnedWorldDistances() && orphanedCrashBaselines.isEmpty();
+    private static String describeFailedWorldAxes(boolean viewFailed, boolean sendFailed, boolean simulationFailed) {
+        StringBuilder sb = new StringBuilder();
+        if (viewFailed) {
+            sb.append("viewDistance");
+        }
+        if (sendFailed) {
+            if (sb.length() > 0) sb.append(", ");
+            sb.append("sendViewDistance");
+        }
+        if (simulationFailed) {
+            if (sb.length() > 0) sb.append(", ");
+            sb.append("simulationDistance");
+        }
+        return sb.length() == 0 ? "world distances" : sb.toString();
+    }
+
+    static WorldApplyState retainFailedWorldAxes(WorldApplyState previous, WorldDistanceState actual,
+                                                   boolean viewFailed, boolean sendFailed, boolean simulationFailed) {
+        return new WorldApplyState(
+                actual,
+                viewFailed,
+                sendFailed,
+                simulationFailed,
+                previous.externalView(),
+                previous.externalSend(),
+                previous.externalSimulation(),
+                previous.externalViewStableCycles(),
+                previous.externalSendStableCycles(),
+                previous.externalSimulationStableCycles()
+        );
+    }
+
+    static boolean shouldDeleteBaselineRecoveryFile(boolean allWorldsRestored,
+                                                   boolean hasOwnedWorldDistances,
+                                                   boolean hasOrphanedCrashBaselines) {
+        return allWorldsRestored && !hasOwnedWorldDistances && !hasOrphanedCrashBaselines;
     }
 
     private void runGlobalIfNeeded(Runnable action) {
@@ -747,11 +908,13 @@ public final class ChunkOptimizationModule implements Listener {
             return 0;
         }
         int before = trackedStateSize();
-        worldBaselines.keySet().removeIf(id -> Bukkit.getWorld(id) == null);
-        appliedWorldDistances.keySet().removeIf(id -> Bukkit.getWorld(id) == null);
-        playerBaselines.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
-        appliedPlayerDistances.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
-        lastPrefetchNanosByPlayer.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
+        if (!foliaServer) {
+            worldBaselines.keySet().removeIf(id -> Bukkit.getWorld(id) == null);
+            appliedWorldDistances.keySet().removeIf(id -> Bukkit.getWorld(id) == null);
+            playerBaselines.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
+            appliedPlayerDistances.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
+            lastPrefetchNanosByPlayer.keySet().removeIf(id -> Bukkit.getPlayer(id) == null);
+        }
         evictExpiredPrefetchRequests(System.nanoTime());
         refreshDistanceModified();
         return Math.max(0, before - trackedStateSize());
@@ -766,23 +929,43 @@ public final class ChunkOptimizationModule implements Listener {
         prefetchInFlight.entrySet().removeIf(entry -> nowNanos - entry.getValue().createdAtNanos() > PREFETCH_TTL_NANOS);
     }
 
-    private void clearTrackingIfGeneration(long expectedGeneration) {
+    private void finalizeRestoreTrackingIfGeneration(long expectedGeneration,
+                                                     boolean allWorldsRestored,
+                                                     boolean allPlayersRestored) {
         synchronized (this) {
             if (trackingGeneration == expectedGeneration) {
-                clearTracking();
+                clearRestoredTracking(allWorldsRestored, allPlayersRestored);
             }
         }
     }
 
-    private void clearNonWorldTrackingIfGeneration(long expectedGeneration) {
+    private void clearRestoredTracking(boolean allWorldsRestored, boolean allPlayersRestored) {
         synchronized (this) {
-            if (trackingGeneration == expectedGeneration) {
-                trackingGeneration++;
+            trackingGeneration++;
+            prefetchInFlight.clear();
+            lastPrefetchNanosByPlayer.clear();
+            boolean clearAllWorlds = allWorldsRestored && !hasAnyOwnedWorldDistances();
+            if (clearAllWorlds) {
+                worldBaselines.clear();
+                appliedWorldDistances.clear();
+            } else {
+                appliedWorldDistances.entrySet().removeIf(entry -> !entry.getValue().ownsAny());
+                worldBaselines.keySet().removeIf(id -> !appliedWorldDistances.containsKey(id));
+            }
+            boolean clearAllPlayers = allPlayersRestored && !hasAnyOwnedPlayerViews();
+            if (clearAllPlayers) {
                 playerBaselines.clear();
                 appliedPlayerDistances.clear();
-                prefetchInFlight.clear();
-                lastPrefetchNanosByPlayer.clear();
-                refreshDistanceModified();
+            } else {
+                appliedPlayerDistances.entrySet().removeIf(entry -> !entry.getValue().ownsView());
+                playerBaselines.keySet().removeIf(id -> !appliedPlayerDistances.containsKey(id));
+            }
+            refreshDistanceModified();
+            if (shouldDeleteBaselineRecoveryFile(
+                    allWorldsRestored, hasAnyOwnedWorldDistances(), !orphanedCrashBaselines.isEmpty())) {
+                deleteBaselineRecoveryFile();
+            } else if (hasAnyOwnedWorldDistances()) {
+                writeBaselineRecoveryFileSync(snapshotPendingBaselines(), baselineWriteSequence.incrementAndGet());
             }
         }
     }
@@ -874,10 +1057,13 @@ public final class ChunkOptimizationModule implements Listener {
         World world = event.getWorld();
         UUID id = world.getUID();
         restoreSingleWorld(world);
-        worldBaselines.remove(id);
+        boolean removed = worldBaselines.remove(id) != null;
         appliedWorldDistances.remove(id);
         prefetchInFlight.keySet().removeIf(key -> key.worldId().equals(id));
         refreshDistanceModified();
+        if (removed) {
+            scheduleBaselineSnapshotWrite();
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -1495,11 +1681,11 @@ public final class ChunkOptimizationModule implements Listener {
     private record WorldBaseline(int viewDistance, int sendViewDistance, int simulationDistance) {}
     private record PlayerBaseline(int viewDistance) {}
     private record PlayerApplyState(int viewDistance, boolean ownsView, boolean externalView, int externalStableCycles) {}
-    private record WorldDistanceState(int viewDistance, int sendViewDistance, int simulationDistance) {}
-    private record WorldApplyState(WorldDistanceState values, boolean ownsView, boolean ownsSend,
-                                   boolean ownsSimulation, boolean externalView, boolean externalSend,
-                                   boolean externalSimulation, int externalViewStableCycles,
-                                   int externalSendStableCycles, int externalSimulationStableCycles) {
+    record WorldDistanceState(int viewDistance, int sendViewDistance, int simulationDistance) {}
+    record WorldApplyState(WorldDistanceState values, boolean ownsView, boolean ownsSend,
+                           boolean ownsSimulation, boolean externalView, boolean externalSend,
+                           boolean externalSimulation, int externalViewStableCycles,
+                           int externalSendStableCycles, int externalSimulationStableCycles) {
         boolean hasAnyExternal() {
             return externalView || externalSend || externalSimulation;
         }

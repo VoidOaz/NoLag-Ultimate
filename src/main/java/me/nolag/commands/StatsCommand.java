@@ -14,8 +14,7 @@ public final class StatsCommand implements SubCommand {
 
     public StatsCommand(NoLag plugin) {
         this.plugin = plugin;
-        WorldStatsCache shared = plugin != null ? plugin.getWorldStatsCache() : null;
-        this.worldStatsCache = shared != null ? shared : new WorldStatsCache();
+        this.worldStatsCache = plugin != null ? plugin.getWorldStatsCache() : null;
     }
 
     @Override
@@ -47,8 +46,8 @@ public final class StatsCommand implements SubCommand {
             message = message.append(ctx.message(
                     "&7• Entities/Chunks: &8world-wide counters disabled in Folia safe mode"));
         } else {
-            WorldStatsCache.Snapshot snapshot = worldStatsCache.snapshot();
-            if (snapshot.sampled()) {
+            WorldStatsCache.Snapshot snapshot = worldStatsCache != null ? worldStatsCache.snapshot() : null;
+            if (snapshot != null && snapshot.sampled()) {
                 message = message.append(ctx.message("&7• Entities: &e" + snapshot.entities()
                         + " &7| Chunks: &e" + snapshot.chunks()));
             } else {

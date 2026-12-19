@@ -1,7 +1,6 @@
 package me.nolag.modules.command;
 
 import java.util.Collection;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -47,10 +46,13 @@ public final class CommandSecurityModule implements Listener {
     private static final Set<String> EXECUTE_SCORE_OPERATORS = Set.of("matches", "=", "<", ">", "<=", ">=");
     private static final int MAX_EXECUTE_UNWRAP_DEPTH = 16;
     private static final long ADMIN_NOTIFY_COOLDOWN_MILLIS = 2_000L;
+    private static final int MAX_BLOCKED_CACHE_SIZE = 2_048;
 
     private final NoLag plugin;
     private final Map<UUID, Long> lastCommandWarningTime = new ConcurrentHashMap<>();
     private final Map<UUID, Long> lastElytraWarningTime = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> blockedCommandCache = new ConcurrentHashMap<>();
+    private final Set<UUID> pendingElytraCorrections = ConcurrentHashMap.newKeySet();
     private final AtomicLong lastAdminNotifyMillis = new AtomicLong(Long.MIN_VALUE);
 
     private volatile boolean commandFilterEnabled = true;
@@ -91,6 +93,7 @@ public final class CommandSecurityModule implements Listener {
             }
         }
         this.blockedCommands = Set.copyOf(updatedCommands);
+        this.blockedCommandCache.clear();
 
         this.elytraProtectionEnabled = cfg.getBoolean("advanced-optimization.elytra-protection.enabled", true);
         double configuredElytraTps = cfg.getDouble("advanced-optimization.elytra-protection.tps-threshold", 15.0);
@@ -109,6 +112,7 @@ public final class CommandSecurityModule implements Listener {
         UUID id = event.getPlayer().getUniqueId();
         lastCommandWarningTime.remove(id);
         lastElytraWarningTime.remove(id);
+        pendingElytraCorrections.remove(id);
     }
 
     @EventHandler(priority = EventPriority.HIGH)
@@ -120,7 +124,11 @@ public final class CommandSecurityModule implements Listener {
         if (hasCommandFilterBypass(player)) {
             return;
         }
-        event.getCommands().removeIf(this::isCommandBlocked);
+        Set<String> blocked = blockedCommands;
+        if (blocked.isEmpty()) {
+            return;
+        }
+        event.getCommands().removeIf(command -> isCommandBlocked(command, blocked));
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -143,6 +151,10 @@ public final class CommandSecurityModule implements Listener {
             return;
         }
 
+        Set<String> blocked = blockedCommands;
+        if (blocked.isEmpty()) {
+            return;
+        }
         String cmdToken = extractCommandToken(trimmedLeading);
         if (hasArgumentWhitespace(trimmedLeading)) {
             if (!cmdToken.isEmpty() && findBlockedCommand(trimmedLeading) != null) {
@@ -151,12 +163,12 @@ public final class CommandSecurityModule implements Listener {
                 return;
             }
             if (isCompletingExecuteRunCommand(trimmedLeading)) {
-                event.getCompletions().removeIf(this::isCommandBlocked);
+                event.getCompletions().removeIf(command -> isCommandBlocked(command, blocked));
             }
             return;
         }
 
-        event.getCompletions().removeIf(this::isCommandBlocked);
+        event.getCompletions().removeIf(command -> isCommandBlocked(command, blocked));
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -291,7 +303,10 @@ public final class CommandSecurityModule implements Listener {
     }
 
     private boolean isCommandBlocked(String rawCommand) {
-        Set<String> blocked = blockedCommands;
+        return isCommandBlocked(rawCommand, blockedCommands);
+    }
+
+    private boolean isCommandBlocked(String rawCommand, Set<String> blocked) {
         if (blocked.isEmpty() || rawCommand == null) {
             return false;
         }
@@ -306,15 +321,29 @@ public final class CommandSecurityModule implements Listener {
         if (!strippedCmd.isEmpty() && blocked.contains(strippedCmd)) {
             return true;
         }
+        Boolean cached = blockedCommandCache.get(cmdOnly);
+        if (cached != null) {
+            return cached;
+        }
 
         Command target = resolveRegisteredCommand(cmdOnly, strippedCmd);
         if (target == null) {
+            cacheBlockedResolution(cmdOnly, false);
             return false;
         }
         String pluginNamespace = target instanceof PluginCommand pluginCmd
                 ? pluginCmd.getPlugin().getName()
                 : null;
-        return matchesBlockedTarget(cmdOnly, target.getName(), target.getAliases(), pluginNamespace, blocked);
+        boolean matched = matchesBlockedTarget(cmdOnly, target.getName(), target.getAliases(), pluginNamespace, blocked);
+        cacheBlockedResolution(cmdOnly, matched);
+        return matched;
+    }
+
+    private void cacheBlockedResolution(String key, boolean blocked) {
+        if (blockedCommandCache.size() >= MAX_BLOCKED_CACHE_SIZE) {
+            blockedCommandCache.clear();
+        }
+        blockedCommandCache.put(key, blocked);
     }
 
     private static Command resolveRegisteredCommand(String cmdOnly, String strippedCmd) {
@@ -356,22 +385,44 @@ public final class CommandSecurityModule implements Listener {
         Player player = event.getPlayer();
         if (player.isGliding()) {
             enforceElytraProtection(player, restricted -> {
-                if (Boolean.TRUE.equals(restricted)) {
-                    if (isSafeToStopGliding(player)) {
-                        player.setGliding(false);
-                    } else {
-                        Vector velocity = player.getVelocity();
-                        Vector clamped = clampGlidingVelocity(
-                                velocity.getX(),
-                                velocity.getY(),
-                                velocity.getZ(),
-                                THROTTLED_ELYTRA_HORIZONTAL_SPEED,
-                                THROTTLED_ELYTRA_MAX_UPWARD_SPEED
-                        );
-                        if (clamped != null) {
-                            player.setVelocity(clamped);
+                if (!Boolean.TRUE.equals(restricted)) {
+                    return;
+                }
+                UUID playerId = player.getUniqueId();
+                if (!pendingElytraCorrections.add(playerId)) {
+                    return;
+                }
+                var scheduler = plugin.getSchedulerAdapter();
+                if (scheduler == null) {
+                    pendingElytraCorrections.remove(playerId);
+                    return;
+                }
+                var handle = scheduler.runEntity(player, () -> {
+                    try {
+                        if (!elytraProtectionEnabled || !player.isOnline() || !player.isValid() || !player.isGliding()) {
+                            return;
                         }
+                        if (isSafeToStopGliding(player)) {
+                            player.setGliding(false);
+                        } else {
+                            Vector velocity = player.getVelocity();
+                            Vector clamped = clampGlidingVelocity(
+                                    velocity.getX(),
+                                    velocity.getY(),
+                                    velocity.getZ(),
+                                    THROTTLED_ELYTRA_HORIZONTAL_SPEED,
+                                    THROTTLED_ELYTRA_MAX_UPWARD_SPEED
+                            );
+                            if (clamped != null) {
+                                player.setVelocity(clamped);
+                            }
+                        }
+                    } finally {
+                        pendingElytraCorrections.remove(playerId);
                     }
+                }, () -> pendingElytraCorrections.remove(playerId));
+                if (handle == null || handle.isCancelled()) {
+                    pendingElytraCorrections.remove(playerId);
                 }
             });
         }
@@ -399,8 +450,12 @@ public final class CommandSecurityModule implements Listener {
 
     private static boolean isSafeToStopGliding(Player player) {
         Location loc = player.getLocation();
+        int minY = player.getWorld().getMinHeight();
         Block below = loc.getBlock();
         for (int depth = 0; depth <= 3; depth++) {
+            if (below.getY() < minY) {
+                break;
+            }
             Material type = below.getType();
             if (type.isSolid() || type == Material.WATER || type == Material.LAVA
                     || type == Material.COBWEB || type == Material.POWDER_SNOW) {
@@ -648,34 +703,39 @@ public final class CommandSecurityModule implements Listener {
         if (blocked == null || blocked.isEmpty()) {
             return false;
         }
-        Set<String> candidates = new LinkedHashSet<>();
-        addCommandCandidates(candidates, cmdOnly, pluginNamespace);
-        addCommandCandidates(candidates, commandName, pluginNamespace);
+        String lowerNamespace = (pluginNamespace == null || pluginNamespace.isBlank())
+                ? null : pluginNamespace.trim().toLowerCase(Locale.ROOT);
+        if (matchesCommandCandidate(cmdOnly, lowerNamespace, blocked)
+                || matchesCommandCandidate(commandName, lowerNamespace, blocked)) {
+            return true;
+        }
         if (aliases != null) {
             for (String alias : aliases) {
-                addCommandCandidates(candidates, alias, pluginNamespace);
-            }
-        }
-        for (String candidate : candidates) {
-            if (blocked.contains(candidate)) {
-                return true;
+                if (matchesCommandCandidate(alias, lowerNamespace, blocked)) {
+                    return true;
+                }
             }
         }
         return false;
     }
 
-    private static void addCommandCandidates(Set<String> candidates, String raw, String pluginNamespace) {
+    private static boolean matchesCommandCandidate(String raw, String lowerNamespace, Set<String> blocked) {
         String normalized = extractCommandToken(raw);
         if (normalized.isEmpty()) {
-            return;
+            return false;
         }
-        candidates.add(normalized);
+        if (blocked.contains(normalized)) {
+            return true;
+        }
         String stripped = stripCommandNamespace(normalized);
         if (!stripped.isEmpty()) {
-            candidates.add(stripped);
-            if (pluginNamespace != null && !pluginNamespace.isBlank()) {
-                candidates.add(pluginNamespace.trim().toLowerCase(Locale.ROOT) + ":" + stripped);
+            if (blocked.contains(stripped)) {
+                return true;
+            }
+            if (lowerNamespace != null && blocked.contains(lowerNamespace + ":" + stripped)) {
+                return true;
             }
         }
+        return false;
     }
 }
