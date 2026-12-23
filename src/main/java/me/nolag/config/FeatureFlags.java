@@ -18,7 +18,6 @@ public final class FeatureFlags {
     public static final String RAM_FIXER = "features.ram-fixer";
     public static final String WORLD_OPTIMIZATION = "features.world-optimization";
     public static final String NETTY_PROTECTION = "features.netty-protection";
-    public static final String DUPE_PROTECTION = "features.dupe-protection";
     public static final String PERFORMANCE_ANALYZER = "features.performance-analyzer";
 
     private FeatureFlags() {

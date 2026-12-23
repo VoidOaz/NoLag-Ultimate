@@ -53,14 +53,19 @@ public final class RedstoneCommand implements SubCommand {
         if (args.length == 2) {
             return List.of("status", "unfreeze", "exempt", "unexempt");
         }
-        if (args.length == 3 && ("unfreeze".equalsIgnoreCase(args[1])
+        if (args.length >= 3 && args.length <= 6 && ("unfreeze".equalsIgnoreCase(args[1])
                 || "exempt".equalsIgnoreCase(args[1])
                 || "unexempt".equalsIgnoreCase(args[1]))) {
             List<String> names = new java.util.ArrayList<>();
             for (World world : Bukkit.getWorlds()) {
                 names.add(world.getName());
             }
-            return names;
+            if (args.length == 3) {
+                return names;
+            }
+            if (args.length >= 4 && args.length <= 6) {
+                return List.of("0");
+            }
         }
         return List.of();
     }

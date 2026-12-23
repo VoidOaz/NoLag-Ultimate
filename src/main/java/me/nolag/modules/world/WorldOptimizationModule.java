@@ -139,11 +139,14 @@ public final class WorldOptimizationModule implements Listener {
         enabled = config.getBoolean("features.world-optimization.enabled", true);
         multiverseProtectionEnabled = config.getBoolean(
                 "features.world-optimization.multiverse-protection.enabled", true);
-        pauseBackgroundWork = true;
-        suppressTransientTpsActions = true;
-        recoveryGraceNanos = 15L * 1_000_000_000L;
-        operationTimeoutTicks = 15L * 20L;
-        saveGraceNanos = 750L * 1_000_000L;
+        String root = "features.world-optimization.";
+        pauseBackgroundWork = config.getBoolean(root + "pause-background-work", true);
+        suppressTransientTpsActions = config.getBoolean(root + "suppress-transient-tps-actions", true);
+        recoveryGraceNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(
+                Math.max(1L, Math.min(300L, config.getLong(root + "recovery-grace-seconds", 15L))));
+        operationTimeoutTicks = Math.max(20L, Math.min(1200L, config.getLong(root + "operation-timeout-ticks", 300L)));
+        saveGraceNanos = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
+                Math.max(0L, Math.min(10000L, config.getLong(root + "save-grace-ms", 750L))));
 
         voidTeleportEnabled = config.getBoolean("features.void-teleport", true);
         String prefix = config.getString("messages.prefix", "&8[&6NoLag&8] &r");

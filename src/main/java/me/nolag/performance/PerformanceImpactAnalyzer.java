@@ -194,7 +194,7 @@ public final class PerformanceImpactAnalyzer {
         }
 
         stats.record(Math.min(elapsedNanos, SANE_MAX_RECORD_NANOS), callCount);
-        if (snapshotState.get() != SNAPSHOT_EMPTY) {
+        synchronized (snapshotLock) {
             snapshotState.set(SNAPSHOT_EMPTY);
             cachedSnapshot = null;
         }

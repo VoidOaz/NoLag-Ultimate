@@ -58,18 +58,13 @@ public final class StatsCommand implements SubCommand {
 
         var chunkModule = plugin.getChunkModule();
         if (chunkModule == null) {
-            message = message.append(ctx.message("&7• Chunk module: &cUnavailable"));
+            message = message.append(ctx.message("&7• Chunk telemetry: &cUnavailable"));
         } else {
-            message = message.append(ctx.message("&7• View Distance: &b" + chunkModule.getCurrentViewDistance()
+            message = message.append(ctx.message("&7• Server View Distance: &b" + chunkModule.getCurrentViewDistance()
                             + " &8| &7Simulation Distance: &b" + chunkModule.getCurrentSimulationDistance()))
                     .append(Component.newline())
-                    .append(ctx.message("&7• Chunk Pressure: &e" + chunkModule.getPressureLevel()
-                            + "/" + chunkModule.getMaxPressureLevel()
-                            + " &8| &7Native chunk loads/unloads observed: &e"
-                            + chunkModule.getChunkLoadEvents() + "/" + chunkModule.getChunkUnloadEvents()))
-                    .append(Component.newline())
-                    .append(ctx.message("&7• Existing-chunk prefetch: &e" + chunkModule.getPrefetchCompletions()
-                            + " completed &8| &e" + chunkModule.getPrefetchInFlight() + " pending"));
+                    .append(ctx.message("&7• Chunk Loads/Unloads Observed: &e"
+                            + chunkModule.getChunkLoadEvents() + "/" + chunkModule.getChunkUnloadEvents()));
         }
         ctx.send(message.append(Component.newline()).append(Chat.separator()));
     }

@@ -36,7 +36,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
                 new ArmorStandCommand(plugin),
                 new NettyCommand(plugin),
                 new NlacCommand(plugin),
-                new DupeCommand(plugin),
+                new PlacementGuardCommand(plugin),
                 new FloodCommand(plugin),
                 new StatusCommand(plugin),
                 new VersionCommand(plugin)
@@ -98,7 +98,7 @@ public final class NoLagCommand implements CommandExecutor, TabCompleter {
         Component message = Chat.separator().append(Component.newline());
         if (ctx.has("nolag.version")) {
             message = message.append(ctx.message("&6&lNoLag-Ultimate &7v"))
-                    .append(Component.text(Chat.pluginVersion(plugin)))
+                    .append(Component.text(Chat.pluginVersion(plugin) + " Alpha version"))
                     .append(ctx.message(" &8| &eServer Optimizer"));
         } else {
             message = message.append(ctx.message("&6&lNoLag-Ultimate &8| &eServer Optimizer"));

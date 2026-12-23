@@ -152,18 +152,26 @@ public final class RamFixerModule implements Listener {
         enabled = config.getBoolean("features.ram-fixer.enabled", true);
         debugMode = config.getBoolean("settings.debug", false);
 
-        monitorIntervalTicks = 10L * 20L;
-        cacheCleanupIntervalNanos = 30L * 1_000_000_000L;
+        String root = "features.ram-fixer.";
+        monitorIntervalTicks = Math.max(20L, Math.min(1200L, config.getLong(root + "monitor-interval-ticks", 200L)));
+        cacheCleanupIntervalNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(
+                Math.max(5L, Math.min(600L, config.getLong(root + "cache-cleanup-interval-seconds", 30L))));
 
-        mediumThresholdPercent = 70.0D;
-        highThresholdPercent = 82.0D;
-        criticalThresholdPercent = 90.0D;
+        mediumThresholdPercent = finiteClamp(config.getDouble(root + "pressure.medium-percent", 70.0D), 30.0D, 95.0D, 70.0D);
+        highThresholdPercent = finiteClamp(config.getDouble(root + "pressure.high-percent", 82.0D), mediumThresholdPercent + 1.0D, 98.0D, 82.0D);
+        criticalThresholdPercent = finiteClamp(config.getDouble(root + "pressure.critical-percent", 90.0D), highThresholdPercent + 1.0D, 99.5D, 90.0D);
 
-        chunkCleanupCooldownNanos = 120L * 1_000_000_000L;
-        minChunkIdleNanos = 180L * 1_000_000_000L;
-        maxChunkChecksPerSweep = 256;
-        maxTrackedChunks = 20_000;
-        spawnProtectionRadiusChunks = 8;
+        chunkCleanupCooldownNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(
+                Math.max(10L, Math.min(1800L, config.getLong(root + "chunk-cleanup-cooldown-seconds", 120L))));
+        minChunkIdleNanos = java.util.concurrent.TimeUnit.SECONDS.toNanos(
+                Math.max(10L, Math.min(3600L, config.getLong(root + "minimum-chunk-idle-seconds", 180L))));
+        maxChunkChecksPerSweep = Math.max(16, Math.min(4096, config.getInt(root + "max-chunk-checks-per-sweep", 256)));
+        maxTrackedChunks = Math.max(1000, Math.min(200000, config.getInt(root + "max-tracked-chunks", 20000)));
+        spawnProtectionRadiusChunks = Math.max(0, Math.min(32, config.getInt(root + "spawn-protection-radius-chunks", 8)));
+    }
+
+    private static double finiteClamp(double value, double minimum, double maximum, double fallback) {
+        return Double.isFinite(value) ? Math.max(minimum, Math.min(maximum, value)) : fallback;
     }
 
     public synchronized void start() {
@@ -1249,9 +1257,9 @@ public final class RamFixerModule implements Listener {
         double livePercent = maxBytes > 0L ? Math.min(100.0D, usedBytes * 100.0D / maxBytes) : 0.0D;
 
         long postGcBytes = resolvePostGcUsedBytes();
-        double pressurePercent = (postGcBytes >= 0L && maxBytes > 0L)
-                ? Math.min(100.0D, postGcBytes * 100.0D / maxBytes)
-                : 0.0D;
+        double pressurePercent = maxBytes > 0L
+                ? Math.min(100.0D, (postGcBytes >= 0L ? postGcBytes : usedBytes) * 100.0D / maxBytes)
+                : livePercent;
 
         long directBytes = 0L;
         for (BufferPoolMXBean pool : BUFFER_POOLS) {

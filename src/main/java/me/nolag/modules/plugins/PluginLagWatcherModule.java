@@ -27,6 +27,7 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
@@ -120,16 +121,24 @@ public final class PluginLagWatcherModule {
                 && !PlatformDetector.isFolia(plugin.getSchedulerAdapter());
         notifyOps = cfg.getBoolean("features.plugin-lag-watcher.notify-ops", true);
         notifyConsole = cfg.getBoolean("features.plugin-lag-watcher.notify-console", true);
-        requireTimings = false;
-        msptAlertThreshold = 8.0D;
-        alertCooldownNanos = 60L * 1_000_000_000L;
-        samplingIntervalTicks = 60;
-        inspectCommand = "/nolag plugins";
+        requireTimings = cfg.getBoolean("features.plugin-lag-watcher.require-timings", false);
+        double threshold = cfg.getDouble("features.plugin-lag-watcher.mspt-alert-threshold", 8.0D);
+        msptAlertThreshold = Double.isFinite(threshold) ? Math.max(1.0D, Math.min(100.0D, threshold)) : 8.0D;
+        alertCooldownNanos = TimeUnit.SECONDS.toNanos(Math.max(5L, Math.min(3600L,
+                cfg.getLong("features.plugin-lag-watcher.alert-cooldown-seconds", 60L))));
+        samplingIntervalTicks = Math.max(MIN_SAMPLING_INTERVAL_TICKS, Math.min(MAX_SAMPLING_INTERVAL_TICKS,
+                cfg.getInt("features.plugin-lag-watcher.sampling-interval-ticks", 60)));
+        String command = cfg.getString("features.plugin-lag-watcher.inspect-command", "/nolag plugins");
+        inspectCommand = command == null || command.isBlank() ? "/nolag plugins" : command;
 
-        listenerLeakWindowNanos = DEFAULT_LEAK_WINDOW_SECONDS * 1_000_000_000L;
-        listenerLeakMinGrowth = DEFAULT_LEAK_MIN_GROWTH;
-        listenerLeakMinCount = DEFAULT_LEAK_MIN_COUNT;
-        listenerLeakMinIncreasingSamples = DEFAULT_LEAK_MIN_INCREASING_SAMPLES;
+        listenerLeakWindowNanos = TimeUnit.SECONDS.toNanos(Math.max(30L, Math.min(3600L,
+                cfg.getLong("features.plugin-lag-watcher.leak.window-seconds", DEFAULT_LEAK_WINDOW_SECONDS))));
+        listenerLeakMinGrowth = Math.max(1, Math.min(10000,
+                cfg.getInt("features.plugin-lag-watcher.leak.minimum-growth", DEFAULT_LEAK_MIN_GROWTH)));
+        listenerLeakMinCount = Math.max(1, Math.min(100000,
+                cfg.getInt("features.plugin-lag-watcher.leak.minimum-count", DEFAULT_LEAK_MIN_COUNT)));
+        listenerLeakMinIncreasingSamples = Math.max(2, Math.min(20,
+                cfg.getInt("features.plugin-lag-watcher.leak.minimum-increasing-samples", DEFAULT_LEAK_MIN_INCREASING_SAMPLES)));
     }
 
     public synchronized void start() {
@@ -757,21 +766,22 @@ public final class PluginLagWatcherModule {
             if (online.isEmpty()) {
                 return;
             }
-            List<Player> recipients = null;
-            for (Player player : online) {
-                if (player.hasPermission("nolag.admin") || player.hasPermission("nolag.plugins")) {
-                    if (recipients == null) {
-                        recipients = new ArrayList<>();
+            boolean folia = scheduler.isFolia();
+            for (Player recipient : online) {
+                Runnable deliver = () -> {
+                    if (!isEnabled() || !notifyOps || !recipient.isOnline()
+                            || (!recipient.hasPermission("nolag.admin")
+                            && !recipient.hasPermission("nolag.plugins"))) {
+                        return;
                     }
-                    recipients.add(player);
-                }
-            }
-            if (recipients == null) {
-                return;
-            }
-            for (Component message : messagesToSend) {
-                for (Player recipient : recipients) {
-                    sendPlayerMessage(recipient, message);
+                    for (Component message : messagesToSend) {
+                        sendPlayerMessage(recipient, message);
+                    }
+                };
+                if (folia) {
+                    scheduler.runEntity(recipient, deliver);
+                } else {
+                    deliver.run();
                 }
             }
         });

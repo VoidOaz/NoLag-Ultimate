@@ -12,7 +12,7 @@ softdepend: [Multiverse-Core]
 commands:
   nolag:
     description: "Main command for NoLag-Ultimate management and diagnostics."
-    usage: "/nolag <reload|cleanup|ramfix|tps|world|dashboard|stats|performance|items|plugins|redstone|physics|tnt|armorstand|netty|nlac|dupe|flood|status|version>"
+    usage: "/nolag <reload|cleanup|ramfix|tps|world|dashboard|stats|performance|items|plugins|redstone|physics|tnt|armorstand|netty|nlac|itemguard|flood|status|version>"
     aliases: [nl, antilag]
 
 permissions:
@@ -40,8 +40,8 @@ permissions:
       nolag.netty: true
       nolag.netty.admin: true
       nolag.netty.bypass: true
-      nolag.antidupe: true
-      nolag.antidupe.admin: true
+      nolag.itemguard: true
+      nolag.itemguard.admin: true
       nolag.commandfilter.notify: true
       nolag.elytra.bypass: true
       nolag.armorstand.bypass: true
@@ -181,17 +181,13 @@ permissions:
     description: "Exempts a player from all NoLag anticheat checks; not granted by default."
     default: false
 
-  nolag.antidupe:
-    description: "Allows viewing dupe-protection statistics and status."
+  nolag.itemguard:
+    description: "Allows viewing cancelled-placement drop guard status."
     default: op
 
-  nolag.antidupe.admin:
-    description: "Allows resetting dupe-protection statistics."
+  nolag.itemguard.admin:
+    description: "Allows resetting cancelled-placement drop guard statistics."
     default: op
-
-  nolag.antidupe.bypass:
-    description: "Optional bypass when features.dupe-protection.allow-bypass is enabled; not granted by default."
-    default: false
 
   nolag.version:
     description: "Allows viewing NoLag-Ultimate and server platform version details."

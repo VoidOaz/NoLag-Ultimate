@@ -6,10 +6,10 @@ import me.nolag.commands.WorldStatsCache;
 import me.nolag.config.ConfigIOStore;
 import me.nolag.gui.DashboardGUI;
 import me.nolag.modules.anticheat.AntiCheatModule;
-import me.nolag.modules.antidupe.DupeProtectionModule;
+import me.nolag.modules.itemguard.CancelledPlacementDropGuard;
 import me.nolag.modules.antiexploit.NetherChunkProtectionModule;
 import me.nolag.modules.armorstand.ArmorStandModule;
-import me.nolag.modules.chunk.ChunkOptimizationModule;
+import me.nolag.modules.chunk.ChunkTelemetryModule;
 import me.nolag.modules.command.CommandSecurityModule;
 import me.nolag.modules.culling.EntityCullingModule;
 import me.nolag.modules.entity.EntityAIOptimizationModule;
@@ -85,7 +85,7 @@ public final class NoLag extends JavaPlugin {
     private MobStackerModule mobStackerModule;
     private ItemStackerModule itemStackerModule;
     private ItemExpiryModule itemExpiryModule;
-    private ChunkOptimizationModule chunkModule;
+    private ChunkTelemetryModule chunkModule;
     private PhysicsOptimizationModule physicsModule;
     private TNTProtectionModule tntModule;
     private ArmorStandModule armorStandModule;
@@ -100,7 +100,7 @@ public final class NoLag extends JavaPlugin {
     private NettyProtectionModule nettyProtectionModule;
     private Metrics metrics;
     private AntiCheatModule antiCheatModule;
-    private DupeProtectionModule dupeProtectionModule;
+    private CancelledPlacementDropGuard cancelledPlacementDropGuard;
     private final WorldStatsCache worldStatsCache = new WorldStatsCache();
     private final ConfigIOStore configStore = new ConfigIOStore();
     private final Object configMemoryLock = new Object();
@@ -145,9 +145,9 @@ public final class NoLag extends JavaPlugin {
         String version = getPluginVersion();
         getLogger().info("=========================================================");
         if (failedStartupModules.isEmpty()) {
-            getLogger().info(" NoLag-Ultimate v" + version + " successfully activated!");
+            getLogger().info(" NoLag-Ultimate v" + version + " Alpha version successfully activated!");
         } else {
-            getLogger().warning(" NoLag-Ultimate v" + version + " activated with degraded modules ("
+            getLogger().warning(" NoLag-Ultimate v" + version + " Alpha version activated with degraded modules ("
                     + String.join(", ", failedStartupModules) + "); check earlier errors.");
         }
         getLogger().info(" Running on MC " + versionChecker.getServerVersionString() + " (" + PlatformDetector.getPlatformName(detectedPlatform) + " Optimized)");
@@ -225,7 +225,7 @@ public final class NoLag extends JavaPlugin {
         this.mobStackerModule = initModuleSafely("MobStacker", () -> new MobStackerModule(this));
         this.itemStackerModule = initModuleSafely("ItemStacker", () -> new ItemStackerModule(this));
         this.itemExpiryModule = initModuleSafely("ItemExpiry", () -> new ItemExpiryModule(this));
-        this.chunkModule = initModuleSafely("ChunkOptimization", () -> new ChunkOptimizationModule(this));
+        this.chunkModule = initModuleSafely("ChunkTelemetry", () -> new ChunkTelemetryModule(this));
         this.physicsModule = initModuleSafely("PhysicsOptimization", () -> new PhysicsOptimizationModule(this));
         this.tntModule = initModuleSafely("TNTProtection", () -> new TNTProtectionModule(this));
         this.armorStandModule = initModuleSafely("ArmorStand", () -> new ArmorStandModule(this));
@@ -239,7 +239,7 @@ public final class NoLag extends JavaPlugin {
         this.pluginWatcherModule = initModuleSafely("PluginLagWatcher", () -> new PluginLagWatcherModule(this));
         this.nettyProtectionModule = initModuleSafely("NettyProtection", () -> new NettyProtectionModule(this));
         this.antiCheatModule = initModuleSafely("AntiCheat", () -> new AntiCheatModule(this));
-        this.dupeProtectionModule = initModuleSafely("DupeProtection", () -> new DupeProtectionModule(this));
+        this.cancelledPlacementDropGuard = initModuleSafely("CancelledPlacementDropGuard", () -> new CancelledPlacementDropGuard(this));
     }
 
     private void registerModuleListeners() {
@@ -281,7 +281,7 @@ public final class NoLag extends JavaPlugin {
             });
         }
         if (chunkModule != null) {
-            runModuleActionSafely("ChunkOptimization", "listener registration", () -> pm.registerEvents(chunkModule, this));
+            runModuleActionSafely("ChunkTelemetry", "listener registration", () -> pm.registerEvents(chunkModule, this));
         }
         if (physicsModule != null) {
             runModuleActionSafely("PhysicsOptimization", "listener registration", () -> pm.registerEvents(physicsModule, this));
@@ -337,15 +337,12 @@ public final class NoLag extends JavaPlugin {
         if (antiCheatModule != null) {
             runModuleActionSafely("AntiCheat", "listener registration", () -> antiCheatModule.registerListeners(pm));
         }
-        if (dupeProtectionModule != null) {
-            runModuleActionSafely("DupeProtection", "listener registration", () -> pm.registerEvents(dupeProtectionModule, this));
+        if (cancelledPlacementDropGuard != null) {
+            runModuleActionSafely("CancelledPlacementDropGuard", "listener registration", () -> pm.registerEvents(cancelledPlacementDropGuard, this));
         }
     }
 
     private void startModuleTasks() {
-        if (chunkModule != null) {
-            runModuleActionSafely("ChunkOptimization", "task startup", chunkModule::startTasks);
-        }
         if (entityCullingModule != null) {
             runModuleActionSafely("EntityCulling", "task startup", entityCullingModule::startTask);
         }
@@ -433,7 +430,7 @@ public final class NoLag extends JavaPlugin {
             }
             metrics = null;
         }
-        stopQuietly("ChunkOptimization", () -> {
+        stopQuietly("ChunkTelemetry", () -> {
             if (chunkModule != null) chunkModule.prepareShutdown();
         });
         stopQuietly("DashboardGUI", () -> {
@@ -493,8 +490,8 @@ public final class NoLag extends JavaPlugin {
         stopQuietly("NettyProtection", () -> {
             if (nettyProtectionModule != null) nettyProtectionModule.stop();
         });
-        stopQuietly("DupeProtection", () -> {
-            if (dupeProtectionModule != null) dupeProtectionModule.stop();
+        stopQuietly("CancelledPlacementDropGuard", () -> {
+            if (cancelledPlacementDropGuard != null) cancelledPlacementDropGuard.stop();
         });
 
         if (cacheTrimTask != null) {
@@ -843,7 +840,7 @@ public final class NoLag extends JavaPlugin {
             reloadModuleSafely("MobStacker", mobStackerModule::reload);
         }
         if (chunkModule != null) {
-            reloadModuleSafely("ChunkOptimization", chunkModule::reload);
+            reloadModuleSafely("ChunkTelemetry", chunkModule::reload);
         }
         if (entityAIModule != null) {
             reloadModuleSafely("EntityAIOptimization", entityAIModule::reload);
@@ -887,8 +884,8 @@ public final class NoLag extends JavaPlugin {
         if (antiCheatModule != null) {
             reloadModuleSafely("AntiCheat", antiCheatModule::reload);
         }
-        if (dupeProtectionModule != null) {
-            reloadModuleSafely("DupeProtection", dupeProtectionModule::reload);
+        if (cancelledPlacementDropGuard != null) {
+            reloadModuleSafely("CancelledPlacementDropGuard", cancelledPlacementDropGuard::reload);
         }
         reloadModuleSafely("FallbackCacheTrim", this::refreshFallbackCacheTrimTask);
     }
@@ -975,8 +972,8 @@ public final class NoLag extends JavaPlugin {
         if (worldModule != null) {
             steps.add(new TrimStep("WorldOptimization", worldModule::trimCaches));
         }
-        if (dupeProtectionModule != null) {
-            steps.add(new TrimStep("DupeProtection", dupeProtectionModule::trimCaches));
+        if (cancelledPlacementDropGuard != null) {
+            steps.add(new TrimStep("CancelledPlacementDropGuard", cancelledPlacementDropGuard::trimCaches));
         }
         if (tntModule != null) {
             steps.add(new TrimStep("TNTProtection", tntModule::trimCaches));
@@ -990,9 +987,6 @@ public final class NoLag extends JavaPlugin {
         if (schedulerAdapter == null || !schedulerAdapter.isFolia()) {
             if (armorStandModule != null) {
                 steps.add(new TrimStep("ArmorStand", armorStandModule::trimCaches));
-            }
-            if (chunkModule != null) {
-                steps.add(new TrimStep("ChunkOptimization", chunkModule::trimCaches));
             }
             if (fluidFloodModule != null) {
                 steps.add(new TrimStep("FluidFloodProtection", fluidFloodModule::trimCaches));
@@ -1058,7 +1052,7 @@ public final class NoLag extends JavaPlugin {
         return itemExpiryModule;
     }
 
-    public ChunkOptimizationModule getChunkModule() {
+    public ChunkTelemetryModule getChunkModule() {
         return chunkModule;
     }
 
@@ -1118,8 +1112,8 @@ public final class NoLag extends JavaPlugin {
         return antiCheatModule;
     }
 
-    public DupeProtectionModule getDupeProtectionModule() {
-        return dupeProtectionModule;
+    public CancelledPlacementDropGuard getCancelledPlacementDropGuard() {
+        return cancelledPlacementDropGuard;
     }
 
     public Metrics getMetrics() {

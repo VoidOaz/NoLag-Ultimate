@@ -81,7 +81,7 @@ public final class TPSMonitor {
 
     private void loadConfiguration() {
         var cfg = plugin.getConfig();
-        this.lagSpikeOverrunMs = 150.0D;
+        this.lagSpikeOverrunMs = Math.max(0.0D, Math.min(5000.0D, cfg.getDouble("settings.lag-spike-overrun-ms", 150.0D)));
 
         double rawTpsThreshold = cfg.getDouble("settings.tps-threshold", 16.0D);
         this.tpsThreshold = Double.isFinite(rawTpsThreshold)
@@ -158,7 +158,9 @@ public final class TPSMonitor {
         }
 
         if (!updatedMSPT) {
-            currentMSPT = Double.NaN;
+            currentMSPT = Double.isFinite(worstRecentTickMs) && worstRecentTickMs >= 0.0D
+                    ? worstRecentTickMs
+                    : Double.isFinite(diffMillis) && diffMillis >= 0.0D ? diffMillis : 0.0D;
         }
 
         updateWorstRecentTick();
@@ -247,8 +249,15 @@ public final class TPSMonitor {
                             player.sendMessage(message);
                         }
                     });
-                } else if (shouldSendLowTpsAlert(player.isOnline(), player.isOp(),
-                        player.hasPermission("nolag.admin"))) {
+                } else if (scheduler != null) {
+                    scheduler.runGlobal(() -> {
+                        if (shouldSendLowTpsAlert(player.isOnline(), player.isOp(),
+                                player.hasPermission("nolag.admin"))) {
+                            player.sendMessage(message);
+                        }
+                    });
+                } else if (Bukkit.isPrimaryThread()
+                        && shouldSendLowTpsAlert(player.isOnline(), player.isOp(), player.hasPermission("nolag.admin"))) {
                     player.sendMessage(message);
                 }
             }

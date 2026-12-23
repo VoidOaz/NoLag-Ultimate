@@ -186,13 +186,11 @@ public final class NlacNettyBridge {
                 return;
             }
             for (Player recipient : onlinePlayers) {
-                if (isAlertRecipient(recipient)) {
-                    scheduler.runEntity(recipient, () -> {
-                        if (isAlertRecipient(recipient)) {
-                            recipient.sendMessage(alert);
-                        }
-                    });
-                }
+                scheduler.runEntity(recipient, () -> {
+                    if (isAlertRecipient(recipient)) {
+                        recipient.sendMessage(alert);
+                    }
+                });
             }
         });
         if ((task == null || task.isCancelled()) && logger != null) {

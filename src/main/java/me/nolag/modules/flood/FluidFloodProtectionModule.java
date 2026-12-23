@@ -2323,45 +2323,57 @@ public final class FluidFloodProtectionModule implements Listener {
             machineNeutralizedComponent = prefixComponent.append(deserializeSafely(
                     cfg.getString("messages.flood.machine-neutralized", "&cSuspicious fluid activity was temporarily restricted.")));
 
-            maxFlowCellsPerWorld = 128;
-            machineInspectionRadius = 2;
-            maxInspectionBlocks = 96;
-            maxDeepInspectionsPerTick = 4;
-            machineTrackRadiusBlocks = 10;
-            maxMachineTracks = 48;
-            maxDispenserTracks = 4096;
-            maxEmergencyZoneChunks = 1024;
-            maxWatchZoneChunks = 2048;
-            machineMinPulses = 3;
-            machineBreakConfidence = 16;
-            emergencyChunkRadius = 1;
-            flowBurstThreshold = 128;
-            criticalFlowBurstThreshold = 256;
-            minimumSourceSignals = 16;
-            playerSourceBurstThreshold = 12;
-            criticalSourceBurstThreshold = 20;
-            compactSourceThreshold = 8;
-            sourceCompactRadiusBlocks = 4;
-            minimumDispenserRedstoneSignals = 1;
-            dispenserMaxPulses = 10;
-            flowBurstSignalCount = 4;
-            playerSourceSignalCount = 2;
+            maxFlowCellsPerWorld = intSetting(cfg, base + "limits.max-flow-cells-per-world", 128, 16, 8192);
+            machineInspectionRadius = intSetting(cfg, base + "limits.machine-inspection-radius", 2, 1, 8);
+            maxInspectionBlocks = intSetting(cfg, base + "limits.max-inspection-blocks", 96, 16, 512);
+            maxDeepInspectionsPerTick = intSetting(cfg, base + "limits.max-deep-inspections-per-tick", 4, 1, 64);
+            machineTrackRadiusBlocks = intSetting(cfg, base + "limits.machine-track-radius-blocks", 10, 2, 64);
+            maxMachineTracks = intSetting(cfg, base + "limits.max-machine-tracks", 48, 8, 4096);
+            maxDispenserTracks = intSetting(cfg, base + "limits.max-dispenser-tracks", 4096, 64, 100000);
+            maxEmergencyZoneChunks = intSetting(cfg, base + "limits.max-emergency-zone-chunks", 1024, 16, 32768);
+            maxWatchZoneChunks = intSetting(cfg, base + "limits.max-watch-zone-chunks", 2048, 16, 65536);
+            machineMinPulses = intSetting(cfg, base + "thresholds.machine-min-pulses", 3, 1, 100);
+            machineBreakConfidence = intSetting(cfg, base + "thresholds.machine-break-confidence", 16, 1, 256);
+            emergencyChunkRadius = intSetting(cfg, base + "limits.emergency-chunk-radius", 1, 0, 8);
+            flowBurstThreshold = intSetting(cfg, base + "thresholds.flow-burst", 128, 8, 10000);
+            criticalFlowBurstThreshold = Math.max(flowBurstThreshold,
+                    intSetting(cfg, base + "thresholds.critical-flow-burst", 256, 16, 20000));
+            minimumSourceSignals = intSetting(cfg, base + "thresholds.minimum-source-signals", 16, 1, 1000);
+            playerSourceBurstThreshold = intSetting(cfg, base + "thresholds.player-source-burst", 12, 1, 1000);
+            criticalSourceBurstThreshold = intSetting(cfg, base + "thresholds.critical-source-burst", 20, 1, 2000);
+            compactSourceThreshold = intSetting(cfg, base + "thresholds.compact-source", 8, 1, 256);
+            sourceCompactRadiusBlocks = intSetting(cfg, base + "limits.source-compact-radius-blocks", 4, 1, 16);
+            minimumDispenserRedstoneSignals = intSetting(cfg, base + "thresholds.minimum-dispenser-redstone-signals", 1, 1, 64);
+            dispenserMaxPulses = intSetting(cfg, base + "thresholds.dispenser-max-pulses", 10, 1, 256);
+            flowBurstSignalCount = intSetting(cfg, base + "thresholds.flow-burst-signal-count", 4, 1, 64);
+            playerSourceSignalCount = intSetting(cfg, base + "thresholds.player-source-signal-count", 2, 1, 64);
 
-            flowAnalysisIntervalNanos = 200L * NANO_PER_MILLI;
-            flowWindowNanos = 1_000L * NANO_PER_MILLI;
-            flowCellTtlNanos = 6_000L * NANO_PER_MILLI;
-            machinePulseWindowNanos = 1_800L * NANO_PER_MILLI;
-            pistonInspectionCooldownNanos = 1_500L * NANO_PER_MILLI;
-            machineInspectionCooldownNanos = 250L * NANO_PER_MILLI;
-            machineTrackTtlNanos = 4_000L * NANO_PER_MILLI;
-            machineNeutralizeCooldownNanos = 5_000L * NANO_PER_MILLI;
-            emergencyThrottleNanos = 3_500L * NANO_PER_MILLI;
-            emergencyMaxLifetimeNanos = 14_000L * NANO_PER_MILLI;
-            watchWindowNanos = 6_000L * NANO_PER_MILLI;
-            sourceWindowNanos = 2_500L * NANO_PER_MILLI;
-            dispenserWindowNanos = 1_200L * NANO_PER_MILLI;
-            dispenserTtlNanos = 10_000L * NANO_PER_MILLI;
-            playerStateTtlNanos = 90_000L * NANO_PER_MILLI;
+            flowAnalysisIntervalNanos = millisSetting(cfg, base + "timing.flow-analysis-interval-ms", 200L, 10L, 5000L);
+            flowWindowNanos = millisSetting(cfg, base + "timing.flow-window-ms", 1000L, 100L, 30000L);
+            flowCellTtlNanos = millisSetting(cfg, base + "timing.flow-cell-ttl-ms", 6000L, 500L, 300000L);
+            machinePulseWindowNanos = millisSetting(cfg, base + "timing.machine-pulse-window-ms", 1800L, 100L, 30000L);
+            pistonInspectionCooldownNanos = millisSetting(cfg, base + "timing.piston-inspection-cooldown-ms", 1500L, 50L, 30000L);
+            machineInspectionCooldownNanos = millisSetting(cfg, base + "timing.machine-inspection-cooldown-ms", 250L, 25L, 10000L);
+            machineTrackTtlNanos = millisSetting(cfg, base + "timing.machine-track-ttl-ms", 4000L, 500L, 300000L);
+            machineNeutralizeCooldownNanos = millisSetting(cfg, base + "timing.machine-neutralize-cooldown-ms", 5000L, 100L, 300000L);
+            emergencyThrottleNanos = millisSetting(cfg, base + "timing.emergency-throttle-ms", 3500L, 100L, 120000L);
+            emergencyMaxLifetimeNanos = millisSetting(cfg, base + "timing.emergency-max-lifetime-ms", 14000L, 500L, 300000L);
+            watchWindowNanos = millisSetting(cfg, base + "timing.watch-window-ms", 6000L, 500L, 300000L);
+            sourceWindowNanos = millisSetting(cfg, base + "timing.source-window-ms", 2500L, 100L, 30000L);
+            dispenserWindowNanos = millisSetting(cfg, base + "timing.dispenser-window-ms", 1200L, 100L, 30000L);
+            dispenserTtlNanos = millisSetting(cfg, base + "timing.dispenser-ttl-ms", 10000L, 500L, 300000L);
+            playerStateTtlNanos = millisSetting(cfg, base + "timing.player-state-ttl-ms", 90000L, 1000L, 900000L);
+        }
+
+        private static int intSetting(org.bukkit.configuration.file.FileConfiguration config, String path,
+                                      int fallback, int minimum, int maximum) {
+            return Math.max(minimum, Math.min(maximum, config.getInt(path, fallback)));
+        }
+
+        private static long millisSetting(org.bukkit.configuration.file.FileConfiguration config, String path,
+                                          long fallback, long minimum, long maximum) {
+            long value = config.getLong(path, fallback);
+            return Math.max(minimum, Math.min(maximum, value)) * NANO_PER_MILLI;
         }
 
         Settings(int machineMinPulses, int machineBreakConfidence, int flowBurstSignalCount,

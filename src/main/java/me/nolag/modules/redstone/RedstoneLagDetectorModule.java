@@ -892,7 +892,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             return;
         }
 
-        if (foliaServer || PlatformDetector.isFolia()) {
+        if (foliaServer || PlatformDetector.isFolia(schedulerAdapter)) {
             maintenanceTask = null;
             return;
         }
@@ -1404,7 +1404,7 @@ public final class RedstoneLagDetectorModule implements Listener {
             }
             return;
         }
-        if (foliaServer || PlatformDetector.isFolia()) {
+        if (foliaServer || PlatformDetector.isFolia(schedulerAdapter)) {
             return;
         }
         try {
@@ -2299,6 +2299,23 @@ public final class RedstoneLagDetectorModule implements Listener {
 
         int size() {
             return size;
+        }
+
+        public void clear() {
+            if (allocated == 0) {
+                return;
+            }
+            Arrays.fill(buckets, EMPTY);
+            Arrays.fill(keys, 0, allocated, 0L);
+            Arrays.fill(values, 0, allocated, null);
+            Arrays.fill(hashNext, 0, allocated, EMPTY);
+            Arrays.fill(lruPrev, 0, allocated, EMPTY);
+            Arrays.fill(lruNext, 0, allocated, EMPTY);
+            lruHead = EMPTY;
+            lruTail = EMPTY;
+            freeHead = EMPTY;
+            allocated = 0;
+            size = 0;
         }
 
         boolean isEmpty() {

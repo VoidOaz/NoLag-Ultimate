@@ -111,6 +111,7 @@ public final class ReachCheck implements Listener {
     private final AtomicLong kicks = new AtomicLong();
     private final AtomicLong lastTargetPruneNanos = new AtomicLong(Long.MIN_VALUE);
     private final AtomicBoolean targetPruneRunning = new AtomicBoolean();
+    private final AtomicBoolean foliaCancelNoticeLogged = new AtomicBoolean();
     private volatile SchedulerAdapter.TaskHandle targetPruneTask;
     private volatile Settings settings = Settings.disabled();
     private volatile boolean enabled;
@@ -123,10 +124,16 @@ public final class ReachCheck implements Listener {
     }
 
     public synchronized void reload(boolean anticheatEnabled, FileConfiguration config) {
-        stop();
+        SchedulerAdapter.TaskHandle previousTask = targetPruneTask;
+        targetPruneTask = null;
+        if (previousTask != null) previousTask.cancel();
         settings = Settings.load(config, anticheatEnabled);
         enabled = settings.enabled();
-        if (enabled && settings.cancelGrossReach() && isFolia()) {
+        if (!enabled) {
+            stop();
+            return;
+        }
+        if (settings.cancelGrossReach() && isFolia() && foliaCancelNoticeLogged.compareAndSet(false, true)) {
             logger.info("[NLAC] Reach gross-reach pre-damage cancellation is disabled on Folia because "
                     + "attacker state cannot be safely read synchronously from the target region thread; "
                     + "reach detection and kicks remain active.");
@@ -140,7 +147,11 @@ public final class ReachCheck implements Listener {
             if (!isEnabled()) return;
             Player[] onlinePlayers = Bukkit.getOnlinePlayers().toArray(Player[]::new);
             for (Player player : onlinePlayers) {
-                scheduler.runEntity(player, () -> track(player));
+                scheduler.runEntity(player, () -> {
+                    if (isEnabled()) {
+                        track(player);
+                    }
+                });
             }
         });
     }
@@ -1917,14 +1928,14 @@ public final class ReachCheck implements Listener {
                     anticheatEnabled && config.getBoolean(root + "enabled", true),
                     config.getBoolean(root + "kick.enabled", false),
                     config.getBoolean(root + "kick.heuristic-kick", false),
-                    true,
-                    true,
-                    DEFAULT_GROSS_REACH_MARGIN,
+                    config.getBoolean(root + "ping-compensation", true),
+                    config.getBoolean(root + "cancel-gross-reach", true),
+                    finiteClamp(config.getDouble(root + "gross-reach-margin", DEFAULT_GROSS_REACH_MARGIN), 0.25D, 4.0D, DEFAULT_GROSS_REACH_MARGIN),
                     alertViolationLevel,
                     kickViolationLevel,
-                    DEFAULT_BASE_REACH,
-                    0.08D,
-                    TimeUnit.MILLISECONDS.toNanos(600L),
+                    finiteClamp(config.getDouble(root + "basis-reach", DEFAULT_BASE_REACH), 2.5D, 4.5D, DEFAULT_BASE_REACH),
+                    finiteClamp(config.getDouble(root + "distance-tolerance", 0.08D), 0.0D, 0.5D, 0.08D),
+                    TimeUnit.MILLISECONDS.toNanos(clamp(config.getInt(root + "rewind-max-ms", 600), 100, 1000)),
                     DEFAULT_KNOCKBACK_GRACE_NANOS,
                     text(config.getString(root + "messages.alert"), DEFAULT_ALERT_MESSAGE),
                     text(config.getString(root + "messages.kick"), "&c[NLAC] Unfair reach detected."));
@@ -1939,6 +1950,10 @@ public final class ReachCheck implements Listener {
 
         private static int clamp(int value, int minimum, int maximum) {
             return Math.max(minimum, Math.min(maximum, value));
+        }
+
+        private static double finiteClamp(double value, double minimum, double maximum, double fallback) {
+            return Double.isFinite(value) ? Math.max(minimum, Math.min(maximum, value)) : fallback;
         }
 
         private static String text(String value, String fallback) {

@@ -724,7 +724,14 @@ public final class BoatFlyCheck implements Listener {
                 if ((zi == 1 && bz1 == bz0) || (zi == 2 && (bz2 == bz0 || bz2 == bz1))) {
                     continue;
                 }
-                if (!world.isChunkLoaded(blockX >> 4, blockZ >> 4)) continue;
+                int chunkX = blockX >> 4;
+                int chunkZ = blockZ >> 4;
+                if (scheduler != null && scheduler.isFolia()
+                        && !NlacUtils.isOwnedByCurrentRegion(world, chunkX, chunkZ)) {
+                    known = false;
+                    break outer;
+                }
+                if (!world.isChunkLoaded(chunkX, chunkZ)) continue;
                 for (int blockY = centerY; blockY >= tallMinimumY; blockY--) {
                     known = true;
                     Material material = world.getType(blockX, blockY, blockZ);

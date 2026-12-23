@@ -41,18 +41,26 @@ public final class NlacLagGuard {
             return;
         }
         String root = "anticheat.stability.";
-        Config defaults = Config.defaults();
         this.config = new Config(
                 pluginEnabled && config.getBoolean(root + "enabled", true),
-                defaults.tpsDrop(),
-                defaults.msptRatio(),
-                defaults.minMspt(),
-                defaults.stallNanos(),
-                defaults.holdNanos(),
-                defaults.maxSuppressNanos());
+                clamp(config.getDouble(root + "tps-drop", 3.0D), 0.5D, 20.0D),
+                clamp(config.getDouble(root + "mspt-ratio", 1.6D), 1.05D, 10.0D),
+                clamp(config.getDouble(root + "minimum-mspt", 40.0D), 1.0D, 1000.0D),
+                millis(config.getLong(root + "stall-duration-ms", 2500L), 250L, 60000L),
+                millis(config.getLong(root + "hold-duration-ms", 3000L), 250L, 60000L),
+                millis(config.getLong(root + "max-suppression-ms", 15000L), 1000L, 120000L));
         if (!this.config.enabled()) {
             clear();
         }
+    }
+
+    private static double clamp(double value, double minimum, double maximum) {
+        if (!Double.isFinite(value)) return minimum;
+        return Math.max(minimum, Math.min(maximum, value));
+    }
+
+    private static long millis(long value, long minimum, long maximum) {
+        return TimeUnit.MILLISECONDS.toNanos(Math.max(minimum, Math.min(maximum, value)));
     }
 
     synchronized void configure(Config config) {

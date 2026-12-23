@@ -548,6 +548,10 @@ public final class AutoTotemCheck implements Listener {
             if (lagGuard.shouldSuppress(refillAt)) {
                 return;
             }
+            if (currentSettings.kickEnabled() && !currentSettings.requirePacketEvidenceForKick()) {
+                confirmRefill(session, player, refillAt, currentSettings);
+                return;
+            }
             long lastAlert = session.lastFallbackAlertNanos.get();
             if (lastAlert == Long.MIN_VALUE || refillAt - lastAlert >= FALLBACK_ALERT_COOLDOWN_NANOS) {
                 if (session.lastFallbackAlertNanos.compareAndSet(lastAlert, refillAt)) {
@@ -1107,14 +1111,14 @@ public final class AutoTotemCheck implements Listener {
             return new Settings(
                     pluginEnabled && config.getBoolean(root + "enabled", true),
                     config.getBoolean(root + "kick.enabled", false),
-                    true,
-                    2,
-                    24.0d,
-                    millis(750, 500, 1500),
-                    millis(1000, 500, 2000),
-                    millis(350, 150, 500),
-                    3,
-                    millis(30000, 10000, 300000),
+                    config.getBoolean(root + "require-packet-evidence-for-kick", true),
+                    clamp(config.getInt(root + "minimum-inventory-packets", 2), 1, 20),
+                    Math.max(1.0d, Math.min(200.0d, config.getDouble(root + "minimum-packet-rate", 24.0d))),
+                    millis(config.getInt(root + "packet-window-ms", 750), 100, 5000),
+                    millis(config.getInt(root + "maximum-refill-delay-ms", 1000), 100, 10000),
+                    millis(config.getInt(root + "instant-refill-delay-ms", 350), 50, 2000),
+                    clamp(config.getInt(root + "required-confirmations", 3), 1, 20),
+                    millis(config.getInt(root + "confirmation-window-ms", 30000), 1000, 600000),
                     text(config.getString(root + "messages.kick"), "&c[NLAC] AutoTotem detected."),
                     text(config.getString(root + "messages.alert"), "&8[&cNLAC&8] &e{player} &7| &c{type} suspicion detected &7| &e{confirmations}/{required}")
             );

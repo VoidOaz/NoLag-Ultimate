@@ -51,7 +51,7 @@ public final class DashboardGUI implements Listener {
     private static final int SLOT_ITEM_EXPIRY = 20;
     private static final int SLOT_RAMFIXER = 22;
     private static final int SLOT_RELOAD = 24;
-    private static final int SLOT_DUPE = 26;
+    private static final int SLOT_PLACEMENT_GUARD = 26;
 
     private static final int COOLDOWN_PRUNE_THRESHOLD = 64;
     private static final long SLOT_CACHE_TTL_NANOS = 500_000_000L;
@@ -138,7 +138,7 @@ public final class DashboardGUI implements Listener {
         for (Map.Entry<UUID, Inventory> entry : snapshot.entrySet()) {
             Player player = Bukkit.getPlayer(entry.getKey());
             Inventory expected = entry.getValue();
-            if (player == null || !player.isOnline()) {
+            if (player == null) {
                 clearVirtualInventoryQuietly(expected);
                 continue;
             }
@@ -148,6 +148,8 @@ public final class DashboardGUI implements Listener {
                 } else if (!scheduler.runEntityForShutdown(player, () -> closeIfDashboard(player, expected))) {
                     clearVirtualInventoryQuietly(expected);
                 }
+            } else if (!player.isOnline()) {
+                clearVirtualInventoryQuietly(expected);
             } else if (Bukkit.isPrimaryThread()) {
                 closeIfDashboard(player, expected);
             } else if (scheduler == null
@@ -225,7 +227,7 @@ public final class DashboardGUI implements Listener {
         setSlotFromCache(inv, SLOT_ITEM_EXPIRY, nowNanos, false);
         populateRamFixer(inv);
         populateReload(inv);
-        setSlotFromCache(inv, SLOT_DUPE, nowNanos, false);
+        setSlotFromCache(inv, SLOT_PLACEMENT_GUARD, nowNanos, false);
     }
 
     private void refreshSlot(Inventory inv, int slot) {
@@ -269,7 +271,7 @@ public final class DashboardGUI implements Listener {
             case SLOT_WORLD -> buildWorldItem();
             case SLOT_WATCHER -> buildWatcherItem();
             case SLOT_ITEM_EXPIRY -> buildItemExpiryItem();
-            case SLOT_DUPE -> buildDupeItem();
+            case SLOT_PLACEMENT_GUARD -> buildPlacementGuardItem();
             default -> null;
         };
     }
@@ -397,7 +399,7 @@ public final class DashboardGUI implements Listener {
                     "&7Online Players: &a" + onlinePlayers,
                     "&7View Distance: &b" + (chunkModule != null ? chunkModule.getCurrentViewDistance() : 0),
                     "&7Simulation Distance: &b" + (chunkModule != null ? chunkModule.getCurrentSimulationDistance() : 0),
-                    "&7Chunk Pressure: &e" + (chunkModule != null ? chunkModule.getPressureLevel() : 0) + "/8",
+                    "&7Adaptive chunk throttling: &cRemoved",
                     "",
                     "&8Global scans are disabled in Folia mode for thread safety"
                 )
@@ -407,8 +409,8 @@ public final class DashboardGUI implements Listener {
                     "&7Online Players: &a" + onlinePlayers,
                     "&7View Distance: &b" + (chunkModule != null ? chunkModule.getCurrentViewDistance() : 0),
                     "&7Simulation Distance: &b" + (chunkModule != null ? chunkModule.getCurrentSimulationDistance() : 0),
-                    "&7Chunk Pressure: &e" + (chunkModule != null ? chunkModule.getPressureLevel() : 0) + "/8",
-                    "&7Prefetch in flight: &e" + (chunkModule != null ? chunkModule.getPrefetchInFlight() : 0),
+                    "&7Adaptive chunk throttling: &cRemoved",
+                    "&7Chunk prefetch: &cRemoved",
                     "",
                     "&8Native chunk activity is tracked with bounded overhead"
                 );
@@ -515,23 +517,18 @@ public final class DashboardGUI implements Listener {
         inv.setItem(SLOT_RELOAD, reloadItem.clone());
     }
 
-    private ItemStack buildDupeItem() {
-        var dupeProtection = plugin.getDupeProtectionModule();
-        List<String> dupeLore = dupeProtection == null
-                ? List.of("&cDupe protection is unavailable.")
+    private ItemStack buildPlacementGuardItem() {
+        var guard = plugin.getCancelledPlacementDropGuard();
+        List<String> lore = guard == null
+                ? List.of("&cPlacement drop guard is unavailable.")
                 : List.of(
-                "&7Status: " + (dupeProtection.isEnabled() ? "&aActive" : "&cDisabled"),
-                "&7Blocked attempts: &c" + dupeProtection.getTotalBlockedAttempts(),
-                "&7Piston-container: &e" + dupeProtection.getPistonContainerBlocks(),
-                "&7Mount inventory: &e" + dupeProtection.getMountInventoryBlocks(),
-                "&7Chunk overload: &e" + dupeProtection.getChunkOverloadBlocks(),
-                "&7Portal-gravity: &e" + dupeProtection.getPortalGravityBlocks(),
-                "&7Death/disconnect: &e" + dupeProtection.getDeathDisconnectBlocks(),
-                "&7String/tripwire: &e" + dupeProtection.getStringTripwireBlocks(),
+                "&7Status: " + (guard.isEnabled() ? "&aActive" : "&cDisabled"),
+                "&7Blocked drops: &e" + guard.getBlockedDrops(),
                 "",
-                "&e▶ Click to refresh diagnostics!"
+                "&7Detects item drops associated with cancelled block placements.",
+                "&e▶ Click to refresh diagnostics"
         );
-        return createItem(Material.CHEST, "&6&lDupe Protection Guard", dupeLore);
+        return createItem(Material.HOPPER, "&6&lPlacement Drop Guard", lore);
     }
 
     @EventHandler
@@ -588,7 +585,7 @@ public final class DashboardGUI implements Listener {
     private boolean isRefreshSlot(int slot) {
         return slot == SLOT_NETTY || slot == SLOT_PERFORMANCE || slot == SLOT_ANTICHEAT
                 || slot == SLOT_MEMORY || slot == SLOT_WORLD || slot == SLOT_WATCHER
-                || slot == SLOT_RAMFIXER || slot == SLOT_DUPE;
+                || slot == SLOT_RAMFIXER || slot == SLOT_PLACEMENT_GUARD;
     }
 
     private boolean allowRefresh(Player player) {

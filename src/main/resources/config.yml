@@ -1,35 +1,90 @@
 settings:
   debug: false
   tps-threshold: 16.0
+  lag-spike-overrun-ms: 150.0
   max-redstone-updates: 400
   armor-stand-limit-per-chunk: 15
 
 bstats:
   enabled: true
 
-chunk-optimizer:
-  enabled: true
-  enable-prefetch: false
-
 features:
   world-optimization:
     enabled: true
+    pause-background-work: true
+    suppress-transient-tps-actions: true
+    recovery-grace-seconds: 15
+    operation-timeout-ticks: 300
+    save-grace-ms: 750
     multiverse-protection:
       enabled: true
 
   netty-protection:
     enabled: true
     log-blocked-packets: false
+    packet-limits:
+      max-per-second: 500
+      burst: 700
+      disconnect-on-extreme-flood: true
+      extreme-threshold: 1200
+    special-packet-limits:
+      tab-complete:
+        enabled: true
+        max-per-second: 20
+      custom-payload:
+        enabled: true
+        max-per-second: 30
+      window-click:
+        enabled: true
+        max-per-second: 60
+    filters:
+      invalid-movement: true
+      crash-packets: true
+    connection-throttle:
+      enabled: true
+      max-per-second: 25
+      burst: 40
+    whitelist-loopback: true
+    whitelist-site-local: false
+    tracking:
+      max-ips: 50000
+    early-stage:
+      enabled: true
+      max-per-second: 40
+    concurrent-connections:
+      enabled: false
+      max-per-ip: 10
     trusted-proxies: []
     whitelisted-ips: []
 
   ram-fixer:
     enabled: true
+    monitor-interval-ticks: 200
+    cache-cleanup-interval-seconds: 30
+    pressure:
+      medium-percent: 70.0
+      high-percent: 82.0
+      critical-percent: 90.0
+    chunk-cleanup-cooldown-seconds: 120
+    minimum-chunk-idle-seconds: 180
+    max-chunk-checks-per-sweep: 256
+    max-tracked-chunks: 20000
+    spawn-protection-radius-chunks: 8
 
   plugin-lag-watcher:
     enabled: true
     notify-ops: true
     notify-console: true
+    require-timings: false
+    mspt-alert-threshold: 8.0
+    sampling-interval-ticks: 60
+    alert-cooldown-seconds: 60
+    inspect-command: "/nolag plugins"
+    leak:
+      window-seconds: 180
+      minimum-growth: 20
+      minimum-count: 80
+      minimum-increasing-samples: 4
 
   item-expiry:
     enabled: true
@@ -71,6 +126,47 @@ features:
     player-messages: true
     bypass-permission: "nolag.flood.bypass"
     whitelisted-worlds: []
+    limits:
+      max-flow-cells-per-world: 128
+      machine-inspection-radius: 2
+      max-inspection-blocks: 96
+      max-deep-inspections-per-tick: 4
+      machine-track-radius-blocks: 10
+      max-machine-tracks: 48
+      max-dispenser-tracks: 4096
+      max-emergency-zone-chunks: 1024
+      max-watch-zone-chunks: 2048
+      emergency-chunk-radius: 1
+      source-compact-radius-blocks: 4
+    thresholds:
+      machine-min-pulses: 3
+      machine-break-confidence: 16
+      flow-burst: 128
+      critical-flow-burst: 256
+      minimum-source-signals: 16
+      player-source-burst: 12
+      critical-source-burst: 20
+      compact-source: 8
+      minimum-dispenser-redstone-signals: 1
+      dispenser-max-pulses: 10
+      flow-burst-signal-count: 4
+      player-source-signal-count: 2
+    timing:
+      flow-analysis-interval-ms: 200
+      flow-window-ms: 1000
+      flow-cell-ttl-ms: 6000
+      machine-pulse-window-ms: 1800
+      piston-inspection-cooldown-ms: 1500
+      machine-inspection-cooldown-ms: 250
+      machine-track-ttl-ms: 4000
+      machine-neutralize-cooldown-ms: 5000
+      emergency-throttle-ms: 3500
+      emergency-max-lifetime-ms: 14000
+      watch-window-ms: 6000
+      source-window-ms: 2500
+      dispenser-window-ms: 1200
+      dispenser-ttl-ms: 10000
+      player-state-ttl-ms: 90000
 
   anti-lag-machine: false
   redstone-lag-detector:
@@ -82,13 +178,9 @@ features:
     enabled: true
   void-teleport: true
 
-  dupe-protection:
+  cancelled-placement-drop-guard:
     enabled: true
     log-blocked-attempts: true
-    notify-admins: false
-    allow-bypass: false
-    block-container-piston-movement: true
-    drop-blocked-falling-blocks: false
 
 optimization:
   activation-range:
@@ -144,11 +236,25 @@ anticheat:
 
   stability:
     enabled: true
+    tps-drop: 3.0
+    mspt-ratio: 1.6
+    minimum-mspt: 40.0
+    stall-duration-ms: 2500
+    hold-duration-ms: 3000
+    max-suppression-ms: 15000
 
   auto-totem:
     enabled: true
+    require-packet-evidence-for-kick: true
+    minimum-inventory-packets: 2
+    minimum-packet-rate: 24.0
+    packet-window-ms: 750
+    maximum-refill-delay-ms: 1000
+    instant-refill-delay-ms: 350
+    required-confirmations: 3
+    confirmation-window-ms: 30000
     kick:
-      enabled: false
+      enabled: true
     messages:
       kick: "&c[NLAC] AutoTotem detected."
       alert: "&8[&cNLAC&8] &e{player} &7| &c{type} suspicion detected &7| &e{confirmations}/{required}"
@@ -161,8 +267,8 @@ anticheat:
     hover-packet-threshold: 5
     gravity-sample-threshold: 4
     kick:
-      enabled: false
-      vl: 10
+      enabled: true
+      vl: 6
     messages:
       kick: "&c[NLAC] BoatFly detected."
       alert: "&8[&cNLAC&8] &e{player} &7failed BoatFly check &8(&c{type}&8) &7| &eVL: {vl}"
@@ -170,20 +276,31 @@ anticheat:
   speed:
     enabled: true
     alert-vl: 5
+    setback:
+      enabled: true
+      confirmations: 3
+      window-ms: 1800
+      cooldown-ms: 450
     kick:
-      enabled: false
-      vl: 12
+      enabled: true
+      vl: 6
     messages:
       kick: "&c[NLAC] Speed detected."
       alert: "&8[&cNLAC&8] &e{player} &7failed Speed check &8(&c{type}&8) &7| &eVL: {vl}"
 
   reach:
     enabled: true
+    ping-compensation: true
+    cancel-gross-reach: true
+    basis-reach: 3.05
+    distance-tolerance: 0.08
+    rewind-max-ms: 600
+    gross-reach-margin: 1.5
     alert-vl: 5
     kick:
-      enabled: false
+      enabled: true
       heuristic-kick: false
-      vl: 12
+      vl: 6
     messages:
       alert: "&8[&cNLAC&8] &e{player} &7failed Reach &8(&c{check}&8) &7| &eVL: {vl} &8| &7Distance: &c{distance} &8>&7 limit &f{limit} &8| &7XYZ: &f{x}, {y}, {z} &8| &7Ping: &f{ping}ms"
       kick: "&c[NLAC] Unfair reach detected."

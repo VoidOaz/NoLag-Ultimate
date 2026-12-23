@@ -39,7 +39,7 @@ public final class VersionCommand implements SubCommand {
         }
         String platformName = PlatformDetector.getPlatformName(PlatformDetector.detect());
         Component message = ctx.prefixedMessage("&7NoLag-Ultimate Version &a")
-                .append(Component.text(Chat.pluginVersion(plugin)))
+                .append(Component.text(Chat.pluginVersion(plugin) + " Alpha version"))
                 .append(Component.newline())
                 .append(ctx.message("&7Running on Minecraft &b"))
                 .append(Component.text(mcVersion))

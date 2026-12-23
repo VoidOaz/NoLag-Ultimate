@@ -174,22 +174,12 @@ public final class ModuleStatusRegistry {
                     module != null && module.isEnabled(), false, detail, folia);
         });
 
-        add(statuses, "Chunk Optimizer", () -> {
+        add(statuses, "Chunk Telemetry", () -> {
             var module = plugin.getChunkModule();
-            return status("Chunk Optimizer", config.getBoolean("chunk-optimizer.enabled", true), false,
+            return status("Chunk Telemetry", true, false,
                     module != null && module.isEnabled(), false,
-                    folia ? "Adaptive distance control is active; global prefetch is not used."
-                            : "Adaptive view and simulation distance control.", folia);
-        });
-
-        add(statuses, "Chunk Prefetch", () -> {
-            var module = plugin.getChunkModule();
-            boolean configured = config.getBoolean("chunk-optimizer.enabled", true)
-                    && config.getBoolean("chunk-optimizer.enable-prefetch", false);
-            boolean available = module != null && module.isPrefetchAvailable();
-            boolean dependencyMissing = module != null && !folia && configured && !available;
-            return status("Chunk Prefetch", configured, true, available, dependencyMissing,
-                    "Only existing chunks are eligible; the feature never forces chunk generation.", folia);
+                    "Observes chunk load and unload events only; view distance, simulation distance, and chunk delivery are left to the server.",
+                    folia);
         });
 
         add(statuses, "Item Expiry", () -> {
@@ -291,22 +281,14 @@ public final class ModuleStatusRegistry {
                     antiCheat != null && antiCheat.isEnabled(), false, detail, folia);
         });
 
-        add(statuses, "Dupe Protection", () -> {
-            var dupeProtection = plugin.getDupeProtectionModule();
-            String detail = dupeProtection == null
-                    ? "Dupe protection is unavailable."
-                    : dupeProtection.getTotalBlockedAttempts() + " blocked attempts (containers "
-                    + dupeProtection.getPistonContainerBlocks()
-                    + ", mounts " + dupeProtection.getMountInventoryBlocks()
-                    + ", chunk " + dupeProtection.getChunkOverloadBlocks()
-                    + ", portal " + dupeProtection.getPortalGravityBlocks()
-                    + ", death " + dupeProtection.getDeathDisconnectBlocks()
-                    + ", tripwire " + dupeProtection.getStringTripwireBlocks() + ").";
-            if (folia && dupeProtection != null && dupeProtection.isMountInventoryProtectionActive()) {
-                detail = detail + " Mount inventory protection: region-guarded on Folia.";
-            }
-            return status("Dupe Protection", enabled(config, "features.dupe-protection"), false,
-                    dupeProtection != null && dupeProtection.isEnabled(), false, detail, folia);
+        add(statuses, "Cancelled Placement Drop Guard", () -> {
+            var guard = plugin.getCancelledPlacementDropGuard();
+            String detail = guard == null
+                    ? "Cancelled placement drop guard is unavailable."
+                    : guard.getBlockedDrops() + " associated item drops blocked.";
+            return status("Cancelled Placement Drop Guard",
+                    enabled(config, "features.cancelled-placement-drop-guard"), false,
+                    guard != null && guard.isEnabled(), false, detail, folia);
         });
 
         add(statuses, "Performance Analyzer", () -> {

@@ -99,9 +99,9 @@ public final class FeatureGuard {
         Iterator<Map.Entry<ChunkRef, Long>> iterator = chunkBypasses.entrySet().iterator();
         while (iterator.hasNext() && checked < 8) {
             Map.Entry<ChunkRef, Long> entry = iterator.next();
+            checked++;
             if (entry.getValue() - nowNanos <= 0L) {
                 iterator.remove();
-                checked++;
             } else {
                 break;
             }

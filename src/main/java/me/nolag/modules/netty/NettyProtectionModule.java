@@ -110,7 +110,6 @@ public final class NettyProtectionModule implements Listener {
     private static final int TARGET_EVICTIONS = 4;
     private static final int MAX_FORCE_CLEANUP_SCAN_BUDGET = 1024;
     private static final int MAX_QUEUE_DRAIN_PER_PASS = 512;
-    private static final long IP_BUCKET_CLEANUP_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(30);
     private static final long IP_BUCKET_CLEANUP_PERIOD_TICKS = 600L;
 
     private final Map<String, IpConnectionBucket> ipBuckets = new ConcurrentHashMap<>();
@@ -127,6 +126,7 @@ public final class NettyProtectionModule implements Listener {
     private final AtomicLong connectionSlotGeneration = new AtomicLong();
     private final AtomicInteger unprotectedChannelsCounter = new AtomicInteger();
     private final Set<Channel> unprotectedChannels = ConcurrentHashMap.newKeySet();
+    private final Set<UUID> unprotectedPlayers = ConcurrentHashMap.newKeySet();
 
     private final AtomicLong lastBucketCleanupTime = new AtomicLong(System.nanoTime());
     private final AtomicLong lastWarningNanos = new AtomicLong(Long.MIN_VALUE);
@@ -145,43 +145,43 @@ public final class NettyProtectionModule implements Listener {
         reload();
     }
 
+    private static int boundedInt(FileConfiguration config, String path, int fallback, int minimum, int maximum) {
+        return Math.max(minimum, Math.min(maximum, config.getInt(path, fallback)));
+    }
+
     public void reload() {
         long generation = injectionGeneration.incrementAndGet();
         pendingInjections.clear();
         cancelAllChannelRetries();
         FileConfiguration cfg = plugin.getConfig();
 
-        this.enabled = cfg.getBoolean("features.netty-protection.enabled", true);
-        this.maxPacketRatePerSecond = 500;
-        this.packetRateBurst = 700;
-        this.disconnectOnExtremeFlood = true;
-        this.extremeFloodThreshold = 1200;
+        String root = "features.netty-protection.";
+        this.enabled = cfg.getBoolean(root + "enabled", true);
+        this.maxPacketRatePerSecond = boundedInt(cfg, root + "packet-limits.max-per-second", 500, 50, 10000);
+        this.packetRateBurst = boundedInt(cfg, root + "packet-limits.burst", 700, 50, 20000);
+        this.disconnectOnExtremeFlood = cfg.getBoolean(root + "packet-limits.disconnect-on-extreme-flood", true);
+        this.extremeFloodThreshold = boundedInt(cfg, root + "packet-limits.extreme-threshold", 1200, 100, 50000);
 
-        this.protectTabCompleteFlood = true;
-        this.maxTabCompletePerSecond = 20;
+        this.protectTabCompleteFlood = cfg.getBoolean(root + "special-packet-limits.tab-complete.enabled", true);
+        this.maxTabCompletePerSecond = boundedInt(cfg, root + "special-packet-limits.tab-complete.max-per-second", 20, 1, 1000);
+        this.protectCustomPayloadFlood = cfg.getBoolean(root + "special-packet-limits.custom-payload.enabled", true);
+        this.maxCustomPayloadPerSecond = boundedInt(cfg, root + "special-packet-limits.custom-payload.max-per-second", 30, 1, 1000);
+        this.protectWindowClickFlood = cfg.getBoolean(root + "special-packet-limits.window-click.enabled", true);
+        this.maxWindowClickPerSecond = boundedInt(cfg, root + "special-packet-limits.window-click.max-per-second", 60, 1, 2000);
 
-        this.protectCustomPayloadFlood = true;
-        this.maxCustomPayloadPerSecond = 30;
-
-        this.protectWindowClickFlood = true;
-        this.maxWindowClickPerSecond = 60;
-
-        this.filterInvalidMovement = true;
-        this.filterCrashPackets = true;
-
-        this.protectConnectionThrottle = true;
-        this.connectionThrottlePerIpPerSecond = 25;
-        this.connectionBurstLimit = 40;
-        this.whitelistLoopback = true;
-        this.whitelistSiteLocal = false;
-        this.logBlockedPackets = cfg.getBoolean("features.netty-protection.log-blocked-packets", false);
-        this.maxTrackedIps = 50_000;
-
-        this.earlyStageProtectionEnabled = true;
-        this.earlyStageMaxPacketsPerSecond = 40;
-
-        this.protectConcurrentConnectionFlood = false;
-        this.maxConcurrentConnectionsPerIp = 10;
+        this.filterInvalidMovement = cfg.getBoolean(root + "filters.invalid-movement", true);
+        this.filterCrashPackets = cfg.getBoolean(root + "filters.crash-packets", true);
+        this.protectConnectionThrottle = cfg.getBoolean(root + "connection-throttle.enabled", true);
+        this.connectionThrottlePerIpPerSecond = boundedInt(cfg, root + "connection-throttle.max-per-second", 25, 1, 1000);
+        this.connectionBurstLimit = boundedInt(cfg, root + "connection-throttle.burst", 40, 1, 5000);
+        this.whitelistLoopback = cfg.getBoolean(root + "whitelist-loopback", true);
+        this.whitelistSiteLocal = cfg.getBoolean(root + "whitelist-site-local", false);
+        this.logBlockedPackets = cfg.getBoolean(root + "log-blocked-packets", false);
+        this.maxTrackedIps = boundedInt(cfg, root + "tracking.max-ips", 50000, 1000, 500000);
+        this.earlyStageProtectionEnabled = cfg.getBoolean(root + "early-stage.enabled", true);
+        this.earlyStageMaxPacketsPerSecond = boundedInt(cfg, root + "early-stage.max-per-second", 40, 1, 1000);
+        this.protectConcurrentConnectionFlood = cfg.getBoolean(root + "concurrent-connections.enabled", false);
+        this.maxConcurrentConnectionsPerIp = boundedInt(cfg, root + "concurrent-connections.max-per-ip", 10, 1, 1000);
         this.proxyForwardingDetected = detectProxyForwarding();
         if (enabled && protectConcurrentConnectionFlood && proxyForwardingDetected
                 && proxySlotWarningLogged.compareAndSet(false, true)) {
@@ -234,6 +234,7 @@ public final class NettyProtectionModule implements Listener {
         if (!enabled) {
             cancelIpCleanupTask();
             unprotectedChannels.clear();
+            unprotectedPlayers.clear();
             resetIpTrackingState();
             for (GuardRegistration registration : activeChannels.values()) {
                 injector.uninjectChannel(registration.channel(), registration.handler());
@@ -244,22 +245,20 @@ public final class NettyProtectionModule implements Listener {
             if (trackedIpBucketCount.get() >= maxTrackedIps) {
                 evictBoundedIpBuckets(System.nanoTime());
             }
-            if (injector.isInitialized()) {
-                SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-                Runnable scheduleBatch = () -> {
-                    if (!enabled || generation != injectionGeneration.get()) {
-                        return;
-                    }
-                    java.util.List<Player> players = new java.util.ArrayList<>(Bukkit.getOnlinePlayers());
-                    if (!players.isEmpty()) {
-                        reinjectOnlinePlayersBatched(players, 0, generation, scheduler);
-                    }
-                };
-                if (scheduler != null) {
-                    scheduler.runGlobal(scheduleBatch);
-                } else {
-                    scheduleBatch.run();
+            SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
+            Runnable scheduleBatch = () -> {
+                if (!enabled || generation != injectionGeneration.get()) {
+                    return;
                 }
+                java.util.List<Player> players = new java.util.ArrayList<>(Bukkit.getOnlinePlayers());
+                if (!players.isEmpty()) {
+                    reinjectOnlinePlayersBatched(players, 0, generation, scheduler);
+                }
+            };
+            if (scheduler != null) {
+                scheduler.runGlobal(scheduleBatch);
+            } else {
+                scheduleBatch.run();
             }
         }
     }
@@ -293,16 +292,16 @@ public final class NettyProtectionModule implements Listener {
         int endIndex = Math.min(players.size(), startIndex + RELOAD_INJECT_BATCH_SIZE);
         for (int i = startIndex; i < endIndex; i++) {
             Player player = players.get(i);
-            if (player == null || !player.isOnline()) {
+            if (player == null) {
                 continue;
             }
             if (folia) {
                 scheduler.runEntity(player, () -> {
-                    if (enabled && generation == injectionGeneration.get()) {
+                    if (enabled && generation == injectionGeneration.get() && player.isOnline()) {
                         injectIfAllowed(player);
                     }
                 });
-            } else {
+            } else if (player.isOnline()) {
                 injectIfAllowed(player);
             }
         }
@@ -323,6 +322,7 @@ public final class NettyProtectionModule implements Listener {
         earlyStageInjector.shutdown();
         clearConnectionSlotTracking();
         unprotectedChannels.clear();
+        unprotectedPlayers.clear();
         for (GuardRegistration registration : activeChannels.values()) {
             injector.uninjectChannel(registration.channel(), registration.handler());
         }
@@ -621,6 +621,7 @@ public final class NettyProtectionModule implements Listener {
 
     private void removeBypassedPlayerGuard(Player player) {
         UUID uuid = player.getUniqueId();
+        unprotectedPlayers.remove(uuid);
         cancelChannelRetry(uuid);
         channelLookupWarnings.remove(uuid);
         PendingInjection pending = pendingInjections.remove(uuid);
@@ -640,9 +641,16 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void injectPlayer(Player player) {
-        if (!enabled || !plugin.isEnabled() || !player.isOnline() || !injector.isInitialized()) return;
+        if (!enabled || !plugin.isEnabled() || player == null || !player.isOnline()) return;
 
         UUID uuid = player.getUniqueId();
+        if (player.hasPermission("nolag.netty.bypass")) {
+            unprotectedPlayers.remove(uuid);
+            return;
+        }
+        unprotectedPlayers.add(uuid);
+        if (!injector.isInitialized()) return;
+
         String name = player.getName();
         Channel channel = injector.getChannel(player);
         if (channel == null) {
@@ -659,6 +667,7 @@ public final class NettyProtectionModule implements Listener {
         if (current != null && current.channel() == channel
                 && current.handler().isInstalled()) {
             channelLookupAttempts.remove(uuid);
+            unprotectedPlayers.remove(uuid);
             return;
         }
         if (current != null && current.channel() != channel) {
@@ -668,7 +677,7 @@ public final class NettyProtectionModule implements Listener {
         }
         PendingInjection previousPending = pendingInjections.get(uuid);
         if (previousPending != null && previousPending.channel() == channel) return;
-        NettyPacketGuardHandler handler = new NettyPacketGuardHandler(this, uuid, name);
+        NettyPacketGuardHandler handler = new NettyPacketGuardHandler(this, player, uuid, name);
         PendingInjection pending = new PendingInjection(channel, handler);
         long generation = injectionGeneration.get();
         PendingInjection replaced = pendingInjections.put(uuid, pending);
@@ -705,6 +714,7 @@ public final class NettyProtectionModule implements Listener {
                         injector.uninjectChannel(old.channel(), old.handler());
                     }
                     unprotectedChannels.remove(channel);
+                    unprotectedPlayers.remove(uuid);
                     earlyStageInjector.markPlayStage(channel);
                     earlyStageInjector.removeChildGuard(channel);
                 } else {
@@ -717,7 +727,7 @@ public final class NettyProtectionModule implements Listener {
                     return;
                 }
 
-                if (scheduleChannelRetry(player, false)) {
+                if (scheduleChannelRetry(player, false, uuid, name)) {
                     return;
                 }
 
@@ -754,6 +764,7 @@ public final class NettyProtectionModule implements Listener {
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         UUID uuid = player.getUniqueId();
+        unprotectedPlayers.remove(uuid);
         cancelChannelRetry(uuid);
         channelLookupWarnings.remove(uuid);
         PendingInjection pending = pendingInjections.remove(uuid);
@@ -791,13 +802,14 @@ public final class NettyProtectionModule implements Listener {
     }
 
     private void scheduleChannelRetry(Player player) {
-        scheduleChannelRetry(player, true);
+        if (player != null) {
+            scheduleChannelRetry(player, true, player.getUniqueId(), player.getName());
+        }
     }
 
-    private boolean scheduleChannelRetry(Player player, boolean logExhausted) {
+    private boolean scheduleChannelRetry(Player player, boolean logExhausted, UUID uuid, String playerName) {
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (!enabled || !plugin.isEnabled() || scheduler == null || !player.isOnline()) return false;
-        UUID uuid = player.getUniqueId();
+        if (!enabled || !plugin.isEnabled() || scheduler == null || player == null || uuid == null) return false;
         long expectedGeneration = injectionGeneration.get();
 
         synchronized (channelRetryTasks) {
@@ -814,7 +826,7 @@ public final class NettyProtectionModule implements Listener {
                 if (logExhausted) {
                     unprotectedChannelsCounter.incrementAndGet();
                     plugin.getLogger().warning("[NettyProtection] Channel discovery exhausted "
-                            + MAX_CHANNEL_LOOKUP_RETRIES + " retries for " + player.getName()
+                            + MAX_CHANNEL_LOOKUP_RETRIES + " retries for " + playerName
                             + "; this connection remains unprotected until the next join or reload.");
                 }
                 return false;
@@ -843,7 +855,7 @@ public final class NettyProtectionModule implements Listener {
                 if (logExhausted) {
                     unprotectedChannelsCounter.incrementAndGet();
                     plugin.getLogger().warning("[NettyProtection] Could not schedule channel-discovery retry for "
-                            + player.getName() + "; check the server scheduler state.");
+                            + playerName + "; check the server scheduler state.");
                 }
                 return false;
             }
@@ -878,7 +890,7 @@ public final class NettyProtectionModule implements Listener {
 
     private void closeUnprotectedChannel(Player player, Channel channel) {
         SchedulerAdapter scheduler = plugin.getSchedulerAdapter();
-        if (scheduler != null && plugin.isEnabled() && player.isOnline()) {
+        if (scheduler != null && plugin.isEnabled() && player != null) {
             scheduler.runEntity(player, () -> {
                 if (player.isOnline()) {
                     player.kick(AdventureText.deserialize("&c[NoLag] Connection security initialization failed."));
@@ -1358,22 +1370,7 @@ public final class NettyProtectionModule implements Listener {
     }
 
     public int getOnlineUnprotectedPlayerCount() {
-        if (!enabled) {
-            return 0;
-        }
-        int unprotected = 0;
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (player.hasPermission("nolag.netty.bypass")) {
-                continue;
-            }
-            GuardRegistration registration = activeChannels.get(player.getUniqueId());
-            if (registration == null
-                    || !registration.channel().isOpen()
-                    || !registration.handler().isInstalled()) {
-                unprotected++;
-            }
-        }
-        return unprotected;
+        return enabled ? unprotectedPlayers.size() : 0;
     }
 
     public long getTotalPacketsInspected() {

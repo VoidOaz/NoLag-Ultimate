@@ -300,7 +300,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, task));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, (Runnable) task));
         } else {
             if (!foliaEnabled || globalRun == null) return TaskHandle.EMPTY;
 
@@ -320,7 +320,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, task, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, (Runnable) task, safeDelay));
         } else {
             if (!foliaEnabled || globalRunDelayed == null) return TaskHandle.EMPTY;
 
@@ -341,7 +341,7 @@ public final class SchedulerAdapter {
         TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, timerTask, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, (Runnable) timerTask, initial, period));
         } else {
             if (!foliaEnabled || globalRunAtFixedRate == null) return TaskHandle.EMPTY;
             Object scheduled = invokeGlobalRunAtFixedRate(timerTask, initial, period);
@@ -362,7 +362,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, task));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTask(plugin, (Runnable) task));
         } else {
             if (!foliaEnabled || regionRun == null) return TaskHandle.EMPTY;
 
@@ -384,7 +384,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, task, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLater(plugin, (Runnable) task, safeDelay));
         } else {
             if (!foliaEnabled || regionRunDelayed == null) return TaskHandle.EMPTY;
 
@@ -407,7 +407,7 @@ public final class SchedulerAdapter {
         TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, timerTask, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimer(plugin, (Runnable) timerTask, initial, period));
         } else {
             if (!foliaEnabled || regionRunAtFixedRate == null) return TaskHandle.EMPTY;
 
@@ -659,7 +659,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, task));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskAsynchronously(plugin, (Runnable) task));
         } else {
             if (!foliaEnabled || asyncRunNow == null) return TaskHandle.EMPTY;
 
@@ -679,7 +679,7 @@ public final class SchedulerAdapter {
         OneShotTask task = new OneShotTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, safeDelay));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, (Runnable) task, safeDelay));
         } else {
             if (!foliaEnabled || asyncRunDelayed == null) return TaskHandle.EMPTY;
 
@@ -700,7 +700,7 @@ public final class SchedulerAdapter {
         final TaskHandle handle;
         if (!foliaDetected) {
             long delayTicks = Math.max(1L, (safeMillis + 49L) / 50L);
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, task, delayTicks));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskLaterAsynchronously(plugin, (Runnable) task, delayTicks));
         } else {
             if (!foliaEnabled || asyncRunDelayed == null) return TaskHandle.EMPTY;
 
@@ -721,7 +721,7 @@ public final class SchedulerAdapter {
         TimerTask timerTask = new TimerTask(runnable);
         final TaskHandle handle;
         if (!foliaDetected) {
-            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, timerTask, initial, period));
+            handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, (Runnable) timerTask, initial, period));
         } else {
             if (!foliaEnabled || asyncRunAtFixedRate == null) return TaskHandle.EMPTY;
 
@@ -747,7 +747,7 @@ public final class SchedulerAdapter {
             long initialTicks = Math.max(1L, (initialMillis + 49L) / 50L);
             long periodTicks = Math.max(1L, (safePeriodMillis + 49L) / 50L);
             handle = runBukkitTask(() -> Bukkit.getScheduler().runTaskTimerAsynchronously(
-                    plugin, timerTask, initialTicks, periodTicks));
+                    plugin, (Runnable) timerTask, initialTicks, periodTicks));
         } else {
             if (!foliaEnabled || asyncRunAtFixedRate == null) return TaskHandle.EMPTY;
 
@@ -771,9 +771,8 @@ public final class SchedulerAdapter {
     }
 
     private long ticksToMillisForLoad(long ticks) {
-        var monitor = plugin.getTPSMonitor();
-        double tps = monitor == null ? 20.0D : monitor.getTPS();
-        return ticksToMillis(ticks, tps);
+        long safeTicks = Math.max(1L, ticks);
+        return safeTicks > Long.MAX_VALUE / 50L ? Long.MAX_VALUE : safeTicks * 50L;
     }
 
     public static long ticksToMillis(long ticks, double estimatedTps) {
@@ -1125,9 +1124,9 @@ public final class SchedulerAdapter {
                     throw error;
                 }
                 if (failure instanceof RuntimeException) {
-                    return false;
+                    return true;
                 }
-                throw new IllegalStateException(failure);
+                return true;
             }
         }
     }

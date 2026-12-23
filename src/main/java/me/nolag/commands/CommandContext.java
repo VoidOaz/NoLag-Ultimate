@@ -102,6 +102,8 @@ public final class CommandContext {
                 deliver.run();
             } else if (scheduler != null) {
                 scheduler.runGlobal(deliver);
+            } else if (plugin != null && plugin.isEnabled()) {
+                Bukkit.getScheduler().runTask(plugin, deliver);
             }
             return;
         }
@@ -117,6 +119,8 @@ public final class CommandContext {
             sender.sendMessage(component);
         } else if (scheduler != null) {
             scheduler.runGlobal(() -> sender.sendMessage(component));
+        } else if (plugin != null && plugin.isEnabled()) {
+            Bukkit.getScheduler().runTask(plugin, () -> sender.sendMessage(component));
         }
     }
 

@@ -621,11 +621,12 @@ public final class EntityAIOptimizationModule implements Listener {
         while (iterator.hasNext() && handled < maxEntities && System.nanoTime() < deadline) {
             Map.Entry<UUID, WeakReference<LivingEntity>> entry = iterator.next();
             LivingEntity living = entry.getValue().get();
-            iterator.remove();
-            if (living != null && !living.isDead()) {
-                restoreEntityAI(living, false);
-            }
             handled++;
+            if (living == null || living.isDead()) {
+                iterator.remove();
+            } else if (restoreEntityAI(living, false)) {
+                iterator.remove();
+            }
         }
         if (handled > 0) {
             recoverySnapshotDirty = true;
@@ -903,6 +904,9 @@ public final class EntityAIOptimizationModule implements Listener {
     public void onEntitiesLoad(EntitiesLoadEvent event) {
         if (enabled) {
             recordLoadedChunk(event.getChunk());
+        }
+        if (orphanedCrashEntityIds.isEmpty() && aiDisabledEntities.isEmpty()) {
+            return;
         }
         var tpsMonitor = plugin.getTPSMonitor();
         double currentTps = tpsMonitor != null ? tpsMonitor.getTPS() : 20.0D;

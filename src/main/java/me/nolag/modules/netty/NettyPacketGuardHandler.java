@@ -6,7 +6,6 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.ReferenceCountUtil;
 import me.nolag.text.AdventureText;
 import net.kyori.adventure.text.Component;
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
 import io.netty.util.concurrent.ScheduledFuture;
@@ -31,6 +30,7 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     private final NettyProtectionModule module;
     private final UUID playerUuid;
     private final String playerName;
+    private final Player player;
 
     private long windowStartNanos = Long.MIN_VALUE;
     private int packetCount;
@@ -48,8 +48,9 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
     private double packetTokens = -1.0;
     private long lastRefillNanos = Long.MIN_VALUE;
 
-    public NettyPacketGuardHandler(NettyProtectionModule module, UUID playerUuid, String playerName) {
+    public NettyPacketGuardHandler(NettyProtectionModule module, Player player, UUID playerUuid, String playerName) {
         this.module = module;
+        this.player = player;
         this.playerUuid = playerUuid;
         this.playerName = playerName;
     }
@@ -248,18 +249,18 @@ public final class NettyPacketGuardHandler extends ChannelDuplexHandler {
                 forceCloseChannel(channel);
                 return;
             }
-            Player player = Bukkit.getPlayer(playerUuid);
-            if (player == null || !player.isOnline()) {
+            Player target = player;
+            if (target == null) {
                 forceCloseChannel(channel);
                 return;
             }
-            var kickTask = scheduler.runEntity(player, () -> {
+            var kickTask = scheduler.runEntity(target, () -> {
                 if (kickState.get() == KickState.IDLE) {
                     cancelKickTimeout();
                     return;
                 }
-                if (player.isOnline()) {
-                    player.kick(AdventureText.deserialize("&c[NoLag] ").append(Component.text(reason)));
+                if (target.isOnline()) {
+                    target.kick(AdventureText.deserialize("&c[NoLag] ").append(Component.text(reason)));
                     if (kickState.compareAndSet(KickState.SCHEDULED, KickState.CLOSING)) {
                         scheduleKickTimeout(channel);
                     }
